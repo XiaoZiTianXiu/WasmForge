@@ -1,0 +1,110 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+Texture2D Input_Texture;
+SamplerState Input_Sampler;
+FScreenTransform SvPositionToOutputViewportUV;
+FScreenTransform OutputViewportUVToInputTextureUV;
+float2 Pivot;
+float2 ScaleUV;
+float RotationRadians;
+float2 Translation;
+float AspectRatio;
+uint bCropToFrame;
+uint bInvertedAlpha;
+float4 CropInsets;        // Per-side crop, frame UV fractions: x=Left, y=Top, z=Right, w=Bottom
+float4 CropSoftnessPerSide; // Per-side feather, frame-height fraction: x=Left, y=Top, z=Right, w=Bottom
+uint CropFalloff;         // Feather roll-off shape (ECompositeCropFalloff): 0=Linear, 1=Smooth, 2=Gaussian, 3=Exponential
+float4 InputUVBilinearBounds; // Bilinear-safe input texture UV bounds (half-texel inset of the ViewRect): xy=min, zw=max
+
+void MainPS(
+    float4 SvPosition : SV_POSITION,
+    out float4 OutColor : SV_Target0
+    )
+{
+    float2 OutputViewportUV = ApplyScreenTransform(SvPosition.xy, SvPositionToOutputViewportUV);
+
+    // 2D affine transform: output UV -> input UV (sampling direction).
+    // User-facing Y convention is Y-up (Translation.Y > 0 moves image up), but screen UV
+    // is Y-down, so flip the Y components of Translation and Pivot for sampling.
+    float2 UVPivot = float2(Pivot.x, 1.0 - Pivot.y);
+    float2 UV = OutputViewportUV;
+    UV -= float2(Translation.x, -Translation.y);
+    UV -= UVPivot;
+
+    // Aspect-correct rotation: enter isotropic space (equal physical distance per unit
+    // in both axes), rotate, then leave isotropic space. Dividing by AR before rotation
+    // ensures perpendicular vectors remain perpendicular in screen pixel space.
+    UV.y /= AspectRatio;
+    float c = cos(RotationRadians);
+    float s = sin(RotationRadians);
+    UV = float2(UV.x * c - UV.y * s,
+                UV.x * s + UV.y * c);
+    UV *= ScaleUV;
+    UV.y *= AspectRatio;
+    UV += UVPivot;
+
+    float2 InputUV = ApplyScreenTransform(UV, OutputViewportUVToInputTextureUV);
+
+    // Clamp to the input's bilinear-safe bounds (half-texel inset of its ViewRect). The input is often a
+    // sub-rect of a larger pooled texture and the sampler clamps to the whole texture, so without this the
+    // edge tap bleeds neighbouring/garbage texels in as a 1px rim once any non-identity transform runs.
+    InputUV = clamp(InputUV, InputUVBilinearBounds.xy, InputUVBilinearBounds.zw);
+
+    OutColor = Input_Texture.Sample(Input_Sampler, InputUV);
+
+    // Crop to a per-side inset rect: pixels outside become transparent (revealing underlying layers at merge)
+    // instead of smearing clamped edge texels. Each side feathers independently (fraction of frame height,
+    // aspect-corrected); at 0 the edge is anti-aliased over ~1 output pixel. Colors are alpha-premultiplied, so
+    // RGB scales with coverage. Adjacent sides combine as a Euclidean length so corners round smoothly.
+    BRANCH
+    if (bCropToFrame)
+    {
+        float PixelWidth = max(max(fwidth(UV.x * AspectRatio), fwidth(UV.y)), 1e-6);
+        float4 Feather = max(CropSoftnessPerSide, PixelWidth.xxxx);   // >= ~1px so hard edges stay AA'd
+
+        // Signed distances to the four crop edges in frame-height (iso) units (x=L, y=T, z=R, w=B), outset by
+        // one output pixel so kept content stays fully opaque to the edge and the AA fade lands just outside it
+        // — without the outset the fade reaches 0 at the edge and eats the outermost ~1px as a transparent rim.
+        float4 Dist = float4(
+            (UV.x - CropInsets.x) * AspectRatio,
+            UV.y - CropInsets.y,
+            ((1.0 - CropInsets.z) - UV.x) * AspectRatio,
+            ((1.0 - CropInsets.w) - UV.y)) + PixelWidth;
+
+        // Per-side penetration into the feather band: 0 fully inside, 1 at/beyond the crop edge.
+        float4 Pen = saturate(1.0 - Dist / Feather);
+
+        // Combine horizontal and vertical penetrations as a length for rounded corners.
+        float P = length(float2(max(Pen.x, Pen.z), max(Pen.y, Pen.w)));
+        float T = saturate(1.0 - P);   // 1 fully inside, 0 at the crop edge
+
+        // Opacity roll-off shape, selected by CropFalloff (ECompositeCropFalloff). All map T: inside->1, edge->0.
+        // Gaussian and Exponential share the same K so their overall softness is comparable.
+        const float K = 4.5;
+        float Coverage;
+        if (CropFalloff == 0)       // Linear
+        {
+            Coverage = T;
+        }
+        else if (CropFalloff == 1)  // Smooth (smoothstep)
+        {
+            Coverage = smoothstep(0.0, 1.0, T);
+        }
+        else if (CropFalloff == 3)  // Exponential (sharp: opaque almost to the edge, thin rapid fade)
+        {
+            Coverage = (1.0 - exp(-K * T)) / (1.0 - exp(-K));
+        }
+        else                        // Gaussian (default)
+        {
+            float Falloff = 1.0 - T;
+            Coverage = (exp(-K * Falloff * Falloff) - exp(-K)) / (1.0 - exp(-K));
+        }
+
+        const float TransparentAlpha = bInvertedAlpha ? 1.0 : 0.0;
+        OutColor = lerp(float4(0.0, 0.0, 0.0, TransparentAlpha), OutColor, Coverage);
+    }
+}

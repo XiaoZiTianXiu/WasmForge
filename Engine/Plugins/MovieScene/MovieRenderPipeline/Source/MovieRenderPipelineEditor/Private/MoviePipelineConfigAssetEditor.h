@@ -1,0 +1,30 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Widgets/SWidget.h"
+#include "Tools/BaseAssetToolkit.h"
+
+class UMoviePipelineConfigBase;
+
+class FMoviePipelineConfigAssetEditor :  public FBaseAssetToolkit
+{
+public:
+
+	FMoviePipelineConfigAssetEditor(UAssetEditor* InOwningAssetEditor);
+	virtual ~FMoviePipelineConfigAssetEditor() = default;
+
+	/** FBaseAssetToolkit interface */
+	virtual void RegisterTabSpawners(const TSharedRef<class FTabManager>& TabManager) override;
+	virtual void UnregisterTabSpawners(const TSharedRef<class FTabManager>& TabManager) override;
+	virtual FName GetToolkitFName() const override;
+
+private:
+	TSharedRef<SDockTab> SpawnTab_ConfigEditor(const FSpawnTabArgs& Args);
+
+private:
+	static const FName ContentTabId;
+	TSharedPtr<class SMoviePipelineConfigPanel> ConfigEditorPanel;
+};

@@ -1,0 +1,20 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Analyze" />
+    <BuildType Name="Debug" />
+    <BuildType Name="Development" />
+    <BuildType Name="Release" />
+  </Configurations>
+  <Folder Name="/Shared/">
+    <Project Path="../Shared/EpicGames.Analytics.Telemetry/EpicGames.Analytics.Telemetry.csproj" />
+    <Project Path="../Shared/EpicGames.Core/EpicGames.Core.csproj" />
+    <Project Path="../Shared/EpicGames.Horde/EpicGames.Horde.csproj" />
+    <Project Path="../Shared/EpicGames.IoHash/EpicGames.IoHash.csproj" />
+    <Project Path="../Shared/EpicGames.OIDC/EpicGames.OIDC.csproj" />
+    <Project Path="../Shared/EpicGames.Oodle/EpicGames.Oodle.csproj" />
+    <Project Path="../Shared/EpicGames.Perforce/EpicGames.Perforce.csproj" />
+    <Project Path="../Shared/EpicGames.Serialization/EpicGames.Serialization.csproj" />
+  </Folder>
+  <Project Path="UnrealToolbox.csproj" />
+  <Project Path="../UnrealToolbox.Tests/UnrealToolbox.Tests.csproj" />
+</Solution>

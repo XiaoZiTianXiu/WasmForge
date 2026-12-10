@@ -1,0 +1,128 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "/Plugin/GaussianSplat/Shared/GaussianSplatDefinitions.h"
+
+uint ComputeGaussianSplatSortKey(float4 ClipPosition, float ViewZ, uint SortKeyBits, uint SortKeyFrontToBack)
+{
+	if (SortKeyBits >= 32u)
+	{
+		return SortKeyFrontToBack ? asuint(ViewZ) : ~asuint(ViewZ);
+	}
+
+	const uint MaxValue = (1u << SortKeyBits) - 2u;
+	const float DeviceZ = saturate(ClipPosition.z / ClipPosition.w);
+	const float Dist01 = 1.0f - DeviceZ;
+	const uint QuantizedValue = min((uint) (Dist01 * (float) MaxValue + 0.5f), MaxValue);
+	return SortKeyFrontToBack ? QuantizedValue : (MaxValue - QuantizedValue);
+}
+
+struct FShadedGaussianSplatData
+{
+	float4 Position;
+	float4 Axes;
+	float4 Color;
+};
+
+// Mirrors FGaussianSplatCluster in GaussianSplatCluster.h, keep the two in sync.
+struct FGaussianSplatCluster
+{
+	float3 BoundsMin;
+	uint   SplatOffset;
+	float3 BoundsMax;
+	uint   SplatCount;
+	uint   Level;
+	float  Error;
+	uint   ParentIndex;
+	uint   Padding;
+};
+
+uint GaussianSplatPackHalf2(float2 V)
+{
+	return f32tof16(V.x) | (f32tof16(V.y) << 16);
+}
+
+float2 GaussianSplatUnpackHalf2(uint Packed)
+{
+	return float2(f16tof32(Packed & 0xFFFFu), f16tof32(Packed >> 16));
+}
+
+struct FPackedShadedGaussianSplatData
+{
+	float ViewZ;
+	uint  NDC;
+	uint2 Axes;
+	uint2 Color;
+};
+
+FPackedShadedGaussianSplatData PackShadedGaussianSplat(FShadedGaussianSplatData In)
+{
+	const float ViewZ = In.Position.z * PrimaryView.ClipToView[2][2] + In.Position.w * PrimaryView.ClipToView[3][2];
+
+	FPackedShadedGaussianSplatData Out;
+	// Culled splats use sentinel value: -FLOAT_MAX.
+	Out.ViewZ = (In.Position.w > 0.0f) ? ViewZ : -FLOAT_MAX;
+	Out.NDC = GaussianSplatPackHalf2(In.Position.xy / In.Position.w);
+	Out.Axes = uint2(GaussianSplatPackHalf2(In.Axes.xy), GaussianSplatPackHalf2(In.Axes.zw));
+	Out.Color = uint2(GaussianSplatPackHalf2(In.Color.rg), GaussianSplatPackHalf2(In.Color.ba));
+	return Out;
+}
+
+FShadedGaussianSplatData UnpackShadedGaussianSplat(FPackedShadedGaussianSplatData In)
+{
+	FShadedGaussianSplatData Out;
+
+	if (In.ViewZ <= 0.0f)
+	{
+		Out.Position = -FLOAT_MAX;
+		Out.Axes = (float4)0;
+		Out.Color = (float4)0;
+		return Out;
+	}
+
+	const float2 NDC = GaussianSplatUnpackHalf2(In.NDC);
+	const float W = In.ViewZ * PrimaryView.ViewToClip[2][3] + PrimaryView.ViewToClip[3][3];
+	const float ClipZ = In.ViewZ * PrimaryView.ViewToClip[2][2] + PrimaryView.ViewToClip[3][2];
+
+	Out.Position = float4(NDC * W, ClipZ, W);
+	Out.Axes = float4(GaussianSplatUnpackHalf2(In.Axes.x), GaussianSplatUnpackHalf2(In.Axes.y));
+	Out.Color = float4(GaussianSplatUnpackHalf2(In.Color.x), GaussianSplatUnpackHalf2(In.Color.y));
+	return Out;
+}
+
+float GaussianSplatFalloff(float r2, float3 FalloffParameters)
+{
+	return saturate(FalloffParameters.x * exp(-r2) + FalloffParameters.y * r2 + FalloffParameters.z);
+}
+
+uint2 ComputeTile2D(float2 ScreenPos, uint2 TileSize)
+{
+	return ScreenPos / TileSize;
+}
+
+uint ComputeTileId(uint2 Tile2D, int2 TileDimension)
+{
+	return Tile2D.y * TileDimension.x + Tile2D.x;
+}
+
+float4 ComputeBBox(float2 P, float2 X, float2 Y)
+{
+#if 1
+	float2 HalfExtent = float2(
+		sqrt(X.x * X.x + Y.x * Y.x),
+		sqrt(X.y * X.y + Y.y * Y.y)
+	);
+	return float4(P - HalfExtent, P + HalfExtent);
+#else
+	float2 P00 = P - Y - X;
+	float2 P01 = P - Y + X;
+	float2 P10 = P + Y - X;
+	float2 P11 = P + X + Y;
+
+	float2 Min = min(min(P00, P01), min(P10, P11));
+	float2 Max = max(max(P00, P01), max(P10, P11));
+	return float4(Min, Max);
+#endif
+}

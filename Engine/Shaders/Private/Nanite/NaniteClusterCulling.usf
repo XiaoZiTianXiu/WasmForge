@@ -1,0 +1,1042 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// Nanite visibility culling
+
+// In Nanite scene traversal, visibility determination and LOD selection all happens on the GPU. At the highest level the goal is to calculate a set of triangle clusters
+// that needs to be rasterized based on the Scene and the set of active views.
+// (Scene, Views) -> Clusters for rasterization
+
+#ifndef CULLING_PASS
+#define CULLING_PASS 0
+#endif
+
+#ifndef VIRTUAL_TEXTURE_TARGET
+#define VIRTUAL_TEXTURE_TARGET 0
+#endif
+
+#ifndef NANITE_HIERARCHY_TRAVERSAL
+#define NANITE_HIERARCHY_TRAVERSAL 0
+#endif
+
+#include "NaniteCulling.ush"
+
+// Some platforms may configure custom shader compiler options for Nanite culling shaders.
+#define NANITE_PLATFORM_CULLING_SHADER 1
+#ifdef OVERRIDE_NANITE_PLATFORM_CONFIG_USH
+#include "/Platform/Private/NanitePlatformConfig.ush"
+#endif
+
+#if defined(CULLING_TYPE) && CULLING_TYPE == NANITE_CULLING_TYPE_NODES
+	SCHEDULER_MIN_LATENCY
+#endif
+
+#if NANITE_HIERARCHY_TRAVERSAL
+#	include "NaniteHierarchyTraversal.ush"
+#endif
+
+#if MATERIAL_CACHE
+#include "../MaterialCache/MaterialCacheCommon.ush"
+#endif // MATERIAL_CACHE 
+
+// Do not use shared samplers as it requires the View uniform buffer, which is not bound for this shader.
+#define USE_HZB_SHARED_SAMPLERS 0
+
+#include "../Common.ush"
+#include "../SceneData.ush"
+#include "../ViewData.ush"
+#include "../WaveOpUtil.ush"
+#include "../ComputeShaderUtils.ush"
+#if VIRTUAL_TEXTURE_TARGET
+#include "../VirtualShadowMaps/VirtualShadowMapPageOverlap.ush"
+#include "../VirtualShadowMaps/VirtualShadowMapPageCacheCommon.ush"
+#endif
+#include "NaniteCullingCommon.ush"
+#include "NaniteHierarchyTraversalCommon.ush"
+#include "NaniteDataDecode.ush"
+#include "NaniteAttributeDecode.ush"
+#include "NaniteVertexDeformation.ush"
+#include "NaniteHZBCull.ush"
+#include "NaniteStreaming.ush"
+#include "../GPUMessaging.ush"
+#if USE_SPLINEDEFORM
+#include "../SplineMeshCommon.ush"
+#endif
+
+#define NANITE_DEPTH_BUCKETING	NANITE_EXTENDED_VISIBLE_CLUSTERS
+
+RWByteAddressBuffer						CandidateNodes;
+RWByteAddressBuffer						CandidateClusters;
+RWByteAddressBuffer						InOutAssemblyTransforms;
+RWByteAddressBuffer						OutPostNodeCullArgs;
+
+Buffer<uint>							OffsetClustersArgsSWHW;
+StructuredBuffer<uint2>					InTotalPrevDrawClusters;
+
+RWStructuredBuffer<FStreamingRequest>	OutStreamingRequests;			// First entry holds count
+
+RWByteAddressBuffer						OutVisibleClustersSWHW;
+RWBuffer<uint>							VisibleClustersArgsSWHW;
+
+RWBuffer<uint>							OutRasterBinBuildArgs;
+
+#if DEBUG_FLAGS
+RWStructuredBuffer<FNaniteStats>		OutStatsBuffer;
+RWByteAddressBuffer 					OutDebugBuffer;
+#endif
+
+uint									MaxAssemblyTransforms;
+uint									LargePageRectThreshold;
+float									DepthBucketsMinZ;
+float									DepthBucketsMaxZ;
+
+void TransformNodeCullingBounds(
+	FNaniteView NaniteView,
+	FPrimitiveSceneData PrimitiveData,
+	FInstanceSceneData InstanceData,
+	FCluster Cluster,
+	FHierarchyNodeSlice HierarchyNodeSlice,
+	bool bCompileTimeCluster,
+	bool bIsAssemblyPart,
+	uint CullingFlags,
+	bool bEnableWPOBoundsExpansion,
+	inout FNodeCullingBounds Bounds
+)
+{
+#if NANITE_CULLING_COMPLEX
+	// TODO: Nanite-Skinning
+
+#if USE_SPLINEDEFORM
+	// To reduce the cost of register pressure from loading the spline mesh parameters, we loop once for each spline
+	// mesh instance in the wave so the compiler can treat the parameters as uniform across the entire wave as an
+	// optimization
+	bool bLoop = (PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_SPLINE_MESH) != 0 &&
+				 (InstanceData.Flags & INSTANCE_SCENE_DATA_FLAG_HAS_PAYLOAD_EXTENSION) != 0;
+	LOOP
+	while (WaveActiveAnyTrue(bLoop))
+	{
+		if (bLoop)
+		{
+			uint UniformPayloadOffset = WaveReadLaneFirst(InstanceData.PayloadExtensionOffset);
+			if (InstanceData.PayloadExtensionOffset == UniformPayloadOffset)
+			{
+				// Calculate the approximate post-deformed cluster bounds and LOD bounds
+				FSplineMeshShaderParams SplineMeshParams = SplineMeshLoadParamsFromInstancePayload(UniformPayloadOffset);
+				FSplineMeshDeformedLocalBounds NewBounds = SplineMeshDeformLocalBounds(SplineMeshParams, Bounds.BoxCenter, Bounds.BoxExtent);
+				Bounds.BoxCenter = NewBounds.BoundsCenter;
+				Bounds.BoxExtent = NewBounds.BoundsExtent;
+
+				// Also modify the sphere used to select the cut of the DAG for final LOD selection.
+				// NOTE: This solution currently does nothing to maintain the inherent monotonicity of bounds between levels of
+				// the DAG and as a result, it is possible this could result in clusters from different LODs overlapping, or
+				// in clusters dropping out entirely.
+				Bounds.Sphere = SplineMeshDeformLODSphereBounds(SplineMeshParams, Bounds.Sphere);
+
+				Bounds.MeshMinDeformScale = SplineMeshParams.MeshDeformScaleMinMax.x;
+				Bounds.NodeMaxDeformScale = NewBounds.MaxDeformScale;
+
+				bLoop = false;
+			}
+		}
+	}
+#endif
+
+	// Extend the bounds for WPO or displacement
+	// NOTE: always extend the bounds if any material ignores the Enable WPO flag
+	const bool bFallbackRaster = (CullingFlags & NANITE_CULLING_FLAG_FALLBACK_RASTER);
+#if VIRTUAL_TEXTURE_TARGET
+	const bool bIsShadowPass = true; // We know at compile time that this permutation is always for shadow
+#else
+	const bool bIsShadowPass = (RenderFlags & NANITE_RENDER_FLAG_IS_SHADOW_PASS) != 0;
+#endif
+	const float3 LocalWPOExtent = GetLocalMaxWPOExtent(PrimitiveData, InstanceData, bEnableWPOBoundsExpansion);
+	Bounds.BoxExtent += LocalWPOExtent + GetMaxMaterialDisplacementExtent(PrimitiveData, bFallbackRaster, bIsShadowPass);
+	
+	if ((PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_SKINNED_MESH) != 0
+		&& !bIsAssemblyPart // TODO: Nanite-Assemblies: Remove this when part bone transforms are accessible
+		&& GetInstanceViewData(InstanceData.InstanceId, NaniteView.SceneRendererPrimaryViewId).bIsDeforming)
+	{
+		BRANCH
+		if (bCompileTimeCluster)
+		{
+			const FSkinningHeader SkinningHeader = LoadSkinningHeader(InstanceData.PrimitiveId);
+
+			BRANCH
+			if (Cluster.bVoxel)
+			{
+				const float4x3 SkinningTransform4x3 = SampleVoxelPerClusterSkinningTransform(InstanceData, Cluster, SkinningHeader);
+
+				Bounds.BoxExtent = mul(Bounds.BoxExtent, abs((float3x3)SkinningTransform4x3));
+				Bounds.BoxCenter = mul(float4(Bounds.BoxCenter, 1.0f), SkinningTransform4x3);
+			}
+			else
+			{
+				BRANCH
+				if (Cluster.NumClusterBoneInfluences > 0)
+				{
+					SkinClusterBounds(Cluster, InstanceData, SkinningHeader, Bounds.BoxCenter, Bounds.BoxExtent);
+				}
+				else
+				{
+					Bounds.BoxExtent = InstanceData.LocalBoundsExtent;
+					Bounds.BoxCenter = InstanceData.LocalBoundsCenter;
+				}
+			}
+		}
+		else if (HierarchyNodeSlice.NumBones > 0
+		#if DEBUG_FLAGS
+			&& (DebugFlags & NANITE_DEBUG_FLAG_DISABLE_SKINNED_NODE_BOUNDS) == 0
+		#endif
+		)
+		{
+			const FSkinningHeader SkinningHeader = LoadSkinningHeader(InstanceData.PrimitiveId);
+
+			float3 BoundsMin =  1e20f;
+			float3 BoundsMax = -1e20f;
+
+			for (uint i = 0; i < HierarchyNodeSlice.NumBones; ++i)
+			{
+				const uint PackedBoneIndices = HierarchyBuffer.Load((PrimitiveData.NaniteHierarchyOffset + HierarchyNodeSlice.BoneIndicesOffsetInDwords + (i >> 1u)) * 4);
+				const uint BoneIndex = BitFieldExtractU32(PackedBoneIndices, NANITE_MAX_BONE_INDEX_BITS, (i & 1u) ? NANITE_MAX_BONE_INDEX_BITS : 0u);
+				const float4x3 BoneTransform = LoadSkinningBoneTransform(GetSkinningBoneTransformOffset(SkinningHeader, InstanceData.SkinningData, false) + BoneIndex);
+
+				const float3 Center	= mul(float4(Bounds.BoxCenter, 1.0f), BoneTransform);
+				const float3 Delta	= mul(Bounds.BoxExtent, abs((float3x3)BoneTransform));
+
+				BoundsMin = min(BoundsMin, Center - Delta);
+				BoundsMax = max(BoundsMax, Center + Delta);
+			}
+
+			Bounds.BoxCenter = (BoundsMax + BoundsMin) * 0.5f;
+			Bounds.BoxExtent = (BoundsMax - BoundsMin) * 0.5f;
+		}
+		else
+		{
+			// Fallback when per-node bone indices are unavailable
+			// Use conservative instance bounds to maintain monotonicity with parent nodes.
+
+			Bounds.BoxExtent = InstanceData.LocalBoundsExtent;
+			Bounds.BoxCenter = InstanceData.LocalBoundsCenter;
+		}
+	}
+
+#if SUPPORT_FIRST_PERSON_RENDERING
+	if ((PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_IS_FIRST_PERSON) != 0)
+	{
+		ApplyFirstPersonTransformToBounds(NaniteView, InstanceData, Bounds.BoxCenter, Bounds.BoxExtent);
+	}
+#endif // SUPPORT_FIRST_PERSON_RENDERING
+#endif // NANITE_CULLING_COMPLEX
+}
+
+// Get the area of an "inclusive" rect (which means that the max is inside the rect), also guards against negative area (where min > max)
+uint GetInclusiveRectArea(uint4 Rect)
+{
+	if (all(Rect.zw >= Rect.xy))
+	{
+		uint2 Size = Rect.zw - Rect.xy;
+		return (Size.x  + 1) * (Size.y + 1);
+	}
+	return 0;
+}
+
+bool ShouldVisitChildInternal(
+	FNaniteView NaniteView,
+	FInstanceSceneData InstanceData,
+	FInstanceDynamicData DynamicData,
+	FNodeCullingBounds Bounds,
+	FHierarchyNodeSlice HierarchyNodeSlice,
+	inout float Priority
+)
+{
+	float2 ProjectedEdgeScales = GetProjectedEdgeScales(NaniteView, InstanceData, DynamicData, Bounds.Sphere);
+	float UniformScale = Bounds.MeshMinDeformScale * min3( InstanceData.NonUniformScale.x, InstanceData.NonUniformScale.y, InstanceData.NonUniformScale.z );
+	float Threshold = NaniteView.LODScale * UniformScale * HierarchyNodeSlice.MaxParentLODError;
+	if( ProjectedEdgeScales.x <= Threshold )
+	{
+		Priority = Threshold / ProjectedEdgeScales.x;	// TODO: Experiment with better priority
+		
+		bool bSkipMinLODCulling = false;
+	#if DEBUG_FLAGS
+		bSkipMinLODCulling |= (DebugFlags & (NANITE_DEBUG_FLAG_DISABLE_CULL_MIN_LOD | NANITE_DEBUG_FLAG_DRAW_ONLY_ROOT_DATA)) != 0u;
+	#endif
+
+		return bSkipMinLODCulling || !HierarchyNodeSlice.bLeaf || (ProjectedEdgeScales.y >= NaniteView.LODScale * UniformScale * HierarchyNodeSlice.MinLODError);
+	}
+	else
+	{
+		return false;
+	}
+}
+
+bool SmallEnoughToDraw(
+	FNaniteView NaniteView,
+	FInstanceSceneData InstanceData,
+	FInstanceDynamicData DynamicData,
+	FNodeCullingBounds Bounds,
+	float LODError,
+	float EdgeLength,
+	inout bool bUseHWRaster
+)
+{
+	float ProjectedEdgeScale = GetProjectedEdgeScales( NaniteView, InstanceData, DynamicData, Bounds.Sphere ).x;
+	float UniformScale = Bounds.MeshMinDeformScale * min3( InstanceData.NonUniformScale.x, InstanceData.NonUniformScale.y, InstanceData.NonUniformScale.z );
+	bool bVisible = ProjectedEdgeScale > UniformScale * LODError * NaniteView.LODScale;
+
+	if (RenderFlags & NANITE_RENDER_FLAG_FORCE_HW_RASTER)
+	{
+		bUseHWRaster = true;
+	}
+	else
+	{
+		float HWEdgeScale = InstanceData.NonUniformScale.w * Bounds.NodeMaxDeformScale;
+		bUseHWRaster |= ProjectedEdgeScale < HWEdgeScale * abs( EdgeLength ) * NaniteView.LODScaleHW; // TODO: EdgeLength shouldn't have sign
+	}
+
+	return bVisible;
+}
+
+uint DepthToBucket(float Z)
+{
+	const float ClampedZ = clamp(Z, DepthBucketsMinZ, DepthBucketsMaxZ);
+#if 1
+	// TODO: Consider a bucket distribution with infinite max z?
+	const float A = 1.0f / (log2(DepthBucketsMaxZ) - log2(DepthBucketsMinZ));
+	const float B = -log2(DepthBucketsMinZ) * A;
+	const float T = log2(ClampedZ) * A + B;
+#else	
+	const float T = (ClampedZ - DepthBucketsMinZ) / (DepthBucketsMaxZ - DepthBucketsMinZ);
+#endif
+	int DepthBucket = floor(T * NANITE_NUM_DEPTH_BUCKETS_PER_BLOCK);
+	return (uint)clamp(DepthBucket, 0, (int)NANITE_NUM_DEPTH_BUCKETS_PER_BLOCK - 1);
+}
+
+float4x4 LoadAssemblyTransform(uint TransformIndex)
+{
+#if NANITE_ASSEMBLY_DATA
+	const uint BufferAddress = TransformIndex * (uint)sizeof(float3x4);
+	const float3x4 TransposedTransform = InOutAssemblyTransforms.Load<float3x4>(BufferAddress);
+	return transpose(float4x4(
+		TransposedTransform[0],
+		TransposedTransform[1],
+		TransposedTransform[2],
+		float4(0, 0, 0, 1)
+	));
+#else
+	return float4x4(
+		float4(1, 0, 0, 0),
+		float4(0, 1, 0, 0),
+		float4(0, 0, 1, 0),
+		float4(0, 0, 0, 1)
+	);
+#endif
+}
+
+#if NANITE_HIERARCHY_TRAVERSAL
+
+MAX_OCCUPANCY
+DISABLE_TARGET_OCCUPANCY_WARNING
+
+struct FNaniteTraversalClusterCullCallback
+{
+	FCandidateNode CandidateNode;
+	FNaniteView NaniteView;
+	FInstanceSceneData InstanceData;
+	uint AssemblyTransformIndex;
+
+	bool bVisible;
+	bool bOccluded;
+
+	float StreamingPriority;
+
+	void Init(uint NodeIndex)
+	{
+		const uint4 NodeData = LoadCandidateNodeData(CandidateNodes, NodeIndex, NANITE_PASS_INDEX != 0u);
+
+		CandidateNode = UnpackCandidateNode(NodeData, NANITE_PASS_INDEX != 0u);
+		NaniteView = GetNaniteView(CandidateNode.ViewId);
+		InstanceData = GetInstanceSceneDataUnchecked(CandidateNode.InstanceId);
+		bOccluded = false;
+	#if NANITE_CULLING_SIMPLE
+		InstanceData.PrevLocalToWorld = InstanceData.LocalToWorld;
+	#endif
+		AssemblyTransformIndex = CandidateNode.AssemblyTransformIndex;
+	}
+
+	uint GetHierarchyBaseOffset()
+	{
+		return InstanceData.NaniteHierarchyOffset;
+	}
+
+	bool ShouldVisitChild(FHierarchyNodeSlice HierarchyNodeSlice, bool bInVisible)
+	{
+		bVisible = bInVisible;
+		StreamingPriority = 0.0f;
+
+		float4x4 AssemblyTransform = (float4x4)0;
+		float4x4 UnskinnedAssemblyTransform = (float4x4)0;	// Used for LOD bounds
+
+		FPrimitiveSceneData PrimitiveData = GetPrimitiveData(InstanceData.PrimitiveId);
+		bool bWriteAssemblyTransform = false;
+		bool bHasAssemblyTransform = NANITE_CULLING_COMPLEX && IsValidAssemblyTransformIndex(AssemblyTransformIndex);
+
+		const FInstanceViewData InstanceViewData = GetInstanceViewData(InstanceData.InstanceId, NaniteView.SceneRendererPrimaryViewId);
+		const bool bSkinned = (PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_SKINNED_MESH) != 0;
+		const bool bActiveSkinning = NANITE_CULLING_COMPLEX && bSkinned && InstanceViewData.bIsDeforming;
+
+		BRANCH
+		if (bHasAssemblyTransform)
+		{
+			AssemblyTransform = LoadAssemblyTransform(AssemblyTransformIndex);
+			BRANCH
+			if (bActiveSkinning)
+			{
+				UnskinnedAssemblyTransform = LoadAssemblyTransform(AssemblyTransformIndex + 2);
+			}
+			else
+			{
+				UnskinnedAssemblyTransform = AssemblyTransform;
+			}
+		}
+		
+		BRANCH
+		if (bVisible)
+		{
+			FInstanceDynamicData DynamicData = CalculateInstanceDynamicData(NaniteView, InstanceData, true);
+			FNodeCullingBounds NodeBounds = InitNodeCullingBounds(HierarchyNodeSlice);
+
+		#if NANITE_CULLING_COMPLEX
+			BRANCH
+			if (IsValidHierarchyAssemblyTransformIndex(HierarchyNodeSlice.AssemblyTransformIndex))
+			{
+				// TODO: Combine the matrices for recursive assemblies
+				AssemblyTransform = LoadNaniteHierarchyAssemblyTransform(PrimitiveData.NaniteAssemblyTransformOffset, HierarchyNodeSlice.AssemblyTransformIndex);
+				UnskinnedAssemblyTransform = AssemblyTransform;
+
+				BRANCH
+				if (bActiveSkinning)
+				{
+					AssemblyTransform = SkinNaniteHierarchyAssemblyTransform(PrimitiveData, InstanceData, HierarchyNodeSlice.AssemblyTransformIndex, AssemblyTransform, false);
+				}
+				bHasAssemblyTransform = true;
+				bWriteAssemblyTransform = true;
+			}
+		#endif
+
+			BRANCH
+			if (bHasAssemblyTransform)
+			{
+				NodeBounds = TransformNodeCullingBounds(NodeBounds, AssemblyTransform, UnskinnedAssemblyTransform);
+			}
+
+			const bool bEnableWPO = (CandidateNode.Flags & NANITE_CULLING_FLAG_ENABLE_WPO) != 0u;
+			bool bExpandWPOBounds = bEnableWPO;
+
+		#if VIRTUAL_TEXTURE_TARGET
+			{
+				// We always need to expand the bounds even if WPO is distance disabled because we still need to
+				// invalidate the whole region in case it starts animating next frame/in the future.
+				const bool bWPOAllowed = VirtualShadowMapIsWPOAllowed(PrimitiveData, NaniteView.TargetLayerIndex);
+				bExpandWPOBounds = ShouldMaterialInvalidateShadowCache(PrimitiveData, bWPOAllowed);
+			}
+		#endif
+
+			TransformNodeCullingBounds(NaniteView, PrimitiveData, InstanceData, (FCluster)0, HierarchyNodeSlice, false, bHasAssemblyTransform, CandidateNode.Flags, bExpandWPOBounds, NodeBounds);
+
+		#if NANITE_PLATFORM_RELOAD_NANITE_VIEW
+			// While logically a no-op, this breaks the SSA dependencies on the original NaniteView, which helps some compilers defer member loads
+			NaniteView = GetNaniteView(CandidateNode.ViewId);
+		#endif
+
+			FBoxCull Cull;
+			Cull.Init( NaniteView, NodeBounds.BoxCenter, NodeBounds.BoxExtent, InstanceData.NonUniformScale, DynamicData.LocalToTranslatedWorld, DynamicData.PrevLocalToTranslatedWorld );
+			Cull.Distance();
+			Cull.GlobalClipPlane();
+
+			if (Cull.bIsVisible && (CULLING_PASS != CULLING_PASS_OCCLUSION_POST || (CandidateNode.Flags & NANITE_CULLING_FLAG_TEST_LOD) != 0u))
+			{
+				Cull.bIsVisible = ShouldVisitChildInternal(NaniteView, InstanceData, DynamicData, NodeBounds, HierarchyNodeSlice, StreamingPriority);
+			}
+
+			BRANCH
+			if (Cull.bIsVisible)
+			{
+			#if VIRTUAL_TEXTURE_TARGET
+				const bool bCacheAsStatic = (CandidateNode.Flags & NANITE_CULLING_FLAG_CACHE_AS_STATIC) != 0u;
+				Cull.SetupCacheDependentState(bCacheAsStatic, CandidateNode.InstanceId, NaniteView.SceneRendererPrimaryViewId);
+			#endif
+				// Note: Cull.PageFlagMask may be set in Cull.FrustumHZB()
+				Cull.FrustumHZB( false );
+			}
+
+		#if CULLING_PASS == CULLING_PASS_OCCLUSION_MAIN
+			BRANCH
+			if (Cull.bIsVisible && Cull.bWasOccluded && HierarchyNodeSlice.bLoaded)
+			{
+				bOccluded = true;
+			}
+		#endif
+
+			bVisible = Cull.bIsVisible && !Cull.bWasOccluded;
+		}
+
+		
+	#if DEBUG_FLAGS
+		if ((DebugFlags & NANITE_DEBUG_FLAG_HIDE_ASSEMBLY_PARTS) != 0 && bHasAssemblyTransform)
+		{
+			bVisible = false;
+			bOccluded = false;
+		}
+	#endif
+
+		BRANCH
+		if (bVisible && bWriteAssemblyTransform)
+		{
+			const uint NumAssemblyTransformsToWrite = bActiveSkinning ? 3 : 1;
+			uint TempAssemblyTransformIndex = 0; // writing to a temp before assignment to member fixes an error with VK
+			WaveInterlockedAdd_(QueueState[0].AssemblyTransformsWriteOffset, NumAssemblyTransformsToWrite, TempAssemblyTransformIndex);
+			AssemblyTransformIndex = TempAssemblyTransformIndex;
+
+			BRANCH
+			if (AssemblyTransformIndex + NumAssemblyTransformsToWrite <= MaxAssemblyTransforms)
+			{
+				InOutAssemblyTransforms.Store<float3x4>(AssemblyTransformIndex * (uint)sizeof(float3x4), (float3x4)transpose(AssemblyTransform));
+				if (bActiveSkinning)
+				{
+					// Explicitly reload assembly transform to break dependency and shorten lifetime.
+					// TODO: This will need to be fixed up for recursive assemblies
+					const float4x4 HierarchyAssemblyTransform = LoadNaniteHierarchyAssemblyTransform(PrimitiveData.NaniteAssemblyTransformOffset, HierarchyNodeSlice.AssemblyTransformIndex);
+
+					const float4x4 PrevSkinnedAssemblyTransform = SkinNaniteHierarchyAssemblyTransform(PrimitiveData, InstanceData, HierarchyNodeSlice.AssemblyTransformIndex, HierarchyAssemblyTransform, true);
+					InOutAssemblyTransforms.Store<float3x4>((AssemblyTransformIndex + 1) * (uint)sizeof(float3x4), (float3x4)transpose(PrevSkinnedAssemblyTransform));
+
+
+					InOutAssemblyTransforms.Store<float3x4>((AssemblyTransformIndex + 2) * (uint)sizeof(float3x4), (float3x4)transpose(HierarchyAssemblyTransform));
+				}
+
+			#if DEBUG_FLAGS
+				if ((DebugFlags & NANITE_DEBUG_FLAG_WRITE_ASSEMBLY_META) != 0)
+				{
+					// write the local assembly transform index for the sake of retrieving that for debug visualizers
+					OutDebugBuffer.Store(AssemblyTransformIndex * 4u, HierarchyNodeSlice.AssemblyTransformIndex);
+				}
+			#endif
+			}
+			else
+			{
+				bVisible = false;
+				bOccluded = false;
+			}
+		}
+
+		return bVisible;
+	}
+
+	void RequestNodeStreaming(FHierarchyNodeSlice HierarchyNodeSlice)
+	{
+		if (bVisible && HierarchyNodeSlice.bLeaf)
+		{
+			RequestPageRange(OutStreamingRequests, InstanceData.NaniteRuntimeResourceID, HierarchyNodeSlice.ResourcePageRangeKey, NaniteView.StreamingPriorityCategory, StreamingPriority, NANITE_STREAMING_REQUEST_FLAG_NONE);
+		}
+	}
+
+#if CULLING_PASS == CULLING_PASS_OCCLUSION_MAIN
+	void EmitOccludedNode(uint NodeIndex, uint EnabledBitmask)
+	{
+		uint CandidateNodeIndex;
+		uint NodeStreamEnd;
+		if (AllocateCandidateNode<1u, NANITE_CULLING_CLASS_INDEX>(CandidateNodeIndex, NodeStreamEnd))
+		{
+			UpdateNodeCullArgs(OutPostNodeCullArgs, NANITE_CULLING_CLASS_INDEX, 0u, NodeStreamEnd);
+
+			FCandidateNode Node;
+			Node.Flags = CandidateNode.Flags & ~NANITE_CULLING_FLAG_TEST_LOD;
+			Node.ViewId = CandidateNode.ViewId;
+			Node.InstanceId = CandidateNode.InstanceId;
+			Node.NodeIndex = NodeIndex;
+			Node.EnabledBitmask = EnabledBitmask;
+			Node.AssemblyTransformIndex = CandidateNode.AssemblyTransformIndex;
+
+			StoreCandidateNodeData(CandidateNodes, CandidateNodeIndex, PackCandidateNode(Node), true);
+		}
+	}
+#endif
+
+	void StoreChildNode(uint StoreIndex, FHierarchyNodeSlice HierarchyNodeSlice)
+	{
+		FCandidateNode Node;
+		Node.Flags = CandidateNode.Flags | NANITE_CULLING_FLAG_TEST_LOD;
+		Node.ViewId = CandidateNode.ViewId;
+		Node.InstanceId = CandidateNode.InstanceId;
+		Node.NodeIndex = HierarchyNodeSlice.ChildStartReference;
+		Node.EnabledBitmask = NANITE_BVH_NODE_ENABLE_MASK;
+		Node.AssemblyTransformIndex = AssemblyTransformIndex;
+
+		StoreCandidateNodeData(CandidateNodes, StoreIndex, PackCandidateNode(Node), NANITE_PASS_INDEX != 0u);
+	}
+
+	void StoreCandidateRangeRecord(uint RecordIndex, FHierarchyNodeSlice HierarchyNodeSlice, uint ClusterIndex)
+	{
+		FVisibleCluster CandidateCluster;
+		CandidateCluster.Flags = CandidateNode.Flags | NANITE_CULLING_FLAG_TEST_LOD;
+		CandidateCluster.ViewId = CandidateNode.ViewId;
+		CandidateCluster.InstanceId = CandidateNode.InstanceId;
+		CandidateCluster.PageIndex = HierarchyNodeSlice.ChildStartReference >> NANITE_MAX_CLUSTERS_PER_PAGE_BITS;
+		CandidateCluster.ClusterIndex = ClusterIndex;
+		CandidateCluster.AssemblyTransformIndex = AssemblyTransformIndex;
+		CandidateCluster.DepthBucket = 0;
+		StoreVisibleCluster(CandidateClusters, RecordIndex, CandidateCluster, false);
+	}
+
+	void EmitVisibleCluster(bool bUseHWRaster, uint2 BaseClusterOffsetSWHW, uint HWClusterCounterIndex, FVisibleCluster VisibleCluster)
+	{
+		const uint ReservedBase = BaseClusterOffsetSWHW.x + BaseClusterOffsetSWHW.y;
+		uint TotalOffset = 0;
+		WaveInterlockedAddScalar_(VisibleClustersArgsSWHW[3], 1, TotalOffset);
+
+		BRANCH
+		if (ReservedBase + TotalOffset >= MaxVisibleClusters)
+		{
+			return;
+		}
+		WaveInterlockedMax(OutRasterBinBuildArgs[0], (TotalOffset + 64u) / 64u);
+
+		if (bUseHWRaster)
+		{
+			uint ClusterOffsetHW = 0;
+			WaveInterlockedAddScalar_(VisibleClustersArgsSWHW[HWClusterCounterIndex], 1, ClusterOffsetHW);
+			const uint VisibleClusterOffsetHW = ClusterOffsetHW + BaseClusterOffsetSWHW.y;
+			StoreVisibleCluster(OutVisibleClustersSWHW, (MaxVisibleClusters - 1) - VisibleClusterOffsetHW, VisibleCluster, VIRTUAL_TEXTURE_TARGET);	// HW clusters written from the top
+		}
+		else
+		{
+			uint ClusterOffsetSW = 0;
+			WaveInterlockedAddScalar_(VisibleClustersArgsSWHW[0], 1, ClusterOffsetSW);
+			const uint VisibleClusterOffsetSW = ClusterOffsetSW + BaseClusterOffsetSWHW.x;
+			StoreVisibleCluster(OutVisibleClustersSWHW, VisibleClusterOffsetSW, VisibleCluster, VIRTUAL_TEXTURE_TARGET);	// SW clusters written from the bottom
+		}
+	}
+
+	void ProcessCandidate(uint RecordIndex, uint ClusterOffset)
+	{
+		checkSlow(RecordIndex < MaxCandidateClusters);
+		const uint4 PackedCluster = LoadVisibleClusterData(CandidateClusters, RecordIndex, false);
+		FVisibleCluster VisibleCluster = UnpackVisibleCluster(PackedCluster, false);
+		VisibleCluster.ClusterIndex += ClusterOffset;
+
+		FInstanceSceneData InstanceData = GetInstanceSceneDataUnchecked(VisibleCluster.InstanceId);
+	#if NANITE_CULLING_SIMPLE
+		InstanceData.PrevLocalToWorld = InstanceData.LocalToWorld;
+	#endif
+
+		FNaniteView NaniteView = GetNaniteView(VisibleCluster.ViewId);
+		FCluster Cluster = GetCluster(VisibleCluster.PageIndex, VisibleCluster.ClusterIndex);
+		FInstanceDynamicData DynamicData = CalculateInstanceDynamicData(NaniteView, InstanceData, true);
+		const uint HWClusterCounterIndex = GetHWClusterCounterIndex(RenderFlags);
+		FPrimitiveSceneData PrimitiveData = GetPrimitiveData(InstanceData.PrimitiveId);
+		FNodeCullingBounds ClusterBounds = InitNodeCullingBounds(InstanceData, Cluster);
+	#if NANITE_CULLING_COMPLEX
+		FInstanceViewData InstanceViewData = GetInstanceViewData(InstanceData.InstanceId, NaniteView.SceneRendererPrimaryViewId);
+		const bool bIsAssemblyPartCluster = IsAssemblyPartCluster(VisibleCluster);
+		const bool bActiveSkinning = Cluster.bSkinning && InstanceViewData.bIsDeforming;
+	#else
+		const bool bIsAssemblyPartCluster = false;
+		const bool bActiveSkinning = false;
+	#endif
+
+		if (bIsAssemblyPartCluster)
+		{
+			const float4x4 AssemblyTransform = LoadAssemblyTransform(VisibleCluster.AssemblyTransformIndex);
+			BRANCH
+			if (bActiveSkinning)
+			{
+				const float4x4 LODAssemblyTransform = LoadAssemblyTransform(VisibleCluster.AssemblyTransformIndex + 2);
+				ClusterBounds = TransformNodeCullingBounds(ClusterBounds, AssemblyTransform, LODAssemblyTransform);
+			}
+			else
+			{
+				ClusterBounds = TransformNodeCullingBounds(ClusterBounds, AssemblyTransform, AssemblyTransform);
+			}
+		}
+
+		const bool bEnableWPO = (VisibleCluster.Flags & NANITE_CULLING_FLAG_ENABLE_WPO) != 0u;
+		bool bExpandWPOBounds = bEnableWPO;
+
+#if VIRTUAL_TEXTURE_TARGET
+	#if NANITE_CULLING_SIMPLE
+		const bool bInstanceDeforming = false;
+	#else
+		const bool bInstanceDeforming = GetInstanceViewData(VisibleCluster.InstanceId, NaniteView.SceneRendererPrimaryViewId).bIsDeforming;
+	#endif
+		bool bInvalidatePages = ShouldMaterialInvalidateShadowCache(PrimitiveData, bEnableWPO) || bInstanceDeforming;
+		const bool bWPOAllowed = ShouldMaterialInvalidateShadowCache(PrimitiveData, VirtualShadowMapIsWPOAllowed(PrimitiveData, NaniteView.TargetLayerIndex));
+		// Throttled LOD-delta invalidation source, kept separate from bInvalidatePages so UpdatePhysicalPages
+		// can rate-limit consumption (see VSM_MARK_PAGE_DIRTY_FLAG_INVALIDATE_LOD_DELTA / r.Shadow.Virtual.DeferredInvalidationBudget).
+		bool bInvalidateFromSteamingLODDelta = false;
+		// We always need to expand the bounds even if WPO is distance disabled because we still need to
+		// mark the whole region in case it starts animating next frame/in the future.
+		bExpandWPOBounds = bWPOAllowed;
+#endif
+
+		TransformNodeCullingBounds(NaniteView, PrimitiveData, InstanceData, Cluster, (FHierarchyNodeSlice)0, true, bIsAssemblyPartCluster, VisibleCluster.Flags, bExpandWPOBounds, ClusterBounds);
+
+		bool bUseHWRaster = false;
+
+	#if NANITE_PLATFORM_RELOAD_NANITE_VIEW
+		// While logically a no-op, this breaks the SSA dependencies on the original NaniteView, which helps some compilers defer member loads
+		NaniteView = GetNaniteView(VisibleCluster.ViewId);
+	#endif
+
+		FBoxCull Cull;
+		Cull.Init( NaniteView, ClusterBounds.BoxCenter, ClusterBounds.BoxExtent, InstanceData.NonUniformScale, DynamicData.LocalToTranslatedWorld, DynamicData.PrevLocalToTranslatedWorld );
+
+#if VIRTUAL_TEXTURE_TARGET
+		const bool bCacheAsStatic = (VisibleCluster.Flags & NANITE_CULLING_FLAG_CACHE_AS_STATIC) != 0u;		
+		Cull.SetupCacheDependentState(bCacheAsStatic, InstanceData.InstanceId, NaniteView.SceneRendererPrimaryViewId);
+#endif
+
+	#if NANITE_CULLING_COMPLEX
+		// If the cluster isn't already sorted into the fallback bin, and the primitive enables per-cluster displacement fallback
+		// rasterization, we can check to disable displacement at a cluster level.
+		// NOTE: We never do WPO or pixel programmable distance at the cluster level, so skip those;
+		Cull.bSkipDisplacementFadeOutDistance |= 
+			(VisibleCluster.Flags & NANITE_CULLING_FLAG_FALLBACK_RASTER) != 0 ||
+			(PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_PER_CLUSTER_DISPLACEMENT_FALLBACK_RASTER) == 0;
+		Cull.bSkipWPODisableDistance = true;
+		Cull.bSkipPixelProgrammableDistance = true;
+	#endif
+		Cull.Distance();
+		Cull.GlobalClipPlane();
+	#if NANITE_CULLING_COMPLEX
+		Cull.ProgrammableRasterDistance(PrimitiveData);
+	#endif
+
+		if (Cull.bFallbackRaster)
+		{
+			VisibleCluster.Flags |= NANITE_CULLING_FLAG_FALLBACK_RASTER;
+		}
+
+		BRANCH
+		if( Cull.bIsVisible )
+		{
+			BRANCH
+			if( CULLING_PASS != CULLING_PASS_OCCLUSION_POST || (VisibleCluster.Flags & NANITE_CULLING_FLAG_TEST_LOD) != 0 )
+			{
+				const bool bSmallEnoughToDraw = SmallEnoughToDraw(NaniteView, InstanceData, DynamicData, ClusterBounds, Cluster.LODError, Cluster.EdgeLength, bUseHWRaster);
+
+#if MATERIAL_CACHE
+				const uint TexCoordIndex = min(NANITE_MAX_UVS - 1, GetMaterialCacheUVCoordinateIndex(PrimitiveData));
+				const FUVHeader UVHeader = GetUVHeader(ClusterPageData, Cluster.PageBaseAddress + Cluster.DecodeInfoOffset, TexCoordIndex);
+
+				// Get the cluster domain range
+				float4 ClusterCacheUVMinMax = float4(
+					DecodeUVFloat(UVHeader.Min.x, UVHeader.NumMantissaBits),
+					DecodeUVFloat(UVHeader.Min.y, UVHeader.NumMantissaBits),
+					DecodeUVFloat(UVHeader.Min.x + (1u << UVHeader.NumBits.x) - 1, UVHeader.NumMantissaBits),
+					DecodeUVFloat(UVHeader.Min.y + (1u << UVHeader.NumBits.y) - 1, UVHeader.NumMantissaBits)
+				);
+
+				const float2 Min = NaniteView.MaterialCacheUnwrapMinAndInvSize.xy;
+				const float2 Max = Min + rcp(NaniteView.MaterialCacheUnwrapMinAndInvSize.zw);
+				
+				const bool bIsInUVDomain = any(ClusterCacheUVMinMax.zw >= Min) && any(ClusterCacheUVMinMax.xy <= Max);
+				Cull.bIsVisible = (bSmallEnoughToDraw || (Cluster.Flags & NANITE_CLUSTER_FLAG_STREAMING_LEAF)) && bIsInUVDomain;
+#else // MATERIAL_CACHE
+			#if VIRTUAL_TEXTURE_TARGET
+				// LOD-delta-driven invalidation: the streamed-in LOD doesn't match the requested LOD.
+				// Tracked on its own dirty-flag channel so UpdatePhysicalPages can budget-gate consumption
+				// (see VSM_MARK_PAGE_DIRTY_FLAG_INVALIDATE_LOD_DELTA). Do NOT fold into bInvalidatePages —
+				// that channel is must-respect and reserved for geometric/material reasons.
+				bInvalidateFromSteamingLODDelta = (RenderFlags & NANITE_RENDER_FLAG_INVALIDATE_VSM_ON_LOD_DELTA) != 0 && !bSmallEnoughToDraw && (Cluster.Flags & NANITE_CLUSTER_FLAG_FULL_LEAF) == 0;
+			#endif
+
+			#if DEBUG_FLAGS
+				if ((DebugFlags & NANITE_DEBUG_FLAG_DRAW_ONLY_ROOT_DATA) != 0u)
+				{
+					Cull.bIsVisible = (Cluster.Flags & NANITE_CLUSTER_FLAG_ROOT_GROUP) && (bSmallEnoughToDraw || (Cluster.Flags & NANITE_CLUSTER_FLAG_ROOT_LEAF));
+				}
+				else
+			#endif
+				{
+					Cull.bIsVisible = bSmallEnoughToDraw || (Cluster.Flags & NANITE_CLUSTER_FLAG_STREAMING_LEAF);
+				}
+#endif // MATERIAL_CACHE
+			}
+			else
+			{
+				bUseHWRaster |= (VisibleCluster.Flags & NANITE_CULLING_FLAG_USE_HW) != 0;
+			}
+		}
+
+	#if NANITE_DEPTH_BUCKETING
+		// Compute and stash DepthBucket into VisibleCluster BEFORE FrustumHZB to limit the lifetime of DynamicData.LocalToTranslatedWorld
+		VisibleCluster.DepthBucket = DepthToBucket(dot(NaniteView.ViewForward.xyz, mul(float4(Cluster.BoxBoundsCenter, 1.0f), DynamicData.LocalToTranslatedWorld).xyz));
+	#endif
+
+		// Note: Cull.PageFlagMask may be set in Cull.FrustumHZB()
+		Cull.FrustumHZB( true );
+
+		// AVBOIT force-SW extinction: drop the size heuristic, but keep clusters needing clipping on HW like the standard raster.
+		if ((RenderFlags & NANITE_RENDER_FLAG_EXTINCTION_FORCE_SW) && !(RenderFlags & NANITE_RENDER_FLAG_FORCE_HW_RASTER))
+		{
+			bUseHWRaster = false;
+		}
+
+		bUseHWRaster |= Cull.bNeedsClipping;
+
+		if( CULLING_PASS != CULLING_PASS_OCCLUSION_MAIN )
+			Cull.bIsVisible &= !Cull.bWasOccluded;
+
+		if (Cull.bIsVisible)
+		{
+			// Never classify curve cluster as HW
+			if (Cluster.bCurve)
+			{
+				bUseHWRaster = false;
+			}
+
+			if (!Cull.bWasOccluded)
+			{
+				uint2 BaseClusterOffsetSWHW = (RenderFlags & NANITE_RENDER_FLAG_HAS_PREV_DRAW_DATA) ? InTotalPrevDrawClusters[0] : 0;
+			#if CULLING_PASS == CULLING_PASS_OCCLUSION_POST
+				BaseClusterOffsetSWHW += uint2(OffsetClustersArgsSWHW[0], OffsetClustersArgsSWHW[HWClusterCounterIndex]);
+			#endif
+
+#if VIRTUAL_TEXTURE_TARGET
+				uint4 RectPages = Cull.RectPages;
+
+#if DEBUG_FLAGS
+				uint PageRectArea = GetInclusiveRectArea(RectPages);
+				if (PageRectArea >= LargePageRectThreshold)
+				{
+					WaveInterlockedAddScalar(OutStatsBuffer[0].NumLargePageRectClusters, 1);
+				}
+#endif
+				FVirtualSMLevelOffset PageTableLevelOffset = CalcPageTableLevelOffset(NaniteView.TargetLayerIndex, NaniteView.TargetMipLevel);
+				const uint MarkPageDirtyFlags = VirtualShadowMapGetMarkPageDirtyFlags(bCacheAsStatic, bInvalidatePages, bWPOAllowed, bInvalidateFromSteamingLODDelta);
+
+				uint WindowSize = bUseHWRaster ? VSM_RASTER_WINDOW_PAGES : (NANITE_LATE_VSM_PAGE_TRANSLATION ? NANITE_VSM_PAGE_TABLE_CACHE_DIM : 1);
+				for (uint WY = RectPages.y; WY <= RectPages.w; WY += WindowSize)
+				{
+					for (uint WX = RectPages.x; WX <= RectPages.z; WX += WindowSize)
+					{
+						uint2 WindowEnd = min(uint2(WX, WY) + WindowSize - 1u, RectPages.zw);
+						bool bEmitForWindow = false;
+						
+						// Clip window rect to the mapped pages.
+						uint4 ClippedWindowRect = uint4(WindowEnd, uint2(WX, WY));
+
+						for (uint Y = WY; Y <= WindowEnd.y; ++Y)
+						{
+							for (uint X = WX; X <= WindowEnd.x; ++X)
+							{
+								uint2 vPage = uint2(X, Y);
+								FVSMPageOffset PageFlagOffset = CalcPageOffset(PageTableLevelOffset, NaniteView.TargetMipLevel, vPage);
+								if (TestPageFlagMask(VirtualShadowMapGetPageFlag(PageFlagOffset), Cull.PageFlagMask))
+								{
+									if (MarkPageDirtyFlags)
+									{
+										VirtualShadowMapMarkPageDirty(PageFlagOffset, MarkPageDirtyFlags);
+									}
+
+									FShadowPhysicalPage PhysicalPageEntry = ShadowGetPhysicalPage(PageFlagOffset);
+									if (!PhysicalPageEntry.bThisLODValidForRendering)
+									{
+										// Skip this page
+										continue;
+									}
+
+									ClippedWindowRect.xy = min(ClippedWindowRect.xy, vPage);
+									ClippedWindowRect.zw = max(ClippedWindowRect.zw, vPage);
+
+									bEmitForWindow = true;
+								}
+							}
+						}
+						if (bEmitForWindow)
+						{
+							// if bEmitForWindow is true we're guaranteed to have set this to a valid rect.
+							VisibleCluster.vPage = ClippedWindowRect.xy;
+							VisibleCluster.vPageEnd = ClippedWindowRect.zw;
+							EmitVisibleCluster(bUseHWRaster, BaseClusterOffsetSWHW, HWClusterCounterIndex, VisibleCluster);
+						}
+					}
+				}
+#else
+				EmitVisibleCluster(bUseHWRaster, BaseClusterOffsetSWHW, HWClusterCounterIndex, VisibleCluster);
+#endif
+			}
+#if CULLING_PASS == CULLING_PASS_OCCLUSION_MAIN
+			else
+			{
+				uint OccludedRecordIndex;
+				uint ClusterStreamEnd;
+				uint UnusedStoredClusterCount;
+				if (AllocateCandidateClusterRange<1u, NANITE_CULLING_CLASS_INDEX, true>(1u, OccludedRecordIndex, ClusterStreamEnd, UnusedStoredClusterCount))
+				{
+					VisibleCluster.Flags |= (bUseHWRaster ? NANITE_CULLING_FLAG_USE_HW : 0u);
+					VisibleCluster.DepthBucket = 0;
+
+					UpdateClusterCullArgs(ClusterStreamEnd);
+
+					StoreVisibleCluster(CandidateClusters, OccludedRecordIndex, VisibleCluster, false);
+				}
+			}
+#endif	// CULLING_PASS_OCCLUSION_MAIN
+		}
+	}
+};
+
+[numthreads(NANITE_CULLING_GROUP_SIZE, 1, 1)]
+void NodeAndClusterCull(uint GroupID : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+#if CULLING_TYPE == NANITE_CULLING_TYPE_NODES
+	NodeCull<FNaniteTraversalClusterCullCallback>(GroupID, GroupIndex);
+#else
+	ClusterCull<FNaniteTraversalClusterCullCallback>(GroupID, GroupIndex);
+#endif
+}
+
+#endif // NANITE_HIERARCHY_TRAVERSAL
+
+RWBuffer< uint > OutOccludedInstancesArgs;
+
+RWStructuredBuffer<FQueueState>			OutQueueState;
+RWStructuredBuffer< uint2 >				InOutTotalPrevDrawClusters;
+RWBuffer< uint >						InOutMainPassRasterizeArgsSWHW;
+RWBuffer< uint >						InOutPostPassRasterizeArgsSWHW;
+
+RWByteAddressBuffer				OutInitNodeCullArgs0;
+RWByteAddressBuffer				OutInitNodeCullArgs1;
+RWByteAddressBuffer				OutInitPostNodeCullArgs0;
+RWByteAddressBuffer				OutInitPostNodeCullArgs1;
+RWByteAddressBuffer				OutInitClusterCullArgs;
+RWByteAddressBuffer				OutInitPostClusterCullArgs;
+RWBuffer<uint>					OutInitRasterBinBuildArgs;
+RWBuffer<uint>					OutInitPostRasterBinBuildArgs;
+
+[numthreads(64, 1, 1)]
+void InitArgs(uint ArgIndex : SV_DispatchThreadID)
+{
+	const uint NodeCullArgRecordCount = NANITE_CULLING_CLASS_COUNT * NANITE_NODE_CULLING_ARG_LEVEL_COUNT;
+	if (ArgIndex < NodeCullArgRecordCount)
+	{
+		InitNodeCullArgRecord(OutInitNodeCullArgs0, ArgIndex, 0u, 0u);
+		InitNodeCullArgRecord(OutInitNodeCullArgs1, ArgIndex, 0u, 0u);
+#if OCCLUSION_CULLING
+		InitNodeCullArgRecord(OutInitPostNodeCullArgs0, ArgIndex, 0u, 0u);
+		InitNodeCullArgRecord(OutInitPostNodeCullArgs1, ArgIndex, 0u, 0u);
+#endif
+	}
+
+	if (ArgIndex < 8u)
+	{
+		const uint Field = ArgIndex & 3u;
+		const uint Value = (Field == 1u || Field == 2u) ? 1u : 0u;
+		StoreArg(OutInitClusterCullArgs, ArgIndex, Value);
+#if OCCLUSION_CULLING
+		StoreArg(OutInitPostClusterCullArgs, ArgIndex, Value);
+#endif
+	}
+
+	if (ArgIndex < 3u)
+	{
+		OutInitRasterBinBuildArgs[ArgIndex] = ArgIndex != 0u ? 1u : 0u;
+#if OCCLUSION_CULLING
+		OutInitPostRasterBinBuildArgs[ArgIndex] = ArgIndex != 0u ? 1u : 0u;
+#endif
+	}
+
+	if (ArgIndex < NANITE_CANDIDATE_STREAM_COUNT)
+	{
+		const uint PassIndex = ArgIndex >> 1u;
+		const uint ClassIndex = ArgIndex & 1u;
+		OutQueueState[0].CandidateRecordCursors[PassIndex][ClassIndex] = 0u;
+		OutQueueState[0].NodeWriteOffset[PassIndex][ClassIndex] = 0u;
+	}
+
+	if (ArgIndex < 2u)
+	{
+		OutQueueState[0].NodeWriteTotal[ArgIndex] = 0u;
+	}
+
+	if (ArgIndex == 0u)
+	{
+		OutQueueState[0].TotalClusters = 0u;
+		OutQueueState[0].AssemblyTransformsWriteOffset = 0u;
+	}
+
+#if OCCLUSION_CULLING
+	if (ArgIndex < 4u)
+	{
+		OutOccludedInstancesArgs[ArgIndex] = (ArgIndex == 1u || ArgIndex == 2u) ? 1u : 0u;
+	}
+#endif
+
+	if (ArgIndex != 0u)
+	{
+		return;
+	}
+
+	const uint HWClusterCounterIndex = GetHWClusterCounterIndex(RenderFlags);
+
+	uint2 DrawnClusterCounts = 0;
+
+	DrawnClusterCounts += uint2(InOutMainPassRasterizeArgsSWHW[0], InOutMainPassRasterizeArgsSWHW[HWClusterCounterIndex]);
+	
+	const uint ArgsOffset = 0u;
+	WriteRasterizerArgsSWHW(InOutMainPassRasterizeArgsSWHW, ArgsOffset, 0, 0);
+
+#if OCCLUSION_CULLING
+	DrawnClusterCounts += uint2(InOutPostPassRasterizeArgsSWHW[0], InOutPostPassRasterizeArgsSWHW[HWClusterCounterIndex]);
+
+	WriteRasterizerArgsSWHW(InOutPostPassRasterizeArgsSWHW, ArgsOffset, 0, 0);
+#endif
+
+#if DRAW_PASS_INDEX == 1
+	InOutTotalPrevDrawClusters[ 0 ] = DrawnClusterCounts;
+#elif DRAW_PASS_INDEX == 2
+	InOutTotalPrevDrawClusters[ 0 ] += DrawnClusterCounts;
+#endif
+}
+
+RWByteAddressBuffer OutNodeCullArgs0;
+RWByteAddressBuffer OutNodeCullArgs1;
+
+[numthreads(NANITE_NODE_CULLING_ARG_LEVEL_COUNT, 1, 1)]
+void InitNodeCullArgs(uint GroupIndex : SV_GroupIndex)
+{
+	uint NumNodes = 0u;
+	uint NumGroups = 0u;
+	if (GroupIndex == 0u)
+	{
+		NumNodes = OutQueueState[0].NodeWriteOffset[0][0];
+		NumGroups = GetNodeCullGroupCount(NumNodes);
+	}
+
+	InitNodeCullArgRecord(OutNodeCullArgs0, GroupIndex, NumGroups, NumNodes);
+	InitNodeCullArgRecord(OutNodeCullArgs1, GroupIndex, 0u, 0u);
+}
+
+Buffer<uint> InMainRasterizerArgsSWHW;
+Buffer<uint> InPostRasterizerArgsSWHW;
+uint StatusMessageId;
+
+[numthreads(1, 1, 1)]
+void FeedbackStatus()
+{
+	const uint PeakNodes				= max(OutQueueState[0].NodeWriteTotal[0], OutQueueState[0].NodeWriteTotal[1]);
+	const uint PeakCandidateClusters	= OutQueueState[0].TotalClusters;
+	const uint2 PrevDrawClusters		= InTotalPrevDrawClusters[0];
+	const uint PeakVisibleClusters		= PrevDrawClusters.x + PrevDrawClusters.y
+										+ InMainRasterizerArgsSWHW[3]
+										+ InPostRasterizerArgsSWHW[3];
+	const uint PeakVisibleAssemblyParts	= OutQueueState[0].AssemblyTransformsWriteOffset;
+
+	FGPUMessageWriter Mw = GPUMessageBegin(StatusMessageId, 4U);
+	GPUMessageWriteItem(Mw, PeakNodes);
+	GPUMessageWriteItem(Mw, PeakCandidateClusters);
+	GPUMessageWriteItem(Mw, PeakVisibleClusters);
+	GPUMessageWriteItem(Mw, PeakVisibleAssemblyParts);
+}
+

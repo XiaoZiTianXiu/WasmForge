@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\Shared\UnrealEngine.csproj.props" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
+    <AssemblyName>IncludeTool</AssemblyName>
+    <RootNamespace>IncludeTool</RootNamespace>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages> <!-- remove non english resource languages -->
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\Shared\EpicGames.Core\EpicGames.Core.csproj" />
+    <ProjectReference Include="..\..\Shared\EpicGames.Build\EpicGames.Build.csproj" />
+  </ItemGroup>
+
+  <!-- For regular builds, include only the source files without Link attribute. -->
+  <ItemGroup Condition="'$(DesignTimeBuild)' != 'true'">
+    <Compile Include="../../../../Platforms/*/Source/Programs/IncludeTool/**/*.cs" />
+    <Compile Include="../../../../Restricted/*/Platforms/*/Source/Programs/IncludeTool/**/*.cs" />
+    <Compile Include="../../../../Restricted/*/Source/Programs/IncludeTool/**/*.cs" />
+  </ItemGroup>
+
+  <!-- For design-time builds (IDE), use Link attribute to organize files in Solution Explorer. -->
+  <ItemGroup Condition="'$(DesignTimeBuild)' == 'true'">
+    <Compile Include="../../../../Platforms/*/Source/Programs/IncludeTool/**/*.cs" Link="Platform/$([System.String]::Copy('%(RecursiveDir)').Replace('\', '/').Replace('Source/Programs/IncludeTool/', ''))%(Filename)%(Extension)" />
+    <Compile Include="../../../../Restricted/*/Platforms/*/Source/Programs/IncludeTool/**/*.cs" Link="Platform/$([System.String]::Copy('%(RecursiveDir)').Replace('\', '/').Replace('Source/Programs/IncludeTool/', ''))%(Filename)%(Extension)" />
+    <Compile Include="../../../../Restricted/*/Source/Programs/IncludeTool/**/*.cs" Link="Restricted/$([System.String]::Copy('%(RecursiveDir)').Replace('\', '/').Replace('Source/Programs/IncludeTool/', ''))%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

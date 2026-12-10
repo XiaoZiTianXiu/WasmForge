@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ROBOMERGE - logs (mock)</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+
+<script src="/js/dark-mode.js"></script>
+<script src="/js/jquery-3.4.1.min.js"></script>
+
+<script>
+	// Shim $.ajax to serve canned log sources and lines, filtered and paged the
+	// way the real endpoints do, so the viewer can be evaluated without a server.
+	(function () {
+		const LEVEL_RANK = { error: 0, warn: 1, info: 2, troubleshoot: 3, verbose: 4, debug: 5, silly: 6 };
+		const sources = {
+			server: true,
+			logLevel: 'debug',
+			bots: [
+				{ name: 'CORE', nodes: [
+					{ name: 'Main', displayName: 'Main', edges: ['Dev-Staging', 'Release'] },
+					{ name: 'Dev-Staging', displayName: 'Dev-Staging', edges: ['Main'] },
+					{ name: 'Release', displayName: 'Release', edges: [] }
+				] },
+				{ name: 'TOOLS', nodes: [
+					{ name: 'Main', displayName: 'Main', edges: ['Stable'] },
+					{ name: 'Stable', displayName: 'Stable Branch', edges: [] }
+				] }
+			]
+		};
+		const base = Date.now() - 600000;
+		const lines = [];
+		const add = (bot, node, edge, level, context, message) =>
+			lines.push({ seq: lines.length + 1, time: base + lines.length * 4000, bot, node, edge, level, context, message });
+		add('CORE', null, null, 'info', 'CORE', 'Bot started');
+		add('CORE', 'Main', null, 'info', 'CORE:Main', 'Checking for new changes after CL 1001');
+		add('CORE', 'Main', 'Dev-Staging', 'info', 'CORE:Main=>Dev-Staging', 'Merging CL 1002 (3 files)');
+		add('CORE', 'Main', 'Dev-Staging', 'warn', 'CORE:Main=>Dev-Staging', 'Resolve needed for 1 file');
+		add('CORE', 'Main', 'Release', 'info', 'CORE:Main=>Release', 'Nothing to merge');
+		add('CORE', 'Dev-Staging', null, 'debug', 'CORE:Dev-Staging', 'Tick took 41ms');
+		add('CORE', 'Main', 'Dev-Staging', 'error', 'CORE:Main=>Dev-Staging', 'Merge of CL 1002 blocked: conflict');
+		add('TOOLS', null, null, 'info', 'TOOLS', 'Bot started');
+		add('TOOLS', 'Main', 'Stable', 'info', 'TOOLS:Main=>Stable', 'Merging CL 77 (1 file)');
+		add(null, null, null, 'info', 'Startup', 'Branch map reloaded');
+		add(null, null, null, 'warn', 'Vault', 'Slack token not configured');
+
+		const origAjax = $.ajax.bind($);
+		$.ajax = function (settings) {
+			if (typeof settings === 'string') settings = { url: settings };
+			const url = settings.url || '';
+			const reply = (data) => {
+				const success = settings.success;
+				if (typeof success === 'function') success(data);
+				else if (Array.isArray(success)) success.forEach(fn => fn && fn(data));
+				return $.Deferred().resolve(data).promise();
+			};
+
+			if (url === '/api/logs/sources') return reply(sources);
+
+			if (url.indexOf('/api/logs?') === 0) {
+				const q = new URLSearchParams(url.substring('/api/logs?'.length));
+				const server = q.get('server') === 'true';
+				const maxRank = q.has('minLevel') ? LEVEL_RANK[q.get('minLevel')] : 6;
+					const wantedLevels = q.get('levels') ? q.get('levels').split(',') : null;
+				const limit = parseInt(q.get('limit') || '500', 10);
+				// no bot means every bot plus the server log, as the real endpoint does for an admin
+				let match = lines.filter(l => (server ? !l.bot : !q.get('bot') || l.bot === q.get('bot')) && LEVEL_RANK[l.level] <= maxRank && (!wantedLevels || wantedLevels.includes(l.level)));
+				if (!server && q.get('node')) {
+					match = match.filter(l => l.node === q.get('node') && (!q.get('edge') || l.edge === q.get('edge')));
+				}
+				const head = lines.length;
+				let out;
+				let more;
+				let nextSince = head;
+				if (q.has('since')) {
+					const after = match.filter(l => l.seq > parseInt(q.get('since'), 10));
+					out = after.slice(0, limit);
+					more = after.length > out.length;
+					if (more) nextSince = out[out.length - 1].seq;
+				}
+				else {
+					out = match.slice(-limit);
+					more = match.length > out.length;
+				}
+				const view = out.map(l => ({ seq: l.seq, time: l.time, level: l.level, context: l.context, message: l.message }));
+				return reply({ entries: view, nextSince: nextSince, more: more, gap: false, epoch: 1, reset: false });
+			}
+
+			return origAjax(settings);
+		};
+	})();
+</script>
+
+<script src="/js/save-log.js"></script>
+<script src="/js/logs.js"></script>
+<style>
+	html, body { height: 100%; }
+	body { margin: 0; padding: 0; display: flex; flex-direction: column; font-family: sans-serif; }
+	.api-header { display: flex; align-items: center; padding: 0.5em 1em; border-bottom: 1px solid var(--rm-table-border, #ddd); }
+	.api-header img { height: 2em; margin-right: 0.75em; }
+	.api-header h1 { margin: 0; font-size: 1rem; font-weight: 600; opacity: 0.8; }
+	#logControls { display: flex; flex-wrap: wrap; gap: 0.5em 1.25em; align-items: flex-end; padding: 0.5em 1em 0 1em; }
+	#logControls label { display: block; margin: 0 0 0.1em 0; font-size: 0.8rem; opacity: 0.8; }
+	#logControls select { min-width: 11rem; }
+	#logControls .form-check { padding-bottom: 0.3em; }
+	.level-menu { position: relative; min-width: 11rem; }
+	.level-menu summary { position: relative; display: block; padding-right: 1.8em; cursor: pointer; user-select: none; list-style: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+	.level-menu summary::-webkit-details-marker { display: none; }
+	.level-menu summary::after { content: ""; position: absolute; right: 0.75em; top: 50%; width: 0.4em; height: 0.4em; margin-top: -0.35em; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+	.level-menu[open] summary::after { margin-top: -0.1em; transform: rotate(225deg); }
+	.level-list { position: absolute; z-index: 20; top: 100%; left: 0; min-width: 100%; margin-top: 2px; padding: 0.4em 0.7em; white-space: nowrap;
+		border: 1px solid var(--rm-table-border, #ccc); border-radius: 4px; background: var(--rm-card-bg, #fff); box-shadow: 0 2px 6px rgba(0,0,0,0.2); }
+	.level-shortcuts { display: flex; gap: 0.9em; padding-bottom: 0.3em; margin-bottom: 0.3em; border-bottom: 1px solid var(--rm-table-border, #ddd); font-size: 0.8rem; }
+	#logControls .level-chip { display: flex; align-items: center; gap: 0.3em; margin: 0; padding: 0.1em 0; font-size: 0.85rem; opacity: 1; cursor: pointer; }
+	#logMessage { padding: 0 1em; }
+	#logMessage .alert { margin: 0.5em 0 0 0; }
+	#logPane {
+		flex: 1 1 auto; min-height: 8em; overflow: auto; margin: 0.5em 1em 1em 1em; padding: 0.5em;
+		border: 1px solid var(--rm-table-border, #ddd); border-radius: 4px;
+		background: var(--rm-card-bg, #fafafa);
+		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8rem;
+	}
+	.log-line { white-space: pre-wrap; word-break: break-word; }
+	.log-time { opacity: 0.6; }
+	.log-context { opacity: 0.75; }
+	.log-level-error { color: #c0392b; }
+	.log-level-warn { color: #b9770e; }
+	.log-level-troubleshoot, .log-level-verbose, .log-level-debug, .log-level-silly { opacity: 0.7; }
+	.log-notice { font-style: italic; opacity: 0.7; }
+	html.dark .log-level-error { color: #ff8a80; }
+	html.dark .log-level-warn { color: #ffcc80; }
+	.mock-banner {
+		padding: 0.4em 1em;
+		background: #ffeeba; color: #856404;
+		border-bottom: 2px solid #f0ad4e;
+		font-size: 0.9rem;
+	}
+	.mock-banner a { margin-left: 0.75em; color: inherit; text-decoration: underline; }
+	html.dark .mock-banner {
+		background: #4a3a1f; color: #ffeeba; border-bottom-color: #6a5a2f;
+	}
+</style>
+</head>
+<body>
+
+<div class="mock-banner">
+	<strong>MOCK &middot; /logs</strong>
+	<span>&mdash; preview of the log viewer with canned data for two bots and the server log.</span>
+	<a href="/mocks/">dashboard</a>
+	<a href="/mocks/admin.html">admin</a>
+</div>
+
+<div class="api-header">
+	<a href="/mocks/"><img id="logoimg" src="/img/logo.png" alt="Robomerge"></a>
+	<h1>Logs</h1>
+</div>
+
+<div id="logMessage"></div>
+
+<div id="logControls">
+	<div>
+		<label for="logSource">Bot</label>
+		<select id="logSource" class="form-control form-control-sm"></select>
+	</div>
+	<div>
+		<label for="logNode">Node</label>
+		<select id="logNode" class="form-control form-control-sm"></select>
+	</div>
+	<div>
+		<label for="logEdge">Edge</label>
+		<select id="logEdge" class="form-control form-control-sm"></select>
+	</div>
+	<div>
+		<label>Log level</label>
+		<details id="logLevelMenu" class="level-menu">
+			<summary id="logLevelSummary" class="form-control form-control-sm"></summary>
+			<div id="logLevels" class="level-list"></div>
+		</details>
+	</div>
+	<div class="form-check">
+		<input type="checkbox" class="form-check-input" id="logFollow" checked>
+		<label class="form-check-label" for="logFollow" style="display: inline;">Auto-scroll</label>
+	</div>
+	<div>
+		<button type="button" id="logSave" class="btn btn-sm btn-outline-secondary" title="Save the lines shown below to a file">Save</button>
+	</div>
+</div>
+
+<div id="logPane" role="log" aria-live="off"></div>
+
+</body>
+</html>

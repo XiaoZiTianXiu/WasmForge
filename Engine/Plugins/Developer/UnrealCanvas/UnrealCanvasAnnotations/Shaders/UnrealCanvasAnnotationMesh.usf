@@ -1,0 +1,121 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/UnrealCanvasAnnotationsCapture/UnrealCanvasCommon.ush"
+
+float4x4 LocalToWorld;
+float4   ColorAlpha;
+float4   MatteColor;
+float4   Params;
+float4x4 ViewProj;
+
+Texture2D<float> SceneDepth;
+uint TargetW;
+uint TargetH;
+uint SceneRectMinX;
+uint SceneRectMinY;
+uint SceneRectW;
+uint SceneRectH;
+float  OutlineThickness;
+float4 OutlineColor;
+uint   OutlineMode;
+uint   MatteMode;
+
+void MainVS(
+	float3 InPosition : ATTRIBUTE0,
+	out float4 OutColor    : TEXCOORD0,
+	out float  OutOnTop    : TEXCOORD1,
+	out float  OutFill     : TEXCOORD2,
+	out float3 OutWorld    : TEXCOORD3,
+	out float  OutEdge     : TEXCOORD4,
+	out float4 OutPosition : SV_POSITION)
+{
+	float3 LocalPos = InPosition;
+	if (OutlineMode != 0)
+	{
+		const float3 Scale = float3(length(LocalToWorld[0].xyz),
+		                            length(LocalToWorld[1].xyz),
+		                            length(LocalToWorld[2].xyz));
+		const float  MeanScale = (Scale.x + Scale.y + Scale.z) / 3.0f;
+		const float3 IsoScale = MeanScale / max(Scale, (float3)1e-4f);
+		LocalPos = InPosition * (1.0f + OutlineThickness * IsoScale);
+	}
+	const float3 World = mul(float4(LocalPos, 1.0f), LocalToWorld).xyz;
+	OutPosition = mul(float4(World, 1.0f), ViewProj);
+	OutColor    = ColorAlpha;
+	OutOnTop    = Params.y;
+	OutFill     = Params.z;
+	OutWorld    = World;
+	OutEdge     = Params.w;
+}
+
+void MainPS(
+	float4 InColor    : TEXCOORD0,
+	float  InOnTop    : TEXCOORD1,
+	float  InFill     : TEXCOORD2,
+	float3 InWorld    : TEXCOORD3,
+	float  InEdge     : TEXCOORD4,
+	float3 Bary       : SV_Barycentrics,
+	float4 SvPosition : SV_POSITION,
+	out float4 OutTarget : SV_Target0)
+{
+	const float2 OccUV = SvPosition.xy / float2(TargetW, TargetH);
+	const uint   OccSX = SceneRectMinX + (uint)(OccUV.x * (float)SceneRectW);
+	const uint   OccSY = SceneRectMinY + (uint)(OccUV.y * (float)SceneRectH);
+	const float OccSceneZ = SceneDepth.Load(int3(OccSX, OccSY, 0));
+
+	// Always-on-top skips the occlusion discard on every path, matte included.
+	[branch] if (InOnTop < 0.5f && SvPosition.z < OccSceneZ)
+	{
+		discard;
+		return;
+	}
+
+	// Matte / id-map mode: emit the caller's palette bytes unchanged - no shading, AA or transfer.
+	[branch] if (MatteMode != 0)
+	{
+		// Alpha 0 means no palette colour was set; discard so the stencil groups here survive.
+		if (MatteColor.a < 0.5f) { discard; }
+		OutTarget = float4(MatteColor.rgb, 1.0f);
+		return;
+	}
+
+	[branch] if (OutlineMode != 0)
+	{
+		OutTarget = OutlineColor;
+		return;
+	}
+
+	const float3 WorldDdx = ddx(InWorld);
+	const float3 WorldDdy = ddy(InWorld);
+	const float3 WorldNormal = UnrealCanvasSafeNormalize(cross(WorldDdx, WorldDdy), 1e-12f);
+	const float3 LightDir  = normalize(float3(0.72f, 0.45f, 0.52f));
+	const float  NdotL = saturate(abs(dot(WorldNormal, LightDir)));
+	const float  Shade = 0.28f + 0.72f * NdotL;
+	float3 Rgb = InColor.rgb * Shade;
+
+	float Edge = 0.0f;
+	[branch] if (InEdge > 1e-4f)
+	{
+		const float3 BaryWidth = fwidth(Bary) + 1e-6f;
+		const float  EdgePixels = InEdge * 50.0f;
+		const float3 Ramp = smoothstep(float3(0, 0, 0), BaryWidth * EdgePixels, Bary);
+		Edge = saturate(1.0f - min(min(Ramp.x, Ramp.y), Ramp.z));
+	}
+
+	const bool bFill = InFill > 0.5f;
+	float Alpha = InColor.a;
+	[branch] if (bFill)
+	{
+		Rgb = lerp(Rgb, Rgb * 0.15f, Edge);
+	}
+	else
+	{
+		if (Edge <= 0.0f) { discard; }
+		Alpha = InColor.a * Edge;
+		if (Alpha < 0.02f) { discard; }
+	}
+
+	OutTarget = float4(Rgb, Alpha);
+}

@@ -1,0 +1,14 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// The executable's resources, which the splash, the windows, the taskbar and Explorer read: the engine's message box
+// dialogs (without them startup prompts fail silently), version info naming the app, and the app's icon.
+#include "Runtime/Launch/Resources/Windows/PCLaunch.rc"
+
+// Default.rc2 would add the engine's icon under the ID the engine loads; the app's own takes that ID below.
+#undef BUILD_ICON_FILE_NAME
+#define PROJECT_PRODUCT_NAME Unreal Canvas
+#define PROJECT_PRODUCT_IDENTIFIER UnrealCanvasApp
+#include "../Build/Windows/Resources/Default.rc2"
+
+IDICON_UEGame ICON "UnrealCanvasApp.ico"

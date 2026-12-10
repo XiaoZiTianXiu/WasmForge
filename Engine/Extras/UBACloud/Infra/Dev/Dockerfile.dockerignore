@@ -1,0 +1,18 @@
+# Context is the repository root; send only what the Dockerfile copies.
+*
+!Directory.Build.props
+!Directory.Build.targets
+!Directory.Packages.props
+!Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64
+!Engine/Source/Programs/Shared
+!Engine/Extras/UBACloud/.editorconfig
+!Engine/Extras/UBACloud/Directory.Build.props
+!Engine/Extras/UBACloud/Directory.Packages.props
+!Engine/Extras/UBACloud/UBACloud
+!Engine/Extras/UBACloud/Infra/Image
+Engine/Source/**/bin
+Engine/Source/**/obj
+Engine/Extras/UBACloud/**/bin
+Engine/Extras/UBACloud/**/obj
+Engine/Source/**/*.Tests
+Engine/Extras/UBACloud/Infra/Image/tests

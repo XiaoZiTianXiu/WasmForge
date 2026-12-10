@@ -1,0 +1,24 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Gameplay Capture Interfaces",
+	"Description": "Shared modular-feature interfaces used by GameplayCapture related plugins. Hosts engine-level declarations so these plugins can interoperate without depending on each other.",
+	"Category": "Gameplay",
+	"CreatedBy": "Epic Games, Inc.",
+	"CreatedByURL": "https://epicgames.com",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "GameplayCaptureInterfaces",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

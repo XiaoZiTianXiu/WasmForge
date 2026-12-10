@@ -1,0 +1,5 @@
+# Written by BuildForMac.sh for Python 3.13.17.
+target=universal2
+macos_deployment_target=14.0
+optional_modules=libedit ncurses
+disabled_modules=_dbm _gdbm _tkinter

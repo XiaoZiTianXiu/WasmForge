@@ -1,0 +1,20 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "StormSyncCoreDelegates.h"
+
+FStormSyncCoreDelegates::FOnRequestImportBuffer FStormSyncCoreDelegates::OnRequestImportBuffer;
+FStormSyncCoreDelegates::FOnRequestImportFile FStormSyncCoreDelegates::OnRequestImportFile;
+FStormSyncCoreDelegates::FOnFileImported FStormSyncCoreDelegates::OnFileImported;
+FStormSyncCoreDelegates::FOnPakAssetExtracted FStormSyncCoreDelegates::OnPakAssetExtracted;
+FStormSyncCoreDelegates::FOnPreStartSendingBuffer FStormSyncCoreDelegates::OnPreStartSendingBuffer;
+FStormSyncCoreDelegates::FOnStartSendingBuffer FStormSyncCoreDelegates::OnStartSendingBuffer;
+FStormSyncCoreDelegates::FOnReceivingBytes FStormSyncCoreDelegates::OnReceivingBytes;
+FStormSyncCoreDelegates::FOnTransferComplete FStormSyncCoreDelegates::OnTransferComplete;
+FStormSyncCoreDelegates::FOnServiceDiscoveryConnection FStormSyncCoreDelegates::OnServiceDiscoveryConnection;
+FStormSyncCoreDelegates::FOnServiceDiscoveryStateChange FStormSyncCoreDelegates::OnServiceDiscoveryStateChange;
+FStormSyncCoreDelegates::FOnServiceDiscoveryReceivedWakeup FStormSyncCoreDelegates::OnServiceDiscoveryReceivedWakeup;
+FStormSyncCoreDelegates::FOnServiceDiscoveryServerStatusChange FStormSyncCoreDelegates::OnServiceDiscoveryServerStatusChange;
+FStormSyncCoreDelegates::FOnServiceDiscoveryDisconnection FStormSyncCoreDelegates::OnServiceDiscoveryDisconnection;
+FStormSyncCoreDelegates::FOnStormSyncServerStarted FStormSyncCoreDelegates::OnStormSyncServerStarted;
+FStormSyncCoreDelegates::FOnStormSyncServerStopped FStormSyncCoreDelegates::OnStormSyncServerStopped;

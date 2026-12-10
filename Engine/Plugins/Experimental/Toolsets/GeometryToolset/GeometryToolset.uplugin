@@ -1,0 +1,31 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "Geometry Toolset",
+	"Description": "Gives AI assistants the ability to author procedural geometry — spawn DynamicMesh actors, append primitive shapes (boxes, cylinders, cones, spheres, capsules, tori), and compose them with boolean operations (union, subtract, intersect). Designed as a substrate-level toolset that other toolsets (BlockoutToolset, future Vehicle/Vegetation toolsets) can compose with. Editor-only.",
+	"Category": "Other",
+	"EditorOnly": true,
+	"CanContainContent": true,
+	"IsExperimentalVersion": true,
+	"NoRedist": true,
+	"EnabledByDefault": false,
+	"Modules": [
+		{
+			"Name": "GeometryToolset",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": ["Editor"]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ToolsetRegistry",
+			"Enabled": true
+		},
+		{
+			"Name": "GeometryScripting",
+			"Enabled": true
+		}
+	]
+}

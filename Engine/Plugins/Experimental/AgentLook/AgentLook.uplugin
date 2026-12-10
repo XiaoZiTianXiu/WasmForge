@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Agent Look",
+	"Description": "Fixed-view camera driver for look comparisons (UE 5.9): Look.Run <views.json> puts the player's view on each listed camera, settles, captures (engine screenshot and/or a page shot marker) and reports UE_RUN markers. Off by default.",
+	"Category": "Testing",
+	"CreatedBy": "Epic Games, Inc.",
+	"CreatedByURL": "https://epicgames.com",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "AgentLook",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

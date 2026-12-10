@@ -1,0 +1,86 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+#include "CompositeCommon.ush"
+#include "/Plugin/CompositeCore/Public/CompositeTextureSampling.ush"
+
+#define INPUT_PASS_TEXTURE_MEMBER(StructName, MemberType, MemberName) MemberType StructName##_##MemberName;
+
+#define INPUT_PASS_TEXTURE(StructName) \
+	INPUT_PASS_TEXTURE_MEMBER(StructName, Texture2D, Texture) \
+	INPUT_PASS_TEXTURE_MEMBER(StructName, SamplerState, Sampler) \
+    INPUT_PASS_TEXTURE_MEMBER(StructName, uint, bInvertedAlpha) \
+    INPUT_PASS_TEXTURE_MEMBER(StructName, uint, SourceEncoding) \
+	INPUT_PASS_TEXTURE_MEMBER(StructName, uint, ReconstructionMask)
+
+INPUT_PASS_TEXTURE(Input);
+SCREEN_PASS_TEXTURE_VIEWPORT(InputViewport)
+INPUT_PASS_TEXTURE(Mask);
+SCREEN_PASS_TEXTURE_VIEWPORT(MaskViewport)
+float2 DisplayGamma;
+
+FScreenTransform SvPositionToInputTextureUV;
+FScreenTransform SvPositionToMaskTextureUV;
+
+uint MaskSourceChannel;
+uint bInputIsPremultiplied;
+uint bPremultipliedInDisplaySpace;
+uint bInvert;
+
+void MainPS(
+    float4 SvPosition : SV_POSITION,
+    out float4 OutColor : SV_Target0
+    )
+{
+    float2 InputUV = ApplyScreenTransform(SvPosition.xy, SvPositionToInputTextureUV);
+    float2 MaskUV = ApplyScreenTransform(SvPosition.xy, SvPositionToMaskTextureUV);
+
+	FCompositeTextureSampling InputSampling = MakeCompositeTextureSampling(
+		InputViewport_Extent, float4(InputViewport_UVViewportBilinearMin, InputViewport_UVViewportBilinearMax),
+		Input_SourceEncoding, DisplayGamma.x, Input_bInvertedAlpha);
+
+	FCompositeTextureSampling MaskSampling = MakeCompositeTextureSampling(
+		MaskViewport_Extent, float4(MaskViewport_UVViewportBilinearMin, MaskViewport_UVViewportBilinearMax),
+		Mask_SourceEncoding, DisplayGamma.x, Mask_bInvertedAlpha);
+
+	float4 InputColor = CompositeSampleTexture(Input_Texture, Input_Sampler, InputUV, InputSampling, Input_ReconstructionMask);
+	float4 MaskColor = CompositeSampleTexture(Mask_Texture, Mask_Sampler, MaskUV, MaskSampling, Mask_ReconstructionMask);
+
+	float AlphaMask = saturate(MaskColor[MaskSourceChannel]);
+	AlphaMask = select(bInvert > 0, 1.0f - AlphaMask, AlphaMask);
+
+	// Optionally unpremultiply, in display space when the input was premultiplied in display
+	// (e.g. an Ultimatte fill where the upstream processor multiplied by the matte in sRGB).
+	BRANCH
+	if (bInputIsPremultiplied > 0)
+	{
+		BRANCH
+		if (bPremultipliedInDisplaySpace > 0)
+		{
+			const float3 RgbDisp = LinearToSrgb(InputColor.rgb);
+			const float3 StraightDisp = saturate(RgbDisp * SafeRcp(saturate(AlphaMask)));
+			InputColor.rgb = sRGBToLinear(StraightDisp);
+		}
+		else
+		{
+			InputColor = Unpremultiply(InputColor);
+		}
+	}
+
+	// Apply mask to alpha.
+	InputColor.a *= AlphaMask;
+
+	// Optionally re-premultiply (in linear, against the new alpha).
+	InputColor = select(bInputIsPremultiplied > 0, Premultiply(InputColor), InputColor);
+
+	// Optionally re-invert alpha
+	InputColor.a = InvertAlpha(InputColor.a, Input_bInvertedAlpha);
+
+	// Optionally re-encode
+	InputColor.rgb = CompositeEncode(InputColor.rgb, Input_SourceEncoding, DisplayGamma.y);
+
+	OutColor = InputColor;
+}

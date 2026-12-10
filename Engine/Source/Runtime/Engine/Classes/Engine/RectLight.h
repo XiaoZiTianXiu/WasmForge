@@ -1,0 +1,24 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UObject/ObjectMacros.h"
+#include "Engine/Light.h"
+#include "RectLight.generated.h"
+
+UCLASS(ClassGroup=(Lights, RectLights), ComponentWrapperClass, MinimalAPI, meta=(ChildCanTick))
+class ARectLight : public ALight
+{
+	GENERATED_UCLASS_BODY()
+
+	UPROPERTY(BlueprintReadOnly, VisibleAnywhere, Category="Light", meta=(ExposeFunctionCategories="RectLight,Rendering|Lighting"))
+	TObjectPtr<class URectLightComponent> RectLightComponent;
+
+#if WITH_EDITOR
+	//~ Begin AActor Interface.
+	ENGINE_API virtual void EditorApplyScale(const FVector& DeltaScale, const FVector* PivotLocation, bool bAltDown, bool bShiftDown, bool bCtrlDown) override;
+	//~ End AActor Interface.
+#endif
+};

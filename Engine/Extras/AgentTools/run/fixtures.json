@@ -1,0 +1,50 @@
+{
+ "about": "The engine's generic run fixtures. Projects add or override fixtures with --fixtures <file.json> in the same shape. Placeholders: {harness}, {frame_log}, {marker_log}, {exit_after_ready:<s>} expand from 'switches'; {project} is the stage's project name. On Wasm the UE_RUN lines are always printed, the page passes -UERunTimeOrigin itself (so the web harness drops {time_origin}) and the bridge honours -UERunExitAfterReady; -UERunMarkerLog, -UERunFrameLog and -ResultFile are native-runner outputs (Wasm ignores them; the self-test page reads them). native_run.py fills {time_origin} with the launch time. Until a build reads a switch, UE ignores it and the run is ended by the harness's stop rules (stop_after_ready, stop_after, timeout).",
+ "switches": {
+  "harness": "-UERunHarness",
+  "time_origin": "-UERunTimeOrigin={epoch_ms}",
+  "frame_log": "-UERunFrameLog={path}",
+  "marker_log": "-UERunMarkerLog={path}",
+  "exit_after_ready": "-UERunExitAfterReady={seconds}",
+  "result_file": "-ResultFile={path}"
+ },
+ "saved": {
+  "web": "/{project}/Saved/Web/",
+  "frame_log": "framelog.csv",
+  "marker_log": "markers.txt"
+ },
+ "fixtures": {
+  "boot": {"about": "load to READY, then 10 s (start-up: cold, warm, pair; the boot gate)",
+           "args": "-log {harness} {time_origin} {frame_log} {marker_log} {exit_after_ready:10}", "stop_after_ready": 15, "stop_after": 0,
+           "timeout": 300, "expect": {"ready": true}, "frames": false, "net": "300mbit"},
+  "idle": {"about": "60 s standing still after READY (frame-time baseline without gameplay load)",
+           "args": "-log {harness} {time_origin} {frame_log} {marker_log} {exit_after_ready:60} -dpcvars=t.MaxFPS=0,r.VSync=0",
+           "stop_after_ready": 65, "stop_after": 0, "timeout": 400, "expect": {"ready": true}, "frames": true},
+  "perf": {"about": "the project's perf view: 10 s warm-up, then 30 s measured (frame time, hitches)",
+           "args": "-log {harness} {time_origin} {frame_log} {marker_log} {exit_after_ready:40} -dpcvars=t.MaxFPS=0,r.VSync=0",
+           "stop_after_ready": 45, "stop_after": 0, "timeout": 400, "expect": {"ready": true, "warmup_s": 10}, "frames": true},
+  "soak": {"about": "30 minutes after READY with memory samples every 10 s (the weekly soak)",
+           "args": "-log {harness} {time_origin} {frame_log} {marker_log} {exit_after_ready:1800}", "stop_after_ready": 1810,
+           "stop_after": 0, "timeout": 2100, "expect": {"ready": true}, "frames": true, "mem_every": 10, "stall_s": 600},
+  "page": {"about": "a page without engine markers, ended by --stop-on <regex> or the timeout (shells, loaders)",
+           "args": "", "stop_after_ready": 0, "stop_after": 0, "timeout": 120, "expect": {}, "frames": false},
+  "reload": {"about": "load to READY, then a hard reload 3 s later (shift-reload: an active service worker that does not control the page); passes when the reloaded page reaches READY",
+             "args": "-log {harness} {time_origin} {frame_log} {marker_log}", "stop_after_ready": 10, "stop_after": 0, "timeout": 300,
+             "page": ["--input-anchor", "READY", "--input", "3:reload=hard"],
+             "expect": {"ready": true, "reload_ready": true}, "frames": false, "net": "300mbit"},
+  "look": {"about": "The project's start view, three page shots 6, 8 and 10 s after READY (look_a, look_b for the A/A spread, look), no input, 60 Hz cap; compare with Engine/Extras/AgentTools/look/compare.py",
+           "args": "-log {harness} {time_origin} {frame_log} {marker_log} -dpcvars=t.MaxFPS=60", "stop_after_ready": 14, "stop_after": 0,
+           "timeout": 300, "page": ["--input-anchor", "READY", "--input", "6:shot=look_a;8:shot=look_b;10:shot=look"],
+           "expect": {"ready": true}, "frames": false, "net": "none"},
+  "touch": {"about": "The engine's default touch interface (DefaultVirtualJoysticks) on an emulated touch screen at 1920x1080 (--touch): the left stick held forward 5 s from 15 s after READY, the right stick right 5 s from 33 s, both 4 s from 51 s; displayall overlays the player's location and control rotation (Development builds) and page shots touch_0 to touch_3 between the holds (touch_held during the first) record them. The holds are 12 s apart because a page shot can block the step loop for several seconds on a slow tier.",
+            "args": "-log {harness} {time_origin} {frame_log} {marker_log} -dpcvars=t.MaxFPS=60", "stop_after_ready": 75, "stop_after": 0,
+            "timeout": 300, "page": ["--touch", "--input-anchor", "READY", "--input",
+            "2:exec=displayall CapsuleComponent RelativeLocation;2:exec=displayall PlayerController ControlRotation;3:shot=touch_0;15:touch=1:start:253,827;15.3:touch=1:move:253,767;15.6:touch=1:move:253,687;17:shot=touch_held;20:touch=1:end;20.5:shot=touch_1;33:touch=2:start:1667,827;33.3:touch=2:move:1727,827;33.6:touch=2:move:1807,827;38:touch=2:end;38.5:shot=touch_2;51:touch=3:start:253,827;51:touch=4:start:1667,827;51.3:touch=3:move:253,687;51.3:touch=4:move:1807,827;55:touch=3:end;55:touch=4:end;55.5:shot=touch_3"],
+            "expect": {"ready": true}, "frames": false, "net": "none"},
+  "smoke": {"about": "an Wasm test program (WasmSmoke, WebGPUHello, WasmRuntimeTest): WEBSMOKE/WEBGPUHELLO PASS, then exit",
+            "args": "-log", "stop_after_ready": 0, "stop_after": 0, "timeout": 180, "expect": {"smoke": true}, "frames": false}
+ },
+ "native_fixtures": {
+  "boot": {"timeout": 300}, "idle": {"timeout": 400}, "perf": {"timeout": 400}, "soak": {"timeout": 2100}, "smoke": {"timeout": 180}
+ }
+}

@@ -1,0 +1,33 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Modules/ModuleManager.h"
+
+/**
+ * The public interface to this module
+ */
+class FOptionalMobileFeaturesBPLibraryModule :
+	public IModuleInterface
+{
+	//--------------------------------------------------------------------------
+	// Module functionality
+	//--------------------------------------------------------------------------
+public:
+	/**
+	 * Singleton-like access to this module's interface.  This is just for convenience!
+	 * Beware of calling this during the shutdown phase, though.  Your module might have been unloaded already.
+	 *
+	 * @return Returns singleton instance, loading the module on demand if needed
+	 */
+	static inline FOptionalMobileFeaturesBPLibraryModule& Get()
+	{
+		return FModuleManager::LoadModuleChecked< FOptionalMobileFeaturesBPLibraryModule >( "OptionalMobileFeaturesBPLibrary" );
+	}
+
+private:
+	virtual void StartupModule() override;
+	virtual void ShutdownModule() override;
+};
+

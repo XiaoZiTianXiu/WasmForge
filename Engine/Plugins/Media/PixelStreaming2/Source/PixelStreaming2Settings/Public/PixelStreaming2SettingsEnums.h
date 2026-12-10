@@ -1,0 +1,19 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "PixelStreaming2SettingsEnums.generated.h"
+
+/**
+ * @brief The possible stream types Editor Streaming supports. 
+ * 
+ */
+UENUM()
+enum class EPixelStreaming2EditorStreamTypes : uint8
+{
+	/** `LevelEditorViewport` will stream just the level editor */
+	LevelEditorViewport = 0,
+	/** `Editor` will stream the full editor and any of its child windows */
+	Editor = 1
+};

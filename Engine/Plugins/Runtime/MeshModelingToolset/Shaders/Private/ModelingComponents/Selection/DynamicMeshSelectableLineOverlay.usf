@@ -1,0 +1,136 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "DynamicMeshSelectableOverlayCommon.ush"
+#include "DynamicMeshSelectableOcclusion.ush"
+#include "DynamicMeshSelectableLine.ush"
+#include "DynamicMeshSelectableLineOverlayAttributes.ush"
+
+float LineWidthPixels;
+uint bDrawSelected;
+float4 SoftSelectedColor;
+
+struct FLineOverlayVertexShaderInput
+{
+	uint InstancedQuadVertexIndex : SV_VertexID;
+	float3 LineStartPosition : ATTRIBUTE0;
+	float3 LineEndPosition : ATTRIBUTE1;
+	uint LineSelectionFlags : ATTRIBUTE2;
+	float2 LineStartAndEndSoftWeight : ATTRIBUTE3;
+};
+
+struct FLineOverlayInterpolants
+{
+	float4 Position : SV_POSITION;
+	nointerpolation uint LineSelectionFlags : TEXCOORD0;
+	nointerpolation float4 LineStartAndEndPixels : TEXCOORD1;
+	nointerpolation float2 LineStartAndEndDepth : TEXCOORD2;
+	nointerpolation float3 LineStartLocalPosition : TEXCOORD3;
+	nointerpolation float3 LineEndLocalPosition : TEXCOORD4;
+	nointerpolation float2 LineStartAndEndClipW : TEXCOORD5;
+	nointerpolation float2 LineStartAndEndSoftWeight : TEXCOORD6;
+};
+
+float4 GetNotSelectedColor(float InSoftWeight)
+{
+	if (InSoftWeight <= 0.0f)
+	{
+		return UnselectedColor;
+	}
+
+	const float4 ZeroWeightColor = float4(0.0f, 0.0f, 0.0f, SoftSelectedColor.a);
+	return InSoftWeight < 0.5f
+		? lerp(ZeroWeightColor, SoftSelectedColor, InSoftWeight * 2.0f)
+		: lerp(SoftSelectedColor, SelectedColor, saturate(InSoftWeight * 2.0f - 1.0f));
+}
+
+void LineOverlayVS(FLineOverlayVertexShaderInput In, out FLineOverlayInterpolants Out)
+{
+	Out = (FLineOverlayInterpolants)0;
+	Out.LineSelectionFlags = In.LineSelectionFlags;
+
+	const bool bLineSelectedOrHovered = (Out.LineSelectionFlags & (LineSelectedFlag | LineHoveredFlag)) != 0u;
+	if ((Out.LineSelectionFlags & LineBackFacingFlag) != 0u || bLineSelectedOrHovered != (bDrawSelected != 0u))
+	{
+		Out.Position = CulledClipPosition;
+		return;
+	}
+
+	FLineQuadVertex QuadVertex;
+	if (!TryExpandLineQuadVertex(
+		In.InstancedQuadVertexIndex, In.LineStartPosition, In.LineEndPosition, LocalToClip, ViewSize, LineWidthPixels,
+		QuadVertex))
+	{
+		Out.Position = CulledClipPosition;
+		return;
+	}
+
+	Out.Position = QuadVertex.Position;
+	Out.LineStartAndEndPixels = QuadVertex.LineStartAndEndPixels;
+	Out.LineStartAndEndDepth = QuadVertex.LineStartAndEndDepth;
+	Out.LineStartLocalPosition = QuadVertex.LineStartLocalPosition;
+	Out.LineEndLocalPosition = QuadVertex.LineEndLocalPosition;
+	Out.LineStartAndEndClipW = QuadVertex.LineStartAndEndClipW;
+	Out.LineStartAndEndSoftWeight = lerp(
+		In.LineStartAndEndSoftWeight.xx, In.LineStartAndEndSoftWeight.yy, QuadVertex.LineStartAndEndParameter);
+}
+
+void LineOverlayPS(
+	FLineOverlayInterpolants In,
+	out float4 OutColor : SV_Target0
+#if OVERLAY_XRAY
+	, out float OutDepth : SV_Depth
+#endif
+	)
+{
+	const bool bSelected = (In.LineSelectionFlags & LineSelectedFlag) != 0u;
+	const bool bHovered = (In.LineSelectionFlags & LineHoveredFlag) != 0u;
+
+	const FLineFragment Fragment = EvaluateLineFragment(
+		In.Position.xy, In.LineStartAndEndPixels, In.LineStartAndEndClipW, In.LineStartLocalPosition, In.LineEndLocalPosition,
+		LineWidthPixels);
+	const float FragmentCoverage = Fragment.Coverage;
+	const float LineLocalParameter = Fragment.LineLocalParameter;
+
+	const float LineDeviceDepth = lerp(In.LineStartAndEndDepth.x, In.LineStartAndEndDepth.y, Fragment.LineParameter);
+#if OVERLAY_XRAY
+	if (FragmentCoverage <= 0.0f)
+	{
+		discard;
+	}
+
+	// Occlusion only dims here; the x-ray depth sorts lines against each other and against points.
+	// The quad extends past the line ends, so the depth comes from the nearest point on the line, not the quad.
+	const bool bOccluded = IsLineFragmentOccluded(
+		Fragment.LinePixelPosition, Fragment.LineLocalPosition, ViewSize, SceneDepthJitterPixels, VisibilityTriangleIndex);
+	OutDepth = (bSelected || bHovered) ? NudgeDeviceDepthTowardView(LineDeviceDepth, LineWidthPixels * 0.5f) : LineDeviceDepth;
+#else
+	if (FragmentCoverage <= 0.0f
+		|| IsLineFragmentOccluded(
+			Fragment.LinePixelPosition, Fragment.LineLocalPosition, ViewSize, SceneDepthJitterPixels, VisibilityTriangleIndex))
+	{
+		discard;
+	}
+
+	float SurfaceDeviceDepth;
+	const bool bOnTargetSurface = TryGetSurfaceDeviceDepth(In.Position.xy, SurfaceDeviceDepth);
+	const float SceneTestDeviceDepth = bOnTargetSurface ? SurfaceDeviceDepth : LineDeviceDepth;
+	if (IsOccludedByScene(SceneTestDeviceDepth, int2(In.Position.xy)))
+	{
+		discard;
+	}
+#endif
+
+	const float4 NotSelectedColor = lerp(
+		GetNotSelectedColor(In.LineStartAndEndSoftWeight.x),
+		GetNotSelectedColor(In.LineStartAndEndSoftWeight.y),
+		LineLocalParameter);
+#if OVERLAY_XRAY
+	const float4 BaseOverlayColor = GetOverlayColor(bSelected, bHovered, NotSelectedColor);
+	const float4 OverlayColor = bOccluded ? DimOccludedOverlayColor(BaseOverlayColor) : BaseOverlayColor;
+#else
+	const float4 OverlayColor = GetOverlayColor(bSelected, bHovered, NotSelectedColor);
+#endif
+	OutColor = PremultiplyOverlayColor(OverlayColor, FragmentCoverage * saturate(OverlayColor.a));
+}

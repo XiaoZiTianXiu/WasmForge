@@ -1,0 +1,21 @@
+{
+	"DefaultProfile": "Nightly",
+	"Profiles": {
+		"Local": {
+			"Description": "Local dev iteration. Compiles only for the installed local GPU's adapter family. Useful on dev workstations; on build machines without a recent driver this will typically compile nothing.",
+			"LocalAdapter": true
+		},
+		"Standard": {
+			"Description": "Main production set. Intended for scheduled standard builds. No filters defined yet; profile is disabled until real filter content is added.",
+			"Enabled": false
+		},
+		"Nightly": {
+			"Description": "Curated nightly matrix. Limited adapter families at the latest driver version per IHV. Expand over time as additional families are validated.",
+			"SupportedAdapterFamilies": [ "AMD_NAVI31:gfx1100", "AMD_NAVI48:gfx1201", "INTEL_BMG" ],
+			"SupportedDriverVersions": [ "Latest" ]
+		},
+		"All": {
+			"Description": "Full Cartesian product. Every discovered adapter family at every discovered driver version. Use for rare comprehensive regeneration runs."
+		}
+	}
+}

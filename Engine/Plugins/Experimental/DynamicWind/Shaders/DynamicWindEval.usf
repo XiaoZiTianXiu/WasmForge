@@ -1,0 +1,1706 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/BoneTransform.ush"
+#include "/Engine/Shared/SkinningDefinitions.h"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#include "/Engine/Private/Skinning/SkinningDataDecode.ush"
+
+#include "Shared/DynamicWindCommon.h"
+
+StructuredBuffer<FDynamicWindSkeletonData>      SkeletonBuffer;
+ByteAddressBuffer                               BoneDataBuffer;
+ByteAddressBuffer                               DirectionalBoneDataBuffer;
+FCompressedBoneTransformRWBuffer                TransformBuffer;
+Texture2D<float4>                               WindTexture;
+SamplerState                                    WindSampler;
+
+#if DYNAMIC_WIND_EXTERNAL_VOLUMES
+Texture3D<float4>                               ExternalVolumeTextures_0;
+Texture3D<float4>                               ExternalVolumeTextures_1;
+Texture3D<float4>                               ExternalVolumeTextures_2;
+Texture3D<float4>                               ExternalVolumeTextures_3;
+SamplerState                                    ExternalVolumeSampler;
+float4x4                                        ExternalWorldToVolumeUV[DYNAMIC_WIND_MAX_EXTERNAL_VOLUMES];
+DECLARE_SCALAR_ARRAY(float, ExternalVelocityToMeters, DYNAMIC_WIND_MAX_EXTERNAL_VOLUMES);
+uint                                            NumExternalVolumes;
+#endif
+
+StructuredBuffer<FDynamicWindLeafTrackHeader>            LeafHeaderBuffer;
+StructuredBuffer<FDynamicWindIntegrateTrackHeader>       IntegrateHeaderBuffer;
+ByteAddressBuffer                                        LeafBonePathBuffer;
+StructuredBuffer<FDynamicWindForce>                      ForceBuffer;
+StructuredBuffer<FDynamicWindForceHistorySample>         ForceHistoryBuffer;
+StructuredBuffer<FDynamicWindForceTemporalEventData>     TemporalEventBuffer;
+StructuredBuffer<FDynamicWindPushCapsule>                PushCapsuleBuffer;
+RWStructuredBuffer<FDynamicWindBendState>                BendStateBufferUAV;
+StructuredBuffer<FDynamicWindBendState>                  BendStateBufferSRV;
+RWStructuredBuffer<FDynamicWindWorldState>               WorldStateBufferUAV;
+StructuredBuffer<FDynamicWindWorldState>                 WorldStateBufferSRV;
+RWStructuredBuffer<FDynamicWindIntegrateOutput>          LocalRotationBufferUAV;
+StructuredBuffer<FDynamicWindIntegrateOutput>            LocalRotationBufferSRV;
+StructuredBuffer<float>                                  ShedBandPhaseBuffer;
+
+float  Time;
+float  DeltaTime;
+float  WindSpeed;
+float  WindAmplitude;
+float3 WindDirection;
+float4 Debug;
+uint   bIsFirstFrameAfterClear;
+float  ShedBandFmin;               // shed phase bank: low frequency edge (Hz)
+float  ShedBandFmax;               // shed phase bank: high frequency edge (Hz)
+float  FlutterWindRampStart;       // wind speed (m/s) at which the flutter wind-ramp begins.
+float  FlutterWindRampEnd;         // wind speed (m/s) at which the flutter wind-ramp reaches its End values.
+float  FlutterFrequencyScaleStart; // freq multiplier (×natural×group) at/below WindRampStart.
+float  LogFlutterFrequencyRange;   // precomputed log2(End/Start): geometric (log) frequency ramp.
+float  FlutterAmplitudeScaleStart; // intensity multiplier on the shedding force at/below WindRampStart.
+float  LogFlutterAmplitudeRange;   // precomputed log2(End/Start): geometric (log) amplitude ramp.
+uint   FlutterDebugIsolate;        // debug: 1 = output flutter (mode H) only, suppress sway; 2 = sway only.
+float  TorsionRigiditySqrtScale;   // sqrt(GJ/EI). 0 disables twist (bending params applied to all three axes).
+float  FadeStagger;                // binary trunk/branch fade duration split.
+uint   NumBones;
+uint   TrackHeaderBaseIndex;
+
+// === WIND PARAMETERS ===============================================================================================================================
+
+// Wind speed and amplitude modulations
+#define DYNAMIC_WIND_SPEED_MOD 1.25f
+#define DYNAMIC_WIND_AMPLITUDE_MOD 3.0f
+
+// Flat value added to the final amplitude
+#define DYNAMIC_WIND_BEND_OFFSET 0.1f
+
+// Attenuation modifier based on the wind direction
+#define DYNAMIC_WIND_ALIGN_ATTENUATION 0.5f
+
+// SPECIFIC FOR BRANCHES
+
+// Attenuation modifier based on the bone height (0-1 normalized on skeleton height)
+#define DYNAMIC_WIND_HEIGHT_ATTENUATION 0.1f
+
+// Modulation of the angle of the torsion rotation of a branch
+#define DYNAMIC_WIND_TORSION_MOD 0.5f
+
+// Attenuation by branch length
+#define DYNAMIC_WIND_LONG_BRANCH_SPEED_MOD 0.5f
+#define DYNAMIC_WIND_LONG_BRANCH_MAX 500.0f
+#define DYNAMIC_WIND_LONG_BRANCH_MIN 100.0f
+
+// Gust speed
+#define DYNAMIC_WIND_GUST_SPEED_MIN 0.05f
+#define DYNAMIC_WIND_GUST_SPEED_MAX 0.1f
+
+// === FORCE-MODE WIND FIELD TUNING ==========================================
+//
+// SpeedTurbulence: 3-octave WindWave drive on the wind speed (multiplicative).
+//   *_RATE   = how fast each octave evolves (larger = faster)
+//   *_AMP    = octave's contribution before the overall amplitude
+//   _AMP_OVERALL scales the summed octaves; output multiplies into wind speed
+//               as (1 + SpeedTurbulence)
+
+// 0 = fully coherent; higher = shorter spatial coherence length. Units: cycles per meter.
+#define DYNAMIC_WIND_TURBULENCE_SPATIAL_WAVENUMBER 1.0f
+#define DYNAMIC_WIND_TURB_LOW_RATE       0.08f
+#define DYNAMIC_WIND_TURB_MID_RATE       0.2f
+#define DYNAMIC_WIND_TURB_HIGH_RATE      0.6f
+#define DYNAMIC_WIND_TURB_MID_AMP        0.7f
+#define DYNAMIC_WIND_TURB_HIGH_AMP       0.4f
+#define DYNAMIC_WIND_TURB_AMP_OVERALL    0.23f
+
+// GustEnvelope: slow weather pulse multiplier on wind speed.
+// Envelope = lerp(FLOOR, CEILING, 0.5 + 0.5 * WindWave(Time * RATE)), so the
+// wind speed swings between FLOOR× and CEILING× of authored WindSpeed.
+// All wind-driven physics (turbulence, drag, shedding, flutter ramp) gates
+// automatically because they all derive from this scaled wind speed; force
+// impulses and push capsules are not affected (they use their own authored
+// magnitudes).
+//   _RATE     = larger = shorter/more-frequent lulls.
+//               WindWave's dominant beat period is 2/RATE seconds, so a value
+//               of 0.1 gives ~20 s peak-to-peak (~10 s lull, ~10 s swell).
+//   _FLOOR    = wind multiplier at deepest lull (0 = dead calm, 1 = nominal).
+//   _CEILING  = wind multiplier at peak gust.
+#define DYNAMIC_WIND_ENV_RATE            0.02f
+#define DYNAMIC_WIND_ENV_FLOOR           0.5f
+#define DYNAMIC_WIND_ENV_CEILING         1.5f
+
+// ReynoldsTurb: per-bone additive XY jitter from the noise texture.
+//   _SPATIAL_SCALE = 1/world-cm; larger = bones meters apart sample differently
+//   _TIME_RATE     = texture drift rate (along wind direction)
+//   _AMP           = ±this × BaseWindSpeed of XY jitter per axis
+#define DYNAMIC_WIND_REYNOLDS_SPATIAL_SCALE  0.001f
+#define DYNAMIC_WIND_REYNOLDS_TIME_RATE      0.25f
+#define DYNAMIC_WIND_REYNOLDS_AMP            0.2f
+
+// Mode-H flutter attenuation for trunk bones at LOW wind.
+// Trunk flutter is scaled by lerp(this, 1.0, WindRampT) -- the floor at WindRampStart, rising to
+// 1.0 at WindRampEnd. The result is then multiplied by _TRUNK_RATE below, so these describe the
+// ramp only, not the final strength.
+//   1.0  = no wind attenuation (trunks flutter at _TRUNK_RATE at all wind speeds).
+//   0.0  = trunks never flutter at low wind, ramping to _TRUNK_RATE at high wind.
+//   0.25 = trunks shed at a quarter of the ramp at low wind.
+#define DYNAMIC_WIND_FLUTTER_TRUNK_SCALE     0.0f
+
+// Flat mode-H flutter multiplier for trunk bones, applied at ALL wind speeds. Unlike
+// _TRUNK_SCALE above this is not ramped out by wind. Scales the shed torque driving the
+// oscillator, not its frequency and not the bend clamp, so the 1:10 reading holds only
+// while neither mode is clamped. 1.0 = no reduction.
+#define DYNAMIC_WIND_FLUTTER_TRUNK_RATE      0.1f
+
+// Flutter phase controls: 1.0 = 1 cycle/m of radial spatial phase; 0.15 = phase-noise strength.
+// 15 cm = spatial clump size used to give nearby bones a shared phase with mild variation.
+#define DYNAMIC_WIND_FLUTTER_SPATIAL_WAVENUMBER 1.0f
+#define DYNAMIC_WIND_FLUTTER_PHASE_NOISE_AMPLITUDE 0.15f
+#define DYNAMIC_WIND_FLUTTER_SPATIAL_BUCKET_SIZE_CM 15.0f
+
+// ===========================================================================
+
+uint GetBoneDataAddress(uint BoneDataOffset, uint BoneIndex)
+{
+	return (BoneDataOffset + BoneIndex) * uint(sizeof(FDynamicWindBoneData));
+}
+
+uint GetDirectionalBoneDataAddress(uint BoneDataOffset, uint BoneIndex)
+{
+	return (BoneDataOffset + BoneIndex) * uint(sizeof(FDynamicWindBoneDirectionalData));
+}
+
+float RemapValue(float Value, float InLow, float InHigh, float OutLow, float OutHigh)
+{
+	return OutLow + (Value - InLow) * (OutHigh - OutLow) / (InHigh - InLow);
+}
+
+FQuat QuatAttenuate(FQuat Q1, half Attenuation)
+{
+	const FQuat Q0 = QuatIdentity();
+	const half C = dot(Q0, Q1);
+	return normalize(lerp(Q0, C < 0.0f ? -Q1 : Q1, Attenuation));
+}
+
+float WindFlow(const float RandomValue, const float Distance = 0.0f, const float BlendByGroup = 0.0f, const float ChainLength = 0.0f, float TrunkBlend = 0.0f)
+{
+	// Reducing the speed on lower branches to simulate wood thickness and weight
+	const float RemappedBranchLength = RemapValue(ChainLength, DYNAMIC_WIND_LONG_BRANCH_MAX, DYNAMIC_WIND_LONG_BRANCH_MIN, DYNAMIC_WIND_LONG_BRANCH_SPEED_MOD, 1.0f);
+	const float SpeedByLengthModulation = max(TrunkBlend, clamp(RemappedBranchLength, DYNAMIC_WIND_LONG_BRANCH_SPEED_MOD, 1.0f));
+
+	// 100.0f is a manual modulation to keep the speed inside human-readable range
+	const float BiasedWindSpeed = WindSpeed / 100.0f;
+	const float FlowSpeed = Time * BiasedWindSpeed * SpeedByLengthModulation * DYNAMIC_WIND_SPEED_MOD;
+	const float2 UV = float2(RandomValue, frac(Distance * RandomValue)) - float2(frac(FlowSpeed), 0.0f);
+
+	const float4 Sample = WindTexture.SampleLevel(WindSampler, UV, 0);
+
+	// Fractal Brownian noise approximation
+	float FinalIntensity = Sample.x + lerp(0.0f, Sample.w * 0.5f, BlendByGroup);
+	FinalIntensity = (DYNAMIC_WIND_BEND_OFFSET + FinalIntensity) * DYNAMIC_WIND_AMPLITUDE_MOD * WindSpeed / 100.0f;
+
+	return FinalIntensity;
+}
+
+float WindWave(float T)
+{
+	return cos(PI * T) * cos(3.0f * PI * T) * cos(5.0f * PI * T) * cos(7.0f * PI * T);
+}
+
+float WindTurbulenceWave(float T)
+{
+	return (cos(PI * T)
+		+ 0.5f  * cos(3.0f * PI * T)
+		+ 0.25f * cos(5.0f * PI * T)
+		+ 0.125f * cos(7.0f * PI * T)) * (1.0f / 1.875f);
+}
+
+float RampStrength(float X)
+{
+	return X / (X * X + 1.0f);
+}
+
+float SoftClipSigned(float X, float Limit)
+{
+	const float N = X / Limit;
+	return Limit * (N / (1.0f + abs(N)));
+}
+
+float3 SafeNormalize(float3 V, float3 Fallback)
+{
+	const float LenSq = dot(V, V);
+	return (LenSq > 1e-8f) ? V * rsqrt(LenSq) : Fallback;
+}
+
+float3 AnyPerpendicular(float3 N)
+{
+	const float3 Ref = (abs(N.z) < 0.9f) ? float3(0, 0, 1) : float3(0, 1, 0);
+	return SafeNormalize(cross(Ref, N), float3(1, 0, 0));
+}
+
+struct FBoneAxes
+{
+	float3 HorizontalAxis;   // axis to rotate about for primary bend (perpendicular to BoneForward and PushDir)
+	float3 VerticalAxis;     // axis for vertical bounce (perpendicular to BoneForward and HorizontalAxis)
+	float3 TorsionAxis;      // BoneForward; rotation about it produces shimmy
+	float  Alignment;        // [1-ALIGN_ATTENUATION .. 1]; multiplied into amplitudes — high when broadside
+	float  Orthogonality;    // [0..1]; multiplied into torsion — high when bone perpendicular to push
+};
+
+FBoneAxes ComputeBoneAxes(float3 BoneForward, float3 PushDir)
+{
+	FBoneAxes Axes;
+
+	const float Aligned = dot(BoneForward, PushDir);
+
+	// Horizontal axis perpendicular to both BoneForward and PushDir; falls back to a
+	// stable perpendicular when bone forward and push direction are nearly collinear.
+	Axes.HorizontalAxis = SafeNormalize(cross(BoneForward, PushDir), AnyPerpendicular(BoneForward));
+
+	// Vertical axis perpendicular to BoneForward in the world-up plane; falls back when
+	// the bone itself is aligned with world up.
+	Axes.VerticalAxis   = SafeNormalize(cross(BoneForward, float3(0.0f, 0.0f, 1.0f)), AnyPerpendicular(BoneForward));
+	Axes.TorsionAxis    = BoneForward;
+
+	// Use abs(Aligned) so wind aligned in either direction (parallel or anti-parallel)
+	// produces the same broadside attenuation. The bone presents the same projected area.
+	Axes.Alignment     = 1.0f - DYNAMIC_WIND_ALIGN_ATTENUATION * saturate(abs(Aligned));
+	Axes.Orthogonality = 1.0f - abs(Aligned);
+
+	return Axes;
+}
+
+float ComputeBoneDragProjection(float3 BoneForward, float3 PushDir)
+{
+	const float CosTheta = abs(dot(BoneForward, PushDir));
+	return sqrt(max(1.0f - CosTheta * CosTheta, 0.0f));
+}
+
+FQuat EvaluateCardinalBoneRotation(
+	FDynamicWindBoneData BoneData,
+	FDynamicWindSkeletonData SkeletonData,
+	uint MaxSimulationGroupIndex,
+	uint IsGroundCover,
+	uint SkeletonDataIndex,
+	uint DirectionalityIndex)
+{
+#if DYNAMIC_WIND_FORCE_REST_POSE
+	return QuatIdentity();
+#elif DYNAMIC_WIND_FORCE_FIXED_ROTATION
+	// Small rotation around world Y axis — same value applied at every bone in the chain.
+	// 0.05 radians ≈ 3 degrees. With ~5-bone chains, leaf ends up at ~15 degrees.
+	return QuatFromAxisAngle(float3(0.0f, 1.0f, 0.0f), 0.05f);
+#else
+	const uint  bIsTrunkBone   = GetBoneIsTrunkBone(BoneData);
+	const float Influence      = GetBoneInfluence(BoneData);
+	const float SliceAngle = 2.0f * PI / float(DYNAMIC_WIND_DIRECTIONALITY_SLICES);
+	const float3 SectionWindDirection = QuatRotateVector(QuatConjugate(QuatFromAxisAngle(float3(0.0f, 0.0f, 1.0f), DirectionalityIndex * SliceAngle)), WindDirection);
+	const float3 AdjustedBoneForward = QuatRotateVector(GetBoneBindPoseRotation(BoneData), float3(1.0f, 0.0f, 0.0f));
+	const FBoneAxes WindAxes = ComputeBoneAxes(AdjustedBoneForward, SectionWindDirection);
+
+	const float HeightGrad = saturate(BoneData.BindPosePosition.z / SkeletonData.SkeletonHeight);
+	// RandBBSfloat(0) returns 0, which result in an uniform rotation for all branches
+	// SkeletonDataIndex is 0 for the first registered skeleton, hence the +1
+	const float RandomValue = RandBBSfloat(((SkeletonDataIndex << 8) | DirectionalityIndex) + 1);
+
+	const float GustSpeed = lerp(DYNAMIC_WIND_GUST_SPEED_MIN, DYNAMIC_WIND_GUST_SPEED_MAX, WindSpeed / 100.0f);
+	const float GustStrength = RampStrength(WindSpeed / 100.0f);
+
+	FQuat PartialRotation;
+
+	if (bIsTrunkBone)
+	{
+		float WindX = WindWave(GustSpeed * Time + RandomValue * 17) + 0.75f;
+		WindX *= lerp(0.3f, 0.6f, HeightGrad);
+		WindX *= 0.06f * GustStrength;
+		WindX += 0.02f * Pow4(WindSpeed / 100.0f);
+
+		float WindY = WindWave(GustSpeed * Time + RandomValue * 17 + 23);
+		WindY *= lerp(0.5f, 0.4f, HeightGrad);
+		WindY *= 0.03f * GustStrength;
+		WindY *= 0.25f;
+
+		float3 BendX = cross(float3(0.0f, 0.0f, 1.0f), SectionWindDirection);
+		float3 BendY = cross(float3(0.0f, 0.0f, 1.0f), BendX);
+
+		FQuat RotateX = QuatFromAxisAngle(BendX, WindX);
+		FQuat RotateY = QuatFromAxisAngle(BendY, WindY);
+
+		PartialRotation = QuatMultiply(RotateX, RotateY);
+		PartialRotation = QuatAttenuate(PartialRotation, (1.0f - SkeletonData.GustAttenuation) * WindAmplitude);
+	}
+	else // Branches
+	{
+		const float DistanceFromOrigin = distance(BoneData.BindPosePosition, float3(0.0f, 0.0f, 0.0f));
+		const uint  RawSimGroup  = GetBoneSimulationGroupIndex(BoneData);
+		const uint  SimGroup     = (RawSimGroup == DYNAMIC_WIND_INVALID_SIMULATION_GROUP_INDEX) ? 0u : RawSimGroup;
+		const float BlendByGroup = float(SimGroup) / float(MaxSimulationGroupIndex + 1);
+		const float TrunkBlend = (float)bIsTrunkBone;
+
+		float Gust = GustStrength * max(0, WindWave(GustSpeed * (Time + 0.5f) + RandomValue * 17));
+
+		float WindFlowIntensity = WindFlow(RandomValue, DistanceFromOrigin, BlendByGroup, GetBoneChainLength(BoneData), TrunkBlend);
+		WindFlowIntensity *= lerp(0.2f, 0.4f, Pow2(HeightGrad));
+		WindFlowIntensity *= Gust * (4 + 8 * cos(0.4f * Time + RandomValue * 17 + frac(DistanceFromOrigin * RandomValue) * 1777)) + 1.0f;
+
+		WindFlowIntensity = SoftClipSigned(WindFlowIntensity, PI);
+
+		PartialRotation = QuatFromAxisAngle(WindAxes.HorizontalAxis, WindFlowIntensity * Influence * WindAxes.Alignment);
+
+		// Add torsion to branches positioned orthogonally to wind direction
+		const FQuat TorsionRotation = QuatFromAxisAngle(WindAxes.TorsionAxis, DYNAMIC_WIND_TORSION_MOD * WindFlowIntensity * Influence * WindAxes.Orthogonality);
+		PartialRotation = QuatMultiply(PartialRotation, TorsionRotation);
+
+		float WindBounce = WindWave(0.2f * Time + RandomValue * 13 + frac(DistanceFromOrigin * RandomValue) * 1777);
+		WindBounce *= 0.25f * RampStrength(WindSpeed / 100.0f);
+		WindBounce *= Gust * 8 + 1;
+
+		FQuat VerticalRotation = QuatFromAxisAngle(WindAxes.VerticalAxis, WindBounce * Influence);
+		PartialRotation = QuatMultiply(VerticalRotation, PartialRotation);
+
+		// Attenuate branch final rotation on lower branches
+		const float RawHeightBlend = BoneData.BindPosePosition.z / SkeletonData.SkeletonHeight;
+		const float FinalHeightBlend = max(IsGroundCover, RemapValue(RawHeightBlend, 0.0f, 1.0f, DYNAMIC_WIND_HEIGHT_ATTENUATION, 1.0f));
+		PartialRotation = QuatAttenuate(PartialRotation, FinalHeightBlend * WindAmplitude);
+	}
+
+	return PartialRotation;
+#endif // DYNAMIC_WIND_FORCE_REST_POSE
+}
+
+void ClosestPointsBetweenSegments(
+	float3 P1, float3 Q1,
+	float3 P2, float3 Q2,
+	out float3 ClosestOnSeg1,
+	out float3 ClosestOnSeg2)
+{
+	const float3 D1 = Q1 - P1;
+	const float3 D2 = Q2 - P2;
+	const float3 R  = P1 - P2;
+
+	const float A = dot(D1, D1);
+	const float E = dot(D2, D2);
+	const float F = dot(D2, R);
+
+	float S = 0.0f;
+	float T = 0.0f;
+
+	if (A <= 1e-6f && E <= 1e-6f)
+	{
+		// Both segments degenerate to points.
+		ClosestOnSeg1 = P1;
+		ClosestOnSeg2 = P2;
+		return;
+	}
+
+	if (A <= 1e-6f)
+	{
+		// Seg1 is a point.
+		T = saturate(F / E);
+	}
+	else
+	{
+		const float C = dot(D1, R);
+		if (E <= 1e-6f)
+		{
+			S = saturate(-C / A);
+		}
+		else
+		{
+			const float B = dot(D1, D2);
+			const float Denom = A * E - B * B;
+			S = (Denom != 0.0f) ? saturate((B * F - C * E) / Denom) : 0.0f;
+			T = (B * S + F) / E;
+			if (T < 0.0f)
+			{
+				T = 0.0f;
+				S = saturate(-C / A);
+			}
+			else if (T > 1.0f)
+			{
+				T = 1.0f;
+				S = saturate((B - C) / A);
+			}
+		}
+	}
+
+	ClosestOnSeg1 = P1 + D1 * S;
+	ClosestOnSeg2 = P2 + D2 * T;
+}
+
+
+// Headroom below MaxBendAngle for the soft-limited equilibrium, so the oscillator can overshoot its
+// target without the recombined state meeting the hard clamp.
+static const float EquilibriumSoftLimitScale = 0.9f;
+
+// Soft-limit a vector magnitude. NewMag = Limit * tanh(Mag / Limit) — saturates smoothly at Limit.
+float3 SoftLimitMagnitude(float3 V, float Limit)
+{
+	const float Mag = length(V);
+	if (Mag < 1e-6f || Limit < 1e-6f)
+	{
+		return V;
+	}
+	const float NewMag = Limit * tanh(Mag / Limit);
+	return V * (NewMag / Mag);
+}
+
+void ClampBendMagnitude(inout float3 BendDir, inout float3 BendVel, float MaxMag)
+{
+	const float MagSq = dot(BendDir, BendDir);
+	if (MagSq > MaxMag * MaxMag && MagSq > 1e-8f)
+	{
+		const float  InvMag     = rsqrt(MagSq);
+		const float3 OutwardDir = BendDir * InvMag;
+		BendDir = OutwardDir * MaxMag;
+
+		const float OutwardVel = dot(BendVel, OutwardDir);
+		if (OutwardVel > 0.0f)
+		{
+			BendVel -= OutwardDir * OutwardVel;
+		}
+	}
+}
+
+struct FOscillatorParams
+{
+	float Omega;             // natural angular frequency (rad/s)
+	float Zeta;              // damping ratio
+	float ZetaOmega;         // Zeta·Omega, precomputed (used in ExpDecay and the blend, 3×)
+	float OmegaD;            // damped angular frequency = Omega·sqrt(1-Zeta²)
+	float InvInertia;       // 1/(kg*m^2), used by damping ratio
+	float InverseEquilibriumRigidity; // 1/(N*m^2), used by curvature equilibrium
+	float MaxBendAngle;
+	uint  bUseHardBendClamp;
+};
+
+FOscillatorParams MakeSwayOscillator(FDynamicWindBoneData B, bool bHardClamp)
+{
+	FOscillatorParams P;
+	P.Omega        = (2.0f * PI) * B.NaturalFreqHz;
+	P.InvInertia   = B.InvInertia;
+	P.InverseEquilibriumRigidity = B.InverseEquilibriumRigidity;
+	P.Zeta         = saturate(B.Damping * B.InvInertia / (2.0f * max(P.Omega, 1e-6f)));
+	P.ZetaOmega    = P.Zeta * P.Omega;
+	P.OmegaD       = P.Omega * sqrt(max(1.0f - P.Zeta * P.Zeta, 1e-8f));
+	P.MaxBendAngle = GetBoneMaxBendAngle(B);
+	P.bUseHardBendClamp = bHardClamp ? 1u : 0u;
+	return P;
+}
+
+FOscillatorParams MakeTwistOscillator(FOscillatorParams Bend, float SqrtInertiaRatio, float SqrtRigidityScale, float Dt)
+{
+	const float SafeSqrtRatio    = max(SqrtInertiaRatio, 1e-3f);
+	const float SafeSqrtRigidity = max(SqrtRigidityScale, 1e-4f);
+	const float MaxOmega         = (0.25f * PI) / max(Dt, 1e-4f);
+
+	FOscillatorParams P;
+	P.InvInertia                 = Bend.InvInertia / (SafeSqrtRatio * SafeSqrtRatio);
+	P.InverseEquilibriumRigidity = Bend.InverseEquilibriumRigidity / (SafeSqrtRigidity * SafeSqrtRigidity);
+	P.Omega                      = min(Bend.Omega * SafeSqrtRigidity / SafeSqrtRatio, MaxOmega);
+	P.Zeta                       = saturate(Bend.Zeta / (SafeSqrtRigidity * SafeSqrtRatio));
+	P.ZetaOmega                  = P.Zeta * P.Omega;
+	P.OmegaD                     = P.Omega * sqrt(max(1.0f - P.Zeta * P.Zeta, 1e-8f));
+	P.MaxBendAngle               = Bend.MaxBendAngle;
+	P.bUseHardBendClamp          = Bend.bUseHardBendClamp;
+	return P;
+}
+
+FOscillatorParams MakeFlutterOscillator(FOscillatorParams Sway, float FreqMult, float MaxBendMult)
+{
+	// The multiplier reaches here straight from per-group bone data, which can author it at zero.
+	const float SafeFreqMult = max(FreqMult, 1e-4f);
+
+	FOscillatorParams P;
+	P.Omega        = Sway.Omega * SafeFreqMult;
+	P.InvInertia   = Sway.InvInertia;
+	P.InverseEquilibriumRigidity = Sway.InverseEquilibriumRigidity / (SafeFreqMult * SafeFreqMult);
+	P.Zeta         = 1.0f;   // critically damped (unused by the critical integrator, set for clarity)
+	P.ZetaOmega    = P.Omega;
+	P.OmegaD       = 0.0f;   // unused
+	P.MaxBendAngle = Sway.MaxBendAngle * MaxBendMult;
+	P.bUseHardBendClamp = 0u;
+	return P;
+}
+
+void IntegrateOscillatorCore(inout float3 BendDir, inout float3 BendVel, float3 EquilibriumBend, FOscillatorParams P, float Dt)
+{
+	if (Dt > 0.0f && P.Omega > 1e-4f)
+	{
+		const float ExpDecay = exp(-P.ZetaOmega * Dt);
+		float SinTerm, CosTerm;
+		sincos(P.OmegaD * Dt, SinTerm, CosTerm);
+
+		const float3 A = BendDir - EquilibriumBend;
+		const float3 B = (BendVel + P.ZetaOmega * A) / P.OmegaD;
+		BendDir = EquilibriumBend + ExpDecay * (A * CosTerm + B * SinTerm);
+		BendVel = -P.ZetaOmega * (BendDir - EquilibriumBend) + P.OmegaD * ExpDecay * (B * CosTerm - A * SinTerm);
+	}
+}
+
+void IntegrateOscillator(inout float3 BendDir, inout float3 BendVel, float3 ExternalTorque, FOscillatorParams P, float Dt)
+{
+	// A near-zero MaxBend means "rigid" (e.g. trunk base bones). The soft limiter early-outs when
+	// its limit is < 1e-6 (returns the bend UNCHANGED), so a rigid bone would otherwise flop to its
+	// full equilibrium. Force the hard clamp — it projects bend to MaxBend (≈0), pinning the bone.
+	bool bHardClamp = (P.bUseHardBendClamp != 0u) || (P.MaxBendAngle <= 0.01f);
+
+	if (Dt > 0.0f && P.Omega > 1e-4f)
+	{
+		const float ExpDecay = exp(-P.ZetaOmega * Dt);
+		float SinTerm, CosTerm;
+		sincos(P.OmegaD * Dt, SinTerm, CosTerm);
+
+		float3 EquilibriumBend = ExternalTorque * P.InverseEquilibriumRigidity;
+		if (!bHardClamp)
+		{
+			EquilibriumBend = SoftLimitMagnitude(EquilibriumBend, P.MaxBendAngle * EquilibriumSoftLimitScale);
+		}
+
+		IntegrateOscillatorCore(BendDir, BendVel, EquilibriumBend, P, Dt);
+	}
+
+	if (bHardClamp)
+	{
+		ClampBendMagnitude(BendDir, BendVel, P.MaxBendAngle);
+	}
+}
+
+void IntegrateOscillatorCritical(inout float3 BendDir, inout float3 BendVel, float3 ExternalTorque, FOscillatorParams P, float Dt)
+{
+	if (Dt > 0.0f && P.Omega > 1e-4f)
+	{
+		const float3 EquilibriumBend = ExternalTorque * P.InverseEquilibriumRigidity;
+
+		const float3 y0 = BendDir - EquilibriumBend;
+		const float3 w  = BendVel + P.Omega * y0;     // modified velocity
+		const float  E  = exp(-P.Omega * Dt);
+		const float3 yNew = (y0 + w * Dt) * E;
+		BendDir = EquilibriumBend + yNew;
+		BendVel = w * E - P.Omega * yNew;
+	}
+
+	ClampBendMagnitude(BendDir, BendVel, P.MaxBendAngle);
+}
+
+// Sample the global vortex-shedding phase bank at frequency f (Hz). Crossfades the two log-spaced
+// bands bracketing f, so the phase stays continuous as f ramps.
+float SampleSheddingBank(float f, float SeedPhase01)
+{
+	const float N     = (float)DYNAMIC_WIND_NUM_SHED_BANDS;
+	const float bandF = clamp((N - 1.0f) * log2(max(f, 1e-4f) / ShedBandFmin)
+	                          / log2(max(ShedBandFmax / ShedBandFmin, 1.0001f)), 0.0f, N - 1.0f);
+	const uint  b0 = (uint)floor(bandF);
+	const uint  b1 = min(b0 + 1u, (uint)(N - 1.0f));
+	const float w  = bandF - (float)b0;
+	const float p0 = ShedBandPhaseBuffer[b0] + SeedPhase01;
+	const float p1 = ShedBandPhaseBuffer[b1] + SeedPhase01;
+	return lerp(sin(p0 * (2.0f * PI)), sin(p1 * (2.0f * PI)), w);
+}
+
+struct FWindTorque
+{
+	float3 Drag;            // drag torque, vector-summed (mean force cancels for opposing — correct for sway)
+	float3 ShedAmp;         // per-source: shed-lift torque vector. aggregate: UNIT flutter direction (local).
+	float  ShedEnergy;      // |ShedAmp| per source; Σ|ShedAmp| aggregate (never cancels)
+	float  DynamicPressure; // 0.5·ρ·RelSpeed² per source; Σ aggregate (direction-agnostic ramp driver)
+};
+
+float ComputeSpatialClumpPhase(float3 BindPosePosition)
+{
+	const float3 Bucket = floor(BindPosePosition / DYNAMIC_WIND_FLUTTER_SPATIAL_BUCKET_SIZE_CM);
+	return frac(dot(Bucket, float3(12.9898f, 78.233f, 37.719f)));
+}
+
+FWindTorque ComputeWindFieldTorque(
+	FDynamicWindBoneData BoneData,
+	FDynamicWindBoneAero Aero,
+	float3 BoneForwardCurrent,
+	float3 BoneGlobalPos,
+	float3 ParentGlobalPos,
+	FQuat  BoneGlobalRot,
+	uint   SkeletonBoneIndex,
+	float3 WindVelInput,
+	float3 BoneVel,
+	float  PhaseSeed,
+	float  SpatialClumpPhase,
+	float  TurbulenceScale,
+	float  TurbulenceRate)
+{
+	const float DragArea         = BoneData.DragArea;
+	const float DragCoeff        = GetBoneDragCoeff(BoneData);
+	const float SheddingCoeff    = GetBoneSheddingCoefficient(BoneData);
+
+	const float AirDensity = 1.225f;
+	const float BaseWindSpeed = length(WindVelInput);
+	if (BaseWindSpeed <= 1e-3f)
+	{
+		FWindTorque Zero;
+		Zero.Drag = float3(0, 0, 0);
+		Zero.ShedAmp = float3(0, 0, 0);
+		Zero.ShedEnergy = 0.0f;
+		Zero.DynamicPressure = 0.0f;
+		return Zero;
+	}
+
+	const float3 BaseWindDir = WindVelInput / BaseWindSpeed;
+
+	const float BoneSeed = distance(BoneData.BindPosePosition, float3(0.0f, 0.0f, 0.0f)) * 0.01f * DYNAMIC_WIND_TURBULENCE_SPATIAL_WAVENUMBER;
+	const float Seed     = PhaseSeed + BoneSeed;
+	const float TurbTime = Time * TurbulenceRate;
+	const float Octave1  = WindTurbulenceWave(TurbTime * DYNAMIC_WIND_TURB_LOW_RATE  + Seed * 0.5f);
+	const float Octave2  = WindTurbulenceWave(TurbTime * DYNAMIC_WIND_TURB_MID_RATE  + Seed * 1.3f) * DYNAMIC_WIND_TURB_MID_AMP  * TurbulenceScale;
+	const float Octave3  = WindTurbulenceWave(TurbTime * DYNAMIC_WIND_TURB_HIGH_RATE + Seed * 2.7f) * DYNAMIC_WIND_TURB_HIGH_AMP * TurbulenceScale;
+	const float SpeedTurbulence = (Octave1 + Octave2 + Octave3) * DYNAMIC_WIND_TURB_AMP_OVERALL;
+	const float EnvT01      = 0.5f + 0.5f * WindTurbulenceWave(Time * DYNAMIC_WIND_ENV_RATE + PhaseSeed * 0.13f);
+	const float GustEnvelope = lerp(DYNAMIC_WIND_ENV_FLOOR, DYNAMIC_WIND_ENV_CEILING, EnvT01);
+	const float2 ClumpTexOffset = float2(SpatialClumpPhase, frac(SpatialClumpPhase * 7.0f));
+	const float2 TexCoord = BoneData.BindPosePosition.xy * DYNAMIC_WIND_REYNOLDS_SPATIAL_SCALE + BaseWindDir.xy * (TurbTime * DYNAMIC_WIND_REYNOLDS_TIME_RATE + PhaseSeed * 0.05f) + ClumpTexOffset;
+	const float TurbR = WindTexture.SampleLevel(WindSampler, TexCoord, 0).r * 2.0f - 1.0f;
+	const float TurbG = WindTexture.SampleLevel(WindSampler, TexCoord + 0.13f, 0).g * 2.0f - 1.0f;
+	const float3 RawTurb = float3(TurbR, TurbG, 0.0f);
+	const float3 CrossTurb = RawTurb - BaseWindDir * dot(RawTurb, BaseWindDir);
+	const float3 ReynoldsTurb = CrossTurb * (BaseWindSpeed * DYNAMIC_WIND_REYNOLDS_AMP * TurbulenceScale * GustEnvelope);
+
+	const float3 BaseWind = BaseWindDir * (BaseWindSpeed * (1.0f + SpeedTurbulence) * GustEnvelope);
+	const float3 WindVel  = BaseWind + ReynoldsTurb;
+	const float3 ApparentWindVel = WindVel - BoneVel;
+	const float  RelSpeed = length(ApparentWindVel);
+
+	FWindTorque Out;
+	Out.Drag            = float3(0, 0, 0);
+	Out.ShedAmp         = float3(0, 0, 0);
+	Out.ShedEnergy      = 0.0f;
+	Out.DynamicPressure = 0.5f * AirDensity * RelSpeed * RelSpeed;
+
+	if (RelSpeed > 1e-3f)
+	{
+		const float3 ApparentWindDir = ApparentWindVel / RelSpeed;
+
+#if DYNAMIC_WIND_DIRECTIONAL_TORSION
+		const float3 LocalWindDir = QuatRotateVector(QuatConjugate(BoneGlobalRot), ApparentWindDir);
+		const float  OpticalDepth = EvaluateOcclusionOpticalDepthSH(Aero.OcclusionSH0, Aero.OcclusionSH1, Aero.OcclusionSH8, ApparentWindDir);
+		const float  Transmittance = exp(-OpticalDepth);
+		const float  PhysicalArea  = DragArea * Aero.PhysicalAreaRatio;
+		const float  ProjFactor    = EvaluateProjectedAreaShape(Aero, LocalWindDir) * Transmittance;
+		const float3 LocalCoP      = EvaluateDirectionalCenterOfPressure(Aero, LocalWindDir);
+#else
+		const float  CosTheta        = abs(dot(BoneForwardCurrent, ApparentWindDir));
+		const float  ProjFactor      = sqrt(saturate(1.0f - CosTheta * CosTheta));
+		const float3 LocalCoP        = GetBoneCenterOfPressureOffset(BoneData);
+#endif
+
+#if DYNAMIC_WIND_DIRECTIONAL_TORSION
+		const float ForceArea = PhysicalArea;
+#else
+		const float ForceArea = DragArea;
+#endif
+
+		const float3 DragForceVec = ApparentWindDir * (Out.DynamicPressure * ForceArea * DragCoeff * ProjFactor);
+
+		float3 LiftForceVec = float3(0, 0, 0);
+		if (SheddingCoeff > 0.0f)
+		{
+			const float3 LateralAxis = SafeNormalize(cross(ApparentWindDir, BoneForwardCurrent), AnyPerpendicular(ApparentWindDir));
+			LiftForceVec = LateralAxis * (SheddingCoeff * Out.DynamicPressure * ForceArea * ProjFactor);
+		}
+
+		const float3 ForcePoint = BoneGlobalPos + QuatRotateVector(BoneGlobalRot, LocalCoP);
+		const float3 Lever      = (ForcePoint - ParentGlobalPos) * 0.01f;
+
+		Out.Drag       = cross(Lever, DragForceVec);
+		Out.ShedAmp    = cross(Lever, LiftForceVec);
+		Out.ShedEnergy = length(Out.ShedAmp);
+	}
+
+	return Out;
+}
+
+#if DYNAMIC_WIND_EXTERNAL_VOLUMES
+
+void AddExternalVolumeTorque(
+	Texture3D<float4> VolumeTexture,
+	uint   VolumeIndex,
+	FDynamicWindBoneData BoneData,
+	float3 BoneForwardCurrent,
+	float3 BoneWorldPos,
+	float3 BoneGlobalPos,
+	float3 ParentGlobalPos,
+	FQuat  BoneGlobalRot,
+	uint   SkeletonBoneIndex,
+	float3 BoneVel,
+	float  SpatialClumpPhase,
+	float3 InstanceAxisX,
+	float3 InstanceAxisY,
+	float3 InstanceAxisZ,
+	FDynamicWindBoneAero Aero,
+	inout float3 DragTorque,
+	inout float3 ShedAmpAccum,
+	inout float  ShedEnergySum,
+	inout float  SumDynamicPressure)
+{
+	const float3 VolumeUVW = mul(float4(BoneWorldPos, 1.0f), ExternalWorldToVolumeUV[VolumeIndex]).xyz;
+	if (any(VolumeUVW < 0.0f) || any(VolumeUVW > 1.0f))
+	{
+		return;
+	}
+
+	const float3 VolumeVelocityWS = VolumeTexture.SampleLevel(ExternalVolumeSampler, VolumeUVW, 0).xyz
+		* GET_SCALAR_ARRAY_ELEMENT(ExternalVelocityToMeters, VolumeIndex);
+
+	// The rest of the torque math runs in instance space, so rotate the sampled vector into it. The axes are
+	// normalized, which leaves the magnitude in m/s to match how the global wind branch builds its velocity
+	// from a rotated direction and an unscaled speed.
+	const float3 VolumeVelocity = float3(
+		dot(VolumeVelocityWS, InstanceAxisX),
+		dot(VolumeVelocityWS, InstanceAxisY),
+		dot(VolumeVelocityWS, InstanceAxisZ));
+
+	const FWindTorque T = ComputeWindFieldTorque(
+		BoneData, Aero, BoneForwardCurrent,
+		BoneGlobalPos, ParentGlobalPos,
+		BoneGlobalRot, SkeletonBoneIndex,
+		VolumeVelocity, BoneVel, 0.0f, SpatialClumpPhase, 1.0f, 1.0f);
+
+	DragTorque         += T.Drag;
+	ShedAmpAccum       += T.ShedAmp;
+	ShedEnergySum      += T.ShedEnergy;
+	SumDynamicPressure += T.DynamicPressure;
+}
+
+#endif
+
+struct FHistorySelection
+{
+	uint OlderIndex;
+	uint NewerIndex;
+	float Alpha;
+	bool bAnySampleArrived;
+	bool bBracketFound;
+};
+
+float GetHistoryArrivalTime(FDynamicWindForceHistorySample Sample, float3 WorldPosition)
+{
+	return Sample.SampleTime + length(WorldPosition - Sample.Origin) / max(Sample.PropagationSpeed, 1.0f);
+}
+
+FHistorySelection SelectHistory(
+	uint HistoryOffset,
+	uint HistoryCount,
+	float3 WorldPosition)
+{
+	FHistorySelection Selection = (FHistorySelection)0;
+	if (HistoryCount == 0u)
+	{
+		return Selection;
+	}
+
+	uint NewerIndex = HistoryCount - 1u;
+	FDynamicWindForceHistorySample Newer = ForceHistoryBuffer[HistoryOffset + NewerIndex];
+	float NewerArrival = GetHistoryArrivalTime(Newer, WorldPosition);
+	if (NewerArrival <= Time)
+	{
+		Selection.bAnySampleArrived = true;
+		Selection.OlderIndex = NewerIndex;
+		Selection.NewerIndex = NewerIndex;
+	}
+
+	LOOP while (NewerIndex > 0u)
+	{
+		const uint OlderIndex = NewerIndex - 1u;
+		const FDynamicWindForceHistorySample Older = ForceHistoryBuffer[HistoryOffset + OlderIndex];
+		const float OlderArrival = GetHistoryArrivalTime(Older, WorldPosition);
+		if (!Selection.bAnySampleArrived && OlderArrival <= Time)
+		{
+			Selection.bAnySampleArrived = true;
+			Selection.OlderIndex = OlderIndex;
+			Selection.NewerIndex = OlderIndex;
+		}
+
+		if (Time >= min(OlderArrival, NewerArrival) && Time <= max(OlderArrival, NewerArrival))
+		{
+			float LowerAlpha = 0.0f;
+			float UpperAlpha = 1.0f;
+			const bool bArrivalIncreases = NewerArrival >= OlderArrival;
+			UNROLL for (uint Iteration = 0u; Iteration < 8u; ++Iteration)
+			{
+				const float MiddleAlpha = 0.5f * (LowerAlpha + UpperAlpha);
+
+				FDynamicWindForceHistorySample Middle = Older;
+				Middle.Origin           = lerp(Older.Origin, Newer.Origin, MiddleAlpha);
+				Middle.SampleTime       = lerp(Older.SampleTime, Newer.SampleTime, MiddleAlpha);
+				Middle.PropagationSpeed = lerp(Older.PropagationSpeed, Newer.PropagationSpeed, MiddleAlpha);
+
+				const float MiddleArrival = GetHistoryArrivalTime(Middle, WorldPosition);
+				if ((MiddleArrival < Time) == bArrivalIncreases)
+				{
+					LowerAlpha = MiddleAlpha;
+				}
+				else
+				{
+					UpperAlpha = MiddleAlpha;
+				}
+			}
+
+			Selection.OlderIndex = OlderIndex;
+			Selection.NewerIndex = NewerIndex;
+			Selection.Alpha = 0.5f * (LowerAlpha + UpperAlpha);
+			Selection.bBracketFound = true;
+			break;
+		}
+
+		NewerIndex = OlderIndex;
+		Newer = Older;
+		NewerArrival = OlderArrival;
+	}
+
+	return Selection;
+}
+
+float3 WorldPositionToInstance(
+	float3 WorldPosition,
+	float4 InstanceToWorld0,
+	float4 InstanceToWorld1,
+	float4 InstanceToWorld2)
+{
+	const float3 Translation = float3(InstanceToWorld0.w, InstanceToWorld1.w, InstanceToWorld2.w);
+	const float3 RelativePosition = WorldPosition - Translation;
+	return float3(
+		dot(RelativePosition, InstanceToWorld0.xyz) / max(dot(InstanceToWorld0.xyz, InstanceToWorld0.xyz), 1e-8f),
+		dot(RelativePosition, InstanceToWorld1.xyz) / max(dot(InstanceToWorld1.xyz, InstanceToWorld1.xyz), 1e-8f),
+		dot(RelativePosition, InstanceToWorld2.xyz) / max(dot(InstanceToWorld2.xyz, InstanceToWorld2.xyz), 1e-8f));
+}
+
+float3 WorldVectorToInstance(
+	float3 WorldVector,
+	float4 InstanceToWorld0,
+	float4 InstanceToWorld1,
+	float4 InstanceToWorld2)
+{
+	return float3(
+		dot(WorldVector, InstanceToWorld0.xyz) / max(dot(InstanceToWorld0.xyz, InstanceToWorld0.xyz), 1e-8f),
+		dot(WorldVector, InstanceToWorld1.xyz) / max(dot(InstanceToWorld1.xyz, InstanceToWorld1.xyz), 1e-8f),
+		dot(WorldVector, InstanceToWorld2.xyz) / max(dot(InstanceToWorld2.xyz, InstanceToWorld2.xyz), 1e-8f));
+}
+
+float EvaluateTemporalEventData(FDynamicWindForceTemporalEventData Event, float3 WorldPosition)
+{
+	const float TravelTime = length(WorldPosition - Event.Origin) / max(Event.PropagationSpeed, 1.0f);
+	const float Age = Time - Event.StartTime - TravelTime;
+	if (Age < 0.0f)
+	{
+		return 0.0f;
+	}
+
+	if (Event.Type == DYNAMIC_WIND_TEMPORAL_EVENT_FRIEDLANDER)
+	{
+		if (Age > Event.Duration)
+		{
+			return 0.0f;
+		}
+		const float Position = saturate(Age / max(Event.Duration, 1e-6f));
+		const float Tail = 1.0f - Position;
+		const float Weight = (1.0f - 4.0f * Position) * Tail * Tail * Tail;
+		return Event.Strength * Weight * (Weight < 0.0f ? max(Event.SuctionStrength, 0.0f) : 1.0f);
+	}
+
+	if (Event.Type == DYNAMIC_WIND_TEMPORAL_EVENT_PULSE)
+	{
+		return Age <= Event.Duration ? Event.Strength * sin(PI * Age / max(Event.Duration, 1e-6f)) : 0.0f;
+	}
+
+	const float HoldEnd = Event.AttackTime + Event.HoldTime;
+	const float EventDuration = HoldEnd + Event.DecayTime;
+	if (Age > EventDuration)
+	{
+		return 0.0f;
+	}
+
+	if (Age < Event.AttackTime)
+	{
+		return Event.Strength * Age / max(Event.AttackTime, 1e-6f);
+	}
+
+	if (Age <= HoldEnd)
+	{
+		return Event.Strength;
+	}
+
+	return Event.Strength * saturate(1.0f - (Age - HoldEnd) / max(Event.DecayTime, 1e-6f));
+}
+
+float EvaluateTemporalEvents(FDynamicWindForce Force, float3 WorldPosition)
+{
+	float Strength = 0.0f;
+	LOOP for (uint EventIndex = 0u; EventIndex < Force.TemporalEventCount; ++EventIndex)
+	{
+		Strength += EvaluateTemporalEventData(TemporalEventBuffer[Force.TemporalEventOffset + EventIndex], WorldPosition);
+	}
+	return Strength;
+}
+
+float SamplePropagation(
+	inout FDynamicWindForce Force,
+	float3 ForcePoint,
+	uint HistoryCount,
+	float4 InstanceToWorld0,
+	float4 InstanceToWorld1,
+	float4 InstanceToWorld2)
+{
+	const uint HistoryOffset = GetForceHistoryOffset(Force);
+	const float3 Translation = float3(InstanceToWorld0.w, InstanceToWorld1.w, InstanceToWorld2.w);
+	const float3 ForcePointWorld =
+		  ForcePoint.x * InstanceToWorld0.xyz
+		+ ForcePoint.y * InstanceToWorld1.xyz
+		+ ForcePoint.z * InstanceToWorld2.xyz
+		+ Translation;
+	const FHistorySelection Selection = SelectHistory(
+		HistoryOffset, HistoryCount, ForcePointWorld);
+	if (!Selection.bAnySampleArrived && !Selection.bBracketFound)
+	{
+		Force.Strength = EvaluateTemporalEvents(Force, ForcePointWorld);
+		return 1.0f;
+	}
+
+	const FDynamicWindForceHistorySample Older = ForceHistoryBuffer[HistoryOffset + Selection.OlderIndex];
+	const FDynamicWindForceHistorySample Newer = ForceHistoryBuffer[HistoryOffset + Selection.NewerIndex];
+	const float Alpha = Selection.Alpha;
+	const float3 SampledOriginWorld = lerp(Older.Origin, Newer.Origin, Alpha);
+
+	float CompressionGain = 1.0f;
+	if (Selection.bAnySampleArrived || Selection.bBracketFound)
+	{
+		const float3 ToPoint               = ForcePointWorld - SampledOriginWorld;
+		const float DistanceToPoint        = length(ToPoint);
+		const float3 DirectionToPoint      = DistanceToPoint > 1e-3f ? ToPoint / DistanceToPoint : float3(0.0f, 0.0f, 0.0f);
+		const float3 SourceVelocity        = lerp(Older.SourceVelocity, Newer.SourceVelocity, Alpha);
+		const float RadialVelocity         = dot(SourceVelocity, DirectionToPoint);
+		const float PropagationSpeed       = max(lerp(Older.PropagationSpeed, Newer.PropagationSpeed, Alpha), 1.0f);
+		const float CompressionMachLimit   = 0.9f;
+		const float MinimumArrivalDenominator = PropagationSpeed * (1.0f - CompressionMachLimit);
+		const float CompressionRatio       = PropagationSpeed / max(PropagationSpeed - RadialVelocity, MinimumArrivalDenominator);
+		const float CompressionStrength    = max(lerp(GetForceHistoryCompressionStrength(Older), GetForceHistoryCompressionStrength(Newer), Alpha), 0.0f);
+		const float StableCompressionRatio = max(CompressionRatio, 0.0f);
+		const float AmplifiedGain          = 1.0f + CompressionStrength * (StableCompressionRatio - 1.0f);
+
+		if (CompressionStrength > 0.0f && all(isfinite(SourceVelocity)) && isfinite(AmplifiedGain))
+		{
+			CompressionGain = max(AmplifiedGain, 0.0f);
+		}
+	}
+
+	const float3 SampledOrigin = WorldPositionToInstance(
+		SampledOriginWorld,
+		InstanceToWorld0,
+		InstanceToWorld1,
+		InstanceToWorld2);
+	const float SampledStrength        = lerp(Older.Strength, Newer.Strength, Alpha) + EvaluateTemporalEvents(Force, ForcePointWorld);
+	const float SampledRadius          = lerp(Older.Radius, Newer.Radius, Alpha);
+	const float SampledHalfHeight      = lerp(Older.HalfHeight, Newer.HalfHeight, Alpha);
+	const float SampledLobeAmount      = lerp(GetForceHistoryLobeAmount(Older), GetForceHistoryLobeAmount(Newer), Alpha);
+	const float SampledFalloffPower    = lerp(GetForceHistoryFalloffPower(Older), GetForceHistoryFalloffPower(Newer), Alpha);
+	const float3 SampledDirectionWorld = SafeNormalize(lerp(Older.LobeDirection, Newer.LobeDirection, Alpha), Newer.LobeDirection);
+	const float3 SampledDirection = SafeNormalize(
+		WorldVectorToInstance(
+			SampledDirectionWorld,
+			InstanceToWorld0,
+			InstanceToWorld1,
+			InstanceToWorld2),
+		float3(1.0f, 0.0f, 0.0f));
+	const float InvUniformScale = max3(
+		rsqrt(max(dot(InstanceToWorld0.xyz, InstanceToWorld0.xyz), 1e-8f)),
+		rsqrt(max(dot(InstanceToWorld1.xyz, InstanceToWorld1.xyz), 1e-8f)),
+		rsqrt(max(dot(InstanceToWorld2.xyz, InstanceToWorld2.xyz), 1e-8f)));
+	const float LobeScale = GetForceBasis(Force) == DYNAMIC_WIND_FORCE_BASIS_SWIRL
+		? InvUniformScale
+		: 1.0f;
+
+	Force.Origin               = SampledOrigin;
+	Force.Strength             = SampledStrength;
+	Force.Radius               = SampledRadius * InvUniformScale;
+	Force.HalfHeight           = SampledHalfHeight * InvUniformScale;
+	Force.LobeAmount           = SampledLobeAmount * LobeScale;
+	Force.LobeDirection        = SampledDirection;
+	Force.PackedFalloffAndLobe = (Force.PackedFalloffAndLobe & 0xFFFF0000u) | f32tof16(SampledFalloffPower);
+
+	return CompressionGain;
+}
+
+FWindTorque AccumulateExternalTorque(
+	FDynamicWindBoneData BoneData,
+	FDynamicWindBoneAero Aero,
+	float3 BoneGlobalPos,
+	float3 ParentGlobalPos,
+	FQuat  BoneGlobalRot,
+	FQuat  ParentGlobalRot,
+	float3 BoneVel,
+	uint   ForceOffset,
+	uint   ForceCount,
+	uint   PushCapsuleOffset,
+	uint   PushCapsuleCount,
+	uint   SkeletonBoneIndex,
+	uint   DirectionalityIndex,
+	float  TurbulencePhaseSeed,
+	float  SpatialClumpPhase,
+	bool   bIsCardinalTrack,
+	float4 InstanceToWorld0,
+	float4 InstanceToWorld1,
+	float4 InstanceToWorld2)
+{
+	float3 DragTorque      = float3(0, 0, 0);
+	float3 ShedAmpAccum    = float3(0, 0, 0);
+	float  ShedEnergySum   = 0.0f;
+	float  SumDynamicPressure = 0.0f;
+	const float3 Segment       = BoneGlobalPos - ParentGlobalPos;
+	const float  SegmentLenSq  = dot(Segment, Segment);
+	const float3 BoneForwardCurrent = (SegmentLenSq > 1e-6f)
+		? Segment * rsqrt(SegmentLenSq)
+		: float3(0, 0, 1);
+
+#if DYNAMIC_WIND_EXTERNAL_VOLUMES
+	if (!bIsCardinalTrack)
+	{
+		const float3 BoneWorldPos =
+			  BoneGlobalPos.x * InstanceToWorld0.xyz
+			+ BoneGlobalPos.y * InstanceToWorld1.xyz
+			+ BoneGlobalPos.z * InstanceToWorld2.xyz
+			+ float3(InstanceToWorld0.w, InstanceToWorld1.w, InstanceToWorld2.w);
+
+		// Hoisted out of the per-volume calls below, which all share one instance transform.
+		const float3 InstanceAxisX = normalize(InstanceToWorld0.xyz);
+		const float3 InstanceAxisY = normalize(InstanceToWorld1.xyz);
+		const float3 InstanceAxisZ = normalize(InstanceToWorld2.xyz);
+
+		#define DYNAMIC_WIND_ADD_EXTERNAL_VOLUME(VolumeIndex, VolumeTexture) \
+			AddExternalVolumeTorque( \
+				VolumeTexture, VolumeIndex, BoneData, BoneForwardCurrent, BoneWorldPos, \
+				BoneGlobalPos, ParentGlobalPos, BoneGlobalRot, SkeletonBoneIndex, BoneVel, SpatialClumpPhase, \
+				InstanceAxisX, InstanceAxisY, InstanceAxisZ, Aero, \
+				DragTorque, ShedAmpAccum, ShedEnergySum, SumDynamicPressure)
+
+		// The permutation is only selected with at least one volume. The count is uniform across the
+		// dispatch, so the remaining branches never diverge.
+		DYNAMIC_WIND_ADD_EXTERNAL_VOLUME(0u, ExternalVolumeTextures_0);
+		if (NumExternalVolumes > 1u)
+		{
+			DYNAMIC_WIND_ADD_EXTERNAL_VOLUME(1u, ExternalVolumeTextures_1);
+		}
+		if (NumExternalVolumes > 2u)
+		{
+			DYNAMIC_WIND_ADD_EXTERNAL_VOLUME(2u, ExternalVolumeTextures_2);
+		}
+		if (NumExternalVolumes > 3u)
+		{
+			DYNAMIC_WIND_ADD_EXTERNAL_VOLUME(3u, ExternalVolumeTextures_3);
+		}
+
+		#undef DYNAMIC_WIND_ADD_EXTERNAL_VOLUME
+	}
+#endif
+
+	// Global wind drag. Force-based mode only; parametric mode handles wind via cardinal eval.
+#if DYNAMIC_WIND_FORCE_MODE
+	{
+		const float SliceYaw = float(DirectionalityIndex) * (2.0f * PI / float(DYNAMIC_WIND_DIRECTIONALITY_SLICES));
+		const float CosY     = cos(SliceYaw);
+		const float SinY     = sin(SliceYaw);
+		const float3 GlobalWindDir_Local = float3(
+			 CosY * WindDirection.x + SinY * WindDirection.y,
+			-SinY * WindDirection.x + CosY * WindDirection.y,
+			WindDirection.z);
+		const float3 GlobalWindVel = GlobalWindDir_Local * WindSpeed;
+		const float GlobalSeed = TurbulencePhaseSeed;
+		const FWindTorque T = ComputeWindFieldTorque(
+			BoneData, Aero, BoneForwardCurrent,
+			BoneGlobalPos, ParentGlobalPos,
+			BoneGlobalRot, SkeletonBoneIndex,
+			GlobalWindVel, BoneVel, GlobalSeed, SpatialClumpPhase, 1.0f, 1.0f);
+
+		DragTorque    += T.Drag;
+		ShedAmpAccum  += T.ShedAmp;
+		ShedEnergySum += T.ShedEnergy;
+		SumDynamicPressure += T.DynamicPressure;
+	}
+#endif
+
+	LOOP for (uint ForceIndex = 0u; ForceIndex < ForceCount; ++ForceIndex)
+	{
+		FDynamicWindForce Force = ForceBuffer[ForceOffset + ForceIndex];
+		const float3 RotatedCoP = QuatRotateVector(BoneGlobalRot, GetBoneCenterOfPressureOffset(BoneData));
+		const float3 ForcePoint = BoneGlobalPos + RotatedCoP;
+		const uint HistoryCount = GetForceHistoryCount(Force);
+		float PropagationCompressionGain = 1.0f;
+
+		BRANCH
+		if (HistoryCount >= 2u)
+		{
+			PropagationCompressionGain = SamplePropagation(
+				Force,
+				ForcePoint,
+				HistoryCount,
+				InstanceToWorld0,
+				InstanceToWorld1,
+				InstanceToWorld2);
+		}
+
+		const uint ForceBasis = GetForceBasis(Force);
+		const bool bDirectional = ForceBasis == DYNAMIC_WIND_FORCE_BASIS_DIRECTIONAL;
+		const float3 Delta = bDirectional ? float3(0.0f, 0.0f, 0.0f) : ForcePoint - Force.Origin;
+		const float AxialDistance = bDirectional ? 0.0f : clamp(dot(Delta, Force.LobeDirection), 0.0f, Force.HalfHeight);
+		const float3 CapsuleDelta = Delta - Force.LobeDirection * AxialDistance;
+		const float DistSq = dot(CapsuleDelta, CapsuleDelta);
+		const float MaxExtent = Force.Radius * ((ForceBasis == DYNAMIC_WIND_FORCE_BASIS_RADIAL)
+			? (1.0f + Force.LobeAmount)
+			: 1.0f);
+		if (!bDirectional && (DistSq <= 1e-8f || DistSq >= MaxExtent * MaxExtent))
+		{
+			continue;
+		}
+
+		const float Dist = bDirectional ? 0.0f : sqrt(DistSq);
+		const float3 RadialDir = bDirectional ? Force.LobeDirection : CapsuleDelta / Dist;
+		float  DirectionalExtent = Force.Radius;
+		float  LobeScale         = 1.0f;
+		float  LobeWeight        = 1.0f;
+		float  BasisWeight       = 1.0f;
+		float3 PushDir           = RadialDir;
+
+		BRANCH
+		if (ForceBasis == DYNAMIC_WIND_FORCE_BASIS_RADIAL && Force.LobeAmount > 0.0f)
+		{
+			const float LobeCosine = dot(RadialDir, Force.LobeDirection);
+			LobeScale         = 1.0f + Force.LobeAmount * LobeCosine;
+			DirectionalExtent = Force.Radius * max(LobeScale, 1e-3f);
+			LobeWeight        = lerp(1.0f, saturate(0.5f + 0.5f * LobeCosine), Force.LobeAmount);
+
+			const float DirectionalPushBias = 0.35f;
+			PushDir = normalize(lerp(RadialDir, Force.LobeDirection, Force.LobeAmount * DirectionalPushBias));
+		}
+
+		if (ForceBasis == DYNAMIC_WIND_FORCE_BASIS_DIRECTIONAL)
+		{
+			PushDir = Force.LobeDirection;
+		}
+		else if (ForceBasis == DYNAMIC_WIND_FORCE_BASIS_SWIRL)
+		{
+			const float3 Perpendicular = CapsuleDelta - Force.LobeDirection * dot(CapsuleDelta, Force.LobeDirection);
+			const float PerpendicularSq = dot(Perpendicular, Perpendicular);
+			if (PerpendicularSq <= 1e-6f)
+			{
+				continue;
+			}
+
+			const float PerpendicularRadius = sqrt(PerpendicularSq);
+			const float CoreRadius = max(Force.LobeAmount, 1.0f);
+			BasisWeight = (PerpendicularRadius < CoreRadius)
+				? (PerpendicularRadius / CoreRadius)
+				: (CoreRadius / PerpendicularRadius);
+			PushDir = normalize(cross(Force.LobeDirection, Perpendicular));
+		}
+		else if (ForceBasis == DYNAMIC_WIND_FORCE_BASIS_CONE)
+		{
+			const float ConeCosine = dot(RadialDir, Force.LobeDirection);
+			const float CosOuter = cos(Force.LobeAmount);
+			const float CosInner = cos(Force.LobeAmount * 0.75f);
+			BasisWeight = smoothstep(CosOuter, CosInner, ConeCosine);
+			PushDir = Force.LobeDirection;
+		}
+
+		if ((!bDirectional && Dist >= DirectionalExtent) || BasisWeight <= 0.0f)
+		{
+			continue;
+		}
+
+		const float NormDist = bDirectional ? 0.0f : Dist / DirectionalExtent;
+		const float FalloffPower = GetForceFalloffPower(Force);
+		const float Falloff = (bDirectional || FalloffPower <= 0.0f)
+			? 1.0f
+			: pow(saturate(1.0f - NormDist), FalloffPower);
+
+		// Apply Falloff to pressure (Pa), then convert to wind speed. Force.Strength is
+		// authored as peak dynamic pressure at the origin; this preserves the linear pressure
+		// falloff the FalloffPower curve implies. Applying Falloff after the sqrt would give
+		// effective force ~Falloff², making FalloffPower=1 act like a quadratic curve.
+		const float AirDensity = 1.225f;
+		const float SignedPressure = Force.Strength * PropagationCompressionGain * Falloff * LobeWeight * BasisWeight;
+		const float WindSpeedFromForce = sqrt(max(2.0f * abs(SignedPressure) / AirDensity, 0.0f));
+		const float3 ForceWindVel = PushDir * (WindSpeedFromForce * ((SignedPressure < 0.0f) ? -1.0f : 1.0f));
+
+		const float ForceTurbulenceScale = GetForceTurbulenceScale(Force);
+		const float ForceTurbulenceRate  = GetForceTurbulenceRate(Force);
+		const float ForceSeed = TurbulencePhaseSeed;
+
+		const FWindTorque T = ComputeWindFieldTorque(
+			BoneData, Aero, BoneForwardCurrent,
+			BoneGlobalPos, ParentGlobalPos,
+			BoneGlobalRot, SkeletonBoneIndex,
+			ForceWindVel, BoneVel, ForceSeed, SpatialClumpPhase, ForceTurbulenceScale, ForceTurbulenceRate);
+
+		DragTorque    += T.Drag;
+		ShedAmpAccum  += T.ShedAmp;
+		ShedEnergySum += T.ShedEnergy;
+		SumDynamicPressure += T.DynamicPressure;
+	}
+
+	// Push capsules apply a contact force — e.g. player walking through brush, ship hull pressing
+	// against branches. Unlike forces, capsules don't carry turbulence, vortex shedding, or gust
+	// modulation; they're a direct push that drops off with penetration. No aerodynamic broadside
+	// projection: a leaf perpendicular to its bone still gets shoved when something hits it.
+	LOOP for (uint CapsuleIndex = 0u; CapsuleIndex < PushCapsuleCount; ++CapsuleIndex)
+	{
+		FDynamicWindPushCapsule Capsule = PushCapsuleBuffer[PushCapsuleOffset + CapsuleIndex];
+
+		float3 ClosestOnBranch;
+		float3 ClosestOnCapsuleAxis;
+		ClosestPointsBetweenSegments(
+			ParentGlobalPos, BoneGlobalPos,
+			Capsule.A,      Capsule.B,
+			ClosestOnBranch, ClosestOnCapsuleAxis);
+
+		float3 PushDir = ClosestOnBranch - ClosestOnCapsuleAxis;
+		const float Dist = length(PushDir);
+		if (Dist >= Capsule.Radius)
+		{
+			continue;
+		}
+
+		PushDir = (Dist > 1e-4f) ? PushDir / Dist : float3(0.0f, 0.0f, 1.0f);
+
+		const float Penetration = (Capsule.Radius - Dist) / Capsule.Radius;
+		const float Falloff = pow(saturate(Penetration), Capsule.PenetrationFalloff);
+
+		const float3 ForceVec = PushDir * (Capsule.Strength * Falloff);
+		DragTorque += cross((ClosestOnBranch - ParentGlobalPos) * 0.01f, ForceVec);
+	}
+
+	// Convert accumulated torque from component space to parent-local space so the integrator's
+	// BendDir state composes correctly when the FK pass applies BendRot * LocalRot.
+	const FQuat ToLocal = QuatConjugate(ParentGlobalRot);
+	FWindTorque Out;
+	Out.Drag            = QuatRotateVector(ToLocal, DragTorque);
+	// Flutter direction = net incident shed direction, with a fixed bone-lateral fallback when the
+	// sources cancel (opposing winds → ShedAmpAccum ≈ 0). Unit vector, local space.
+	const float  AccumLen = length(ShedAmpAccum);
+	const float3 ShedDir  = (AccumLen > 1e-4f)
+		? ShedAmpAccum / AccumLen
+		: SafeNormalize(cross(BoneForwardCurrent, float3(0, 0, 1)), AnyPerpendicular(BoneForwardCurrent));
+	Out.ShedAmp         = QuatRotateVector(ToLocal, ShedDir);
+	Out.ShedEnergy      = ShedEnergySum;
+	Out.DynamicPressure = SumDynamicPressure;
+	return Out;
+}
+
+void EmitOwnedBone(
+	FDynamicWindLeafTrackHeader Header,
+	uint   SkeletonBoneIndex,
+	uint   UnifiedBoneIndex,
+	FQuat  GlobalRot,
+	float3 GlobalLoc,
+	float3 BindPos,
+	float3 OldDelta,
+	bool   bDuplicateToPrevious,
+	bool   bWriteState)
+{
+	FBoneTransform BoneXfm;
+	BoneXfm.Rotation = GlobalRot;
+	BoneXfm.Location = GlobalLoc - QuatRotateVector(GlobalRot, BindPos);
+
+	const float4x3 Out = (float4x3)MatrixFromBoneTransform(BoneXfm);
+
+	StoreCompressedBoneTransform(TransformBuffer, Header.CurrentTransformOffset, UnifiedBoneIndex, Out);
+	if (bDuplicateToPrevious)
+	{
+		StoreCompressedBoneTransform(TransformBuffer, Header.PreviousTransformOffset, UnifiedBoneIndex, Out);
+	}
+
+	if (bWriteState)
+	{
+		const uint StateIdx = Header.BoneStateBaseIndex + SkeletonBoneIndex;
+		const float3 NewDelta = GlobalLoc - BindPos;
+
+		// Linear velocity from frame-to-frame delta. Force zero on the first frame after
+		// allocation — OldDelta is uninitialized then. Teleports and other transient huge
+		// deltas produce a one-frame glitch but the integrator settles within a few frames.
+		const float SafeDt = max(DeltaTime, 1e-4f);
+		const float3 NewVel = bIsFirstFrameAfterClear
+			? float3(0, 0, 0)
+			: (NewDelta - OldDelta) * 0.01f / SafeDt;  // cm/frame -> m/s
+
+		FDynamicWindWorldState World;
+		World.PackedPrevGlobalRot = PackUnitQuat(GlobalRot);
+		World.BoneVelocity        = NewVel;
+		World.PrevGlobalDelta     = NewDelta;
+		WorldStateBufferUAV[StateIdx] = World;
+	}
+}
+
+[numthreads(BONES_PER_GROUP, 1, 1)]
+void IntegrateCS(uint3 GroupId : SV_GroupID, uint GroupThreadIndex : SV_GroupIndex)
+{
+	// 2D grid: (SlotIndex within DataInstance, BoneChunkIndex). The DataInstance base offset
+	// into the header buffer is TrackHeaderBaseIndex; NumBones is the per-DataInstance bone count.
+	const uint SlotIndex = GroupId.x;
+	const uint BoneIndex = GroupId.y * BONES_PER_GROUP + GroupThreadIndex;
+
+	if (BoneIndex >= NumBones)
+	{
+		return;
+	}
+
+	const FDynamicWindIntegrateTrackHeader Header = IntegrateHeaderBuffer[TrackHeaderBaseIndex + SlotIndex];
+	const uint SkeletonDataIndex = Header.SkeletonDataIndex;
+	const FDynamicWindSkeletonData SkeletonData = SkeletonBuffer[SkeletonDataIndex];
+
+	const uint MaxSimulationGroupIndex = GetMaxSimulationGroupIndex(SkeletonData);
+	const uint IsGroundCover           = GetIsGroundCover(SkeletonData);
+	const bool bIsCardinal             = GetIntegrateIsCardinal(Header) != 0u;
+	const bool bIsNewlyActivated       = GetIntegrateIsNewlyActivated(Header) != 0u;
+
+	FDynamicWindBoneData BoneData = BoneDataBuffer.Load<FDynamicWindBoneData>(
+		GetBoneDataAddress(SkeletonData.BoneDataOffset, BoneIndex));
+
+	// Cardinal stylized animation evaluated in parametric mode only.
+#if DYNAMIC_WIND_FORCE_MODE
+	FQuat LocalRot = QuatIdentity();
+#else
+	FQuat LocalRot = EvaluateCardinalBoneRotation(
+			BoneData, SkeletonData,
+			MaxSimulationGroupIndex, IsGroundCover,
+			SkeletonDataIndex, Header.DirectionalityIndex);
+#endif
+
+	float3 PrevGlobalDelta = float3(0, 0, 0);
+
+	// Integrator runs in force mode only. Parametric mode is stateless: no bone state to read or write.
+#if DYNAMIC_WIND_FORCE_MODE
+	{
+		const uint StateIdx        = Header.BoneStateBaseIndex + BoneIndex;
+		const uint ParentBoneIndex = GetBoneParentIndex(BoneData);
+
+		const bool bSeedFromCardinal  = bIsNewlyActivated && !bIsCardinal;
+		const bool bUseBindPoseLevers = (bIsFirstFrameAfterClear != 0u);
+
+		const uint ReadIdx = bSeedFromCardinal
+			? (SkeletonData.CardinalStateBase + Header.DirectionalityIndex * SkeletonData.NumBones + BoneIndex)
+			: StateIdx;
+		const FDynamicWindBendState  PrevBend  = BendStateBufferUAV[ReadIdx];
+		const FDynamicWindWorldState PrevWorld = WorldStateBufferSRV[ReadIdx];
+
+		float3 BendDir            = bUseBindPoseLevers ? float3(0, 0, 0) : DYNAMIC_WIND_UNPACK_BEND3(PrevBend.PackedBendDir);
+		float3 BendVel            = bUseBindPoseLevers ? float3(0, 0, 0) : DYNAMIC_WIND_UNPACK_BEND3(PrevBend.PackedBendVel);
+		float3 BendDirH           = bUseBindPoseLevers ? float3(0, 0, 0) : DYNAMIC_WIND_UNPACK_BEND3(PrevBend.PackedBendDirH);
+		float3 BendVelH           = bUseBindPoseLevers ? float3(0, 0, 0) : DYNAMIC_WIND_UNPACK_BEND3(PrevBend.PackedBendVelH);
+		PrevGlobalDelta           = bUseBindPoseLevers ? float3(0, 0, 0) : PrevWorld.PrevGlobalDelta;
+		const float3 BoneVelocity = bUseBindPoseLevers ? float3(0, 0, 0) : PrevWorld.BoneVelocity;
+
+		const float3 PrevGlobalPos = BoneData.BindPosePosition + PrevGlobalDelta;
+		float3 BoneGlobalPos   = bUseBindPoseLevers ? BoneData.BindPosePosition : PrevGlobalPos;
+		float3 ParentGlobalPos = bUseBindPoseLevers ? float3(0, 0, 0)           : PrevGlobalPos;
+		float3 ParentBindPos   = float3(0, 0, 0);
+		FQuat  ParentGlobalRot = QuatIdentity();
+
+		if (ParentBoneIndex != DYNAMIC_WIND_INVALID_BONE_INDEX)
+		{
+			const FDynamicWindBoneData ParentData = BoneDataBuffer.Load<FDynamicWindBoneData>(
+				GetBoneDataAddress(SkeletonData.BoneDataOffset, ParentBoneIndex));
+			ParentBindPos = ParentData.BindPosePosition;
+
+			if (bUseBindPoseLevers)
+			{
+				ParentGlobalPos = ParentData.BindPosePosition;
+			}
+			else
+			{
+				const uint ParentReadIdx = bSeedFromCardinal
+					? (SkeletonData.CardinalStateBase + Header.DirectionalityIndex * SkeletonData.NumBones + ParentBoneIndex)
+					: (Header.BoneStateBaseIndex + ParentBoneIndex);
+				ParentGlobalPos = ParentData.BindPosePosition + WorldStateBufferSRV[ParentReadIdx].PrevGlobalDelta;
+				ParentGlobalRot = UnpackUnitQuat(WorldStateBufferSRV[ParentReadIdx].PackedPrevGlobalRot);
+			}
+		}
+
+		// On the first frame after a clear (or fresh allocation) PrevGlobalRot is
+		// zero/garbage, so use bind-pose orientation (identity) instead.
+		const FQuat BoneGlobalRot = bUseBindPoseLevers ? QuatIdentity() : UnpackUnitQuat(PrevWorld.PackedPrevGlobalRot);
+
+		const float SpatialClumpPhase = ComputeSpatialClumpPhase(BoneData.BindPosePosition);
+
+#if DYNAMIC_WIND_DIRECTIONAL_TORSION
+		const FDynamicWindBoneDirectionalData DirectionalData = DirectionalBoneDataBuffer.Load<FDynamicWindBoneDirectionalData>(GetDirectionalBoneDataAddress(SkeletonData.BoneDataOffset, BoneIndex));
+		const FDynamicWindBoneAero Aero = DecodeBoneAero(DirectionalData);
+#else
+		const FDynamicWindBoneAero Aero = (FDynamicWindBoneAero)0;
+#endif
+
+		const FWindTorque Torque = AccumulateExternalTorque(
+			BoneData,
+			Aero,
+			BoneGlobalPos, ParentGlobalPos,
+			BoneGlobalRot, ParentGlobalRot,
+			BoneVelocity,
+			GetIntegrateForceOffset(Header), GetIntegrateForceCount(Header),
+			GetIntegratePushCapsuleOffset(Header), GetIntegratePushCapsuleCount(Header),
+			BoneIndex, Header.DirectionalityIndex,
+			frac(float(SkeletonDataIndex) * 12.9898f + float(Header.DirectionalityIndex) * 78.233f),
+			SpatialClumpPhase,
+			bIsCardinal,
+			Header.InstanceToWorld0, Header.InstanceToWorld1, Header.InstanceToWorld2);
+
+		const bool bUseHardBendClamp = GetBoneUseHardBendClamp(BoneData) != 0u;
+		const float GroupFlutterFrequency = GetBoneFlutterFrequency(BoneData);
+
+		// Mode L — low-frequency sway, driven purely by aerodynamic drag (+ contact pushes).
+		// Underdamped, per-bone authored damping. Vortex shedding never folds in here — it drives
+		// the always-on flutter mode below.
+		const FOscillatorParams SwayParams = MakeSwayOscillator(BoneData, bUseHardBendClamp);
+		const float3 SwayTorque = Torque.Drag * WindAmplitude;
+
+#if DYNAMIC_WIND_DIRECTIONAL_TORSION
+		const float TorsionInertiaSqrtRatio = GetBoneTorsionInertiaSqrtRatio(DirectionalData);
+		const bool  bTorsionEnabled = (TorsionRigiditySqrtScale > 0.0f)
+			&& (TorsionInertiaSqrtRatio > 0.0f)
+			&& (ParentBoneIndex != DYNAMIC_WIND_INVALID_BONE_INDEX);
+
+		if (bTorsionEnabled)
+		{
+			const float3 BoneAxisLocal = SafeNormalize(BoneData.BindPosePosition - ParentBindPos, float3(0.0f, 0.0f, 1.0f));
+
+			float3 AxialDir = BoneAxisLocal * dot(BendDir, BoneAxisLocal);
+			float3 AxialVel = BoneAxisLocal * dot(BendVel, BoneAxisLocal);
+			float3 PerpDir  = BendDir - AxialDir;
+			float3 PerpVel  = BendVel - AxialVel;
+
+			const float3 AxialTorque = BoneAxisLocal * dot(SwayTorque, BoneAxisLocal);
+			const float3 PerpTorque  = SwayTorque - AxialTorque;
+
+			const FOscillatorParams TwistParams = MakeTwistOscillator(
+				SwayParams, TorsionInertiaSqrtRatio, TorsionRigiditySqrtScale, DeltaTime);
+
+			// A magnitude limit is a norm and does not decompose over orthogonal subspaces: limiting each
+			// half against the same budget would admit sqrt(2) times it. Limit the combined equilibrium,
+			// re-split it, and clamp the recombined state once.
+			const bool bJointHardClamp = (SwayParams.bUseHardBendClamp != 0u) || (SwayParams.MaxBendAngle <= 0.01f);
+
+			float3 EquilibriumAxial = AxialTorque * TwistParams.InverseEquilibriumRigidity;
+			float3 EquilibriumPerp  = PerpTorque  * SwayParams.InverseEquilibriumRigidity;
+			if (!bJointHardClamp)
+			{
+				const float3 LimitedEquilibrium = SoftLimitMagnitude(
+					EquilibriumPerp + EquilibriumAxial,
+					SwayParams.MaxBendAngle * EquilibriumSoftLimitScale);
+				EquilibriumAxial = BoneAxisLocal * dot(LimitedEquilibrium, BoneAxisLocal);
+				EquilibriumPerp  = LimitedEquilibrium - EquilibriumAxial;
+			}
+
+			IntegrateOscillatorCore(PerpDir,  PerpVel,  EquilibriumPerp,  SwayParams,  DeltaTime);
+			IntegrateOscillatorCore(AxialDir, AxialVel, EquilibriumAxial, TwistParams, DeltaTime);
+
+			BendDir = PerpDir + AxialDir;
+			BendVel = PerpVel + AxialVel;
+
+			if (bJointHardClamp)
+			{
+				ClampBendMagnitude(BendDir, BendVel, SwayParams.MaxBendAngle);
+			}
+		}
+		else
+		{
+			IntegrateOscillator(BendDir, BendVel, SwayTorque, SwayParams, DeltaTime);
+		}
+#else
+		IntegrateOscillator(BendDir, BendVel, SwayTorque, SwayParams, DeltaTime);
+#endif
+
+		// Mode H — high-frequency flutter: always-on, critically damped, driven by vortex-shedding lift.
+		// Frequency and amplitude ramp Start→End with the direction-agnostic total incident energy across
+		// all sources (opposing gusts reinforce, not cancel). Frequency stays a multiple of natural ×
+		// per-group FlutterFrequency; critical damping -> tight non-ringing shimmer, hard-clamped to
+		// MaxBend for trunks and MaxBend * DYNAMIC_WIND_FLUTTER_MAX_BEND_MULTIPLIER for branches.
+		const float EquivalentSpeed    = sqrt(max(2.0f * Torque.DynamicPressure / 1.225f, 0.0f));
+		const float WindRampT          = saturate((EquivalentSpeed - FlutterWindRampStart) / max(FlutterWindRampEnd - FlutterWindRampStart, 1e-3f));
+		const float WindFrequencyScale = FlutterFrequencyScaleStart * exp2(WindRampT * LogFlutterFrequencyRange);
+		const float WindAmplitudeScale = FlutterAmplitudeScaleStart * exp2(WindRampT * LogFlutterAmplitudeRange) * WindAmplitude;
+
+		// One shedding frequency + one band-phase sample per bone (continuous as the frequency ramps).
+		const float NaturalGroup = BoneData.NaturalFreqHz * GroupFlutterFrequency;
+		const float SheddingFreq = clamp(NaturalGroup * WindFrequencyScale, ShedBandFmin, ShedBandFmax);
+		const float FlutterCoherentPhase = distance(BoneData.BindPosePosition, float3(0.0f, 0.0f, 0.0f)) * 0.01f * DYNAMIC_WIND_FLUTTER_SPATIAL_WAVENUMBER;
+		const float FlutterPhaseNoise    = DYNAMIC_WIND_FLUTTER_PHASE_NOISE_AMPLITUDE * SpatialClumpPhase;
+		const float FlutterInstancePhase = frac(float(SkeletonDataIndex) * 12.9898f + float(Header.DirectionalityIndex) * 78.233f);
+		const float ShedMag      = SampleSheddingBank(SheddingFreq, frac(FlutterCoherentPhase + FlutterPhaseNoise + FlutterInstancePhase));
+
+		// Energy-preserving shed drive (option B): magnitude = total shed energy (opposing gusts still
+		// buffet), direction = dominant source's lateral axis (stable; recovers single-source exactly).
+		// Torque.ShedAmp = unit flutter direction (net incident, fallback applied); ShedEnergy = summed
+		// magnitude (direction-agnostic, so opposing sources still buffet).
+		const float3 ShedTorque = ShedMag * Torque.ShedAmp * Torque.ShedEnergy;
+
+		// Trunk bones attenuate flutter at low wind. At typical breeze speeds trunks
+		// don't visibly shed vortices and full-strength flutter reads as buzz. The
+		// attenuation lerps from DYNAMIC_WIND_FLUTTER_TRUNK_SCALE at WindRampStart up
+		// to 1.0 at WindRampEnd, then scales by DYNAMIC_WIND_FLUTTER_TRUNK_RATE, so even
+		// a storm tops out at that fraction. Non-trunks pass through unchanged.
+		const bool bIsTrunkBone = GetBoneIsTrunkBone(BoneData) != 0u;
+		const float TrunkFlutterScale = bIsTrunkBone
+			? DYNAMIC_WIND_FLUTTER_TRUNK_RATE * lerp(DYNAMIC_WIND_FLUTTER_TRUNK_SCALE, 1.0f, WindRampT)
+			: 1.0f;
+
+		const float FlutterMaxBendMult = bIsTrunkBone ? 1.0f : DYNAMIC_WIND_FLUTTER_MAX_BEND_MULTIPLIER;
+
+		const FOscillatorParams FlutterParams = MakeFlutterOscillator(SwayParams, GroupFlutterFrequency, FlutterMaxBendMult);
+		IntegrateOscillatorCritical(BendDirH, BendVelH, ShedTorque * WindAmplitudeScale * TrunkFlutterScale, FlutterParams, DeltaTime);
+
+		// Only write the integrator-owned fields. PrevGlobalDelta, PrevGlobalRot, BoneVelocity
+		// are written exclusively by the FK pass, so leaving them untouched here means
+		// concurrent reads from sibling threads (sampling parent state for force levers)
+		// see stable last-frame values — no race against this thread group's stores.
+		FDynamicWindBendState Bend;
+		Bend.PackedBendDir  = DYNAMIC_WIND_PACK_BEND3(BendDir);
+		Bend.PackedBendVel  = DYNAMIC_WIND_PACK_BEND3(BendVel);
+		Bend.PackedBendDirH = DYNAMIC_WIND_PACK_BEND3(BendDirH);
+		Bend.PackedBendVelH = DYNAMIC_WIND_PACK_BEND3(BendVelH);
+		BendStateBufferUAV[StateIdx] = Bend;
+
+		// Compose both modes onto cardinal local rotation: sway + flutter.
+		// Debug isolate: 1 = flutter only (suppress sway), 2 = sway only (suppress flutter).
+		// Kept separate through the cardinal fade below so debug-isolated modes retain independent transitions.
+		float3 OutputSwayDir    = (FlutterDebugIsolate == 1u) ? float3(0.0f, 0.0f, 0.0f) : BendDir;
+		float3 OutputFlutterDir = (FlutterDebugIsolate == 2u) ? float3(0.0f, 0.0f, 0.0f) : BendDirH;
+
+		const float FadeAlpha = asfloat(Header.PackedFadeAlpha);
+		if (FadeAlpha > 0.0f && !bIsCardinal)
+		{
+			const uint bIsTrunk = GetBoneIsTrunkBone(BoneData);
+			const float BoneAlpha = bIsTrunk
+				? FadeAlpha
+				: saturate(FadeAlpha / max(1.0f - FadeStagger, 1e-6f));
+
+			const uint CardinalIdx = SkeletonData.CardinalStateBase
+				+ Header.DirectionalityIndex * SkeletonData.NumBones
+				+ BoneIndex;
+			const FDynamicWindBendState CardinalBend = BendStateBufferUAV[CardinalIdx];
+			const float3 CardinalSwayDir = (FlutterDebugIsolate == 1u)
+				? float3(0.0f, 0.0f, 0.0f)
+				: DYNAMIC_WIND_UNPACK_BEND3(CardinalBend.PackedBendDir);
+			const float3 CardinalFlutterDir = (FlutterDebugIsolate == 2u)
+				? float3(0.0f, 0.0f, 0.0f)
+				: DYNAMIC_WIND_UNPACK_BEND3(CardinalBend.PackedBendDirH);
+			OutputSwayDir    = lerp(OutputSwayDir,    CardinalSwayDir,    BoneAlpha);
+			OutputFlutterDir = lerp(OutputFlutterDir, CardinalFlutterDir, BoneAlpha);
+		}
+
+		// State is curvature (rad/m); apply it over each segment's real length in meters.
+		const float SegmentLength_m = (ParentBoneIndex != DYNAMIC_WIND_INVALID_BONE_INDEX)
+			? distance(BoneData.BindPosePosition, ParentBindPos) * 0.01f
+			: 0.0f;
+
+		const float3 OutputBendDir = (OutputSwayDir + OutputFlutterDir) * SegmentLength_m;
+
+		const float  BendMagSq = dot(OutputBendDir, OutputBendDir);
+		if (BendMagSq > 1e-8f)
+		{
+			const float  BendMag  = sqrt(BendMagSq);
+			const float3 BendAxis = OutputBendDir / BendMag;
+			const FQuat  BendRot  = QuatFromAxisAngle(BendAxis, BendMag);
+			LocalRot = QuatMultiply(BendRot, LocalRot);
+		}
+	}
+#endif
+
+	FDynamicWindIntegrateOutput Out;
+	Out.LocalRotation    = LocalRot;
+	Out.PrevGlobalDelta  = PrevGlobalDelta;
+	Out._Pad             = 0;
+	LocalRotationBufferUAV[Header.LocalRotationBaseIndex + BoneIndex] = Out;
+}
+
+[numthreads(BONES_PER_GROUP, 1, 1)]
+void ConcatenateScatterCS(uint3 GroupId : SV_GroupID, uint GroupThreadIndex : SV_GroupIndex)
+{
+	// 2D grid: (SlotIndex within DataInstance, LeafChunkIndex).
+	const uint SlotIndex          = GroupId.x;
+	const uint LeafIndexInSkeleton = GroupId.y * BONES_PER_GROUP + GroupThreadIndex;
+
+	const FDynamicWindLeafTrackHeader Header = LeafHeaderBuffer[TrackHeaderBaseIndex + SlotIndex];
+	FDynamicWindSkeletonData SkeletonData    = SkeletonBuffer[Header.SkeletonDataIndex];
+
+	if (LeafIndexInSkeleton >= SkeletonData.NumLeafBones)
+	{
+		return;
+	}
+
+	const bool bDuplicateToPrevious = (GetLeafIsNewlyActivated(Header) | GetLeafWritePrevious(Header)) != 0u;
+	const bool bIsCardinal          = GetLeafIsCardinal(Header) != 0u;
+#if DYNAMIC_WIND_FORCE_MODE
+	const bool bWriteState          = true;
+#else
+	const bool bWriteState          = false;
+#endif
+
+	const uint SkeletonSpanByteOffset = SkeletonData.LeafBonePathBufferOffset;
+	const uint OffsetTableEntry       = SkeletonSpanByteOffset + LeafIndexInSkeleton * 4u;
+	const uint PathUint32Offset       = LeafBonePathBuffer.Load(OffsetTableEntry);
+	const uint HeaderByteOffset       = SkeletonSpanByteOffset + PathUint32Offset * 4u;
+
+	const FDynamicWindLeafPathHeader PackedHeader = LeafBonePathBuffer.Load<FDynamicWindLeafPathHeader>(HeaderByteOffset);
+	const uint PathDepth            = PackedHeader.PathDepth;
+	const uint RootUnifiedBoneIndex = PackedHeader.RootUnifiedBoneIndex;
+	const bool bIsRootOwned         = PackedHeader.bIsRootOwned != 0u;
+
+	FQuat  ParentGlobalRot = QuatIdentity();
+	float3 ParentLocation  = float3(0, 0, 0);
+	float3 ParentBindPos   = float3(0, 0, 0);
+
+	{
+		FDynamicWindBoneData RootData = BoneDataBuffer.Load<FDynamicWindBoneData>(GetBoneDataAddress(SkeletonData.BoneDataOffset, 0u));
+		const FDynamicWindIntegrateOutput RootEntry = LocalRotationBufferSRV[Header.LocalRotationBaseIndex + 0u];
+		const float4 RootLocalRot = RootEntry.LocalRotation;
+
+		ParentGlobalRot = RootLocalRot;
+		ParentLocation  = float3(0, 0, 0);
+		ParentBindPos   = RootData.BindPosePosition;
+
+		if (bIsRootOwned && RootUnifiedBoneIndex != DYNAMIC_WIND_INVALID_UNIFIED_BONE_INDEX)
+		{
+			EmitOwnedBone(Header, 0u, RootUnifiedBoneIndex, ParentGlobalRot, ParentLocation, RootData.BindPosePosition, RootEntry.PrevGlobalDelta, bDuplicateToPrevious, bWriteState);
+		}
+	}
+
+	if (PathDepth == 0)
+	{
+		return;
+	}
+
+	uint NodeReadOffset = HeaderByteOffset + 4u;
+
+	LOOP for (uint PathIndex = 0u; PathIndex < PathDepth; ++PathIndex)
+	{
+		const FDynamicWindLeafPathNode PackedNode = LeafBonePathBuffer.Load<FDynamicWindLeafPathNode>(NodeReadOffset);
+		NodeReadOffset += 4u;
+
+		const uint SkeletonBoneIndex = PackedNode.SkeletonBoneIndex;
+		const uint UnifiedBoneIndex  = PackedNode.UnifiedBoneIndex;
+		const bool bIsOwned          = PackedNode.bIsOwned != 0u;
+		const bool bIsLeaf           = PackedNode.bIsLeaf  != 0u;
+
+		FDynamicWindBoneData BoneData = BoneDataBuffer.Load<FDynamicWindBoneData>(
+			GetBoneDataAddress(SkeletonData.BoneDataOffset, SkeletonBoneIndex));
+
+		const FDynamicWindIntegrateOutput Entry = LocalRotationBufferSRV[Header.LocalRotationBaseIndex + SkeletonBoneIndex];
+		const float4 LocalRot = Entry.LocalRotation;
+		const FQuat  GlobalRot = QuatMultiply(LocalRot, ParentGlobalRot);
+
+		const float3 OffsetFromParent = BoneData.BindPosePosition - ParentBindPos;
+		const float3 GlobalLoc        = ParentLocation + QuatRotateVector(ParentGlobalRot, OffsetFromParent);
+
+		if (bIsOwned && UnifiedBoneIndex != DYNAMIC_WIND_INVALID_UNIFIED_BONE_INDEX)
+		{
+			EmitOwnedBone(Header, SkeletonBoneIndex, UnifiedBoneIndex, GlobalRot, GlobalLoc, BoneData.BindPosePosition, Entry.PrevGlobalDelta, bDuplicateToPrevious, bWriteState);
+		}
+
+		ParentGlobalRot = GlobalRot;
+		ParentLocation  = GlobalLoc;
+		ParentBindPos   = BoneData.BindPosePosition;
+
+		if (bIsLeaf)
+		{
+			break;
+		}
+	}
+}

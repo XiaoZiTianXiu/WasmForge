@@ -1,0 +1,59 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+
+#define ESourceEncoding_None  0
+#define ESourceEncoding_Gamma 1
+#define ESourceEncoding_sRGB  2
+
+/** Extends gamma symmetrically to preserve negative compositing values, matching OCIO display gamma. */
+float3 CompositeSignedPower(float3 Color, float Exponent)
+{
+	return sign(Color) * pow(abs(Color), Exponent);
+}
+
+float3 CompositeDecode(float3 Color, uint Encoding, float Gamma)
+{
+	BRANCH
+	if (Encoding == ESourceEncoding_Gamma)
+	{
+		return CompositeSignedPower(Color, Gamma);
+	}
+	else if (Encoding == ESourceEncoding_sRGB)
+	{
+		return sRGBToLinear(Color);
+	}
+
+	return Color;
+}
+
+/** Bounds decoded RGB to the signed FP16 range before storing it in a PF_FloatRGBA target. */
+float3 CompositeClampToHalf(float3 Color)
+{
+	return clamp(Color, -MaxHalfFloat, MaxHalfFloat);
+}
+
+float3 CompositeEncode(float3 Color, uint Encoding, float InverseGamma)
+{
+	BRANCH
+	if (Encoding == ESourceEncoding_Gamma)
+	{
+		return CompositeSignedPower(Color, InverseGamma);
+	}
+	else if (Encoding == ESourceEncoding_sRGB)
+	{
+		return LinearToSrgb(Color);
+	}
+
+	return Color;
+}
+
+float CompositeInvertAlpha(float Alpha, uint bInvertedAlpha)
+{
+	return select(bInvertedAlpha != 0, 1.0 - Alpha, Alpha);
+}
+

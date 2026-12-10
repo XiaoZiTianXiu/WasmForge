@@ -1,0 +1,1010 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UBACloud architecture</title>
+<meta name="description" content="How UBACloud runs Unreal Build Accelerator helpers in your own cloud account, and why it is built this way.">
+<style>
+:root{
+  color-scheme:light;
+  --bg:#f9f9f7; --surface:#fcfcfb; --surface-2:#f0efec; --ink:#0b0b0b; --ink-2:#52514e;
+  --line:#e1e0d9; --axis:#c3c2b7;
+  --c-ubt:#2a78d6; --c-fw:#eb6834; --c-helper:#1baf7a; --c-broker:#6250d6; --c-green:#008300; --c-red:#e34948;
+  --good:#006300; --bad:#d03b3b; --warn-ink:#8a5a00;
+  --sans:system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:ui-monospace,"Cascadia Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){:root{
+  color-scheme:dark;
+  --bg:#0d0d0d; --surface:#1a1a19; --surface-2:#262624; --ink:#f0efec; --ink-2:#c3c2b7;
+  --line:#2c2c2a; --axis:#4a4a46;
+  --c-ubt:#3987e5; --c-fw:#d95926; --c-helper:#199e70; --c-broker:#9085e9; --c-green:#008300; --c-red:#e66767;
+  --good:#0ca30c; --bad:#e66767; --warn-ink:#fab219;
+}}
+*,*::before,*::after{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.6 var(--sans)}
+.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+h1,h2,h3{line-height:1.25;text-wrap:balance}
+h1{font-size:clamp(28px,4vw,40px);margin:8px 0 10px}
+h2{font-size:25px;margin:0 0 10px}
+h3{font-size:18px;margin:24px 0 8px}
+p{margin:0 0 12px;max-width:78ch}
+ul,ol{margin:0 0 12px;padding-left:22px;max-width:80ch}
+li{margin:3px 0}
+a{color:inherit;text-underline-offset:3px;text-decoration-color:var(--axis)}
+code{font-family:var(--mono);font-size:.88em;background:var(--surface-2);padding:.05em .35em;border-radius:4px;overflow-wrap:anywhere}
+.sub{color:var(--ink-2)}
+.small{font-size:14px}
+header.top{padding:36px 0 18px;border-bottom:1px solid var(--line)}
+.lede{font-size:18px;color:var(--ink-2);max-width:72ch}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 0}
+.pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--surface);border-radius:99px;padding:2px 10px;font-size:13.5px}
+.pill .ok{color:var(--good);font-weight:700}
+.pill .no{color:var(--bad);font-weight:700}
+nav.toc{margin:16px 0 0;font-size:14.5px}
+nav.toc ol{display:flex;flex-wrap:wrap;gap:4px 18px;list-style:none;padding:0;margin:0;max-width:none}
+nav.toc a{text-decoration:none;color:var(--ink-2)}
+nav.toc a:hover,nav.toc a:focus-visible{color:var(--ink);text-decoration:underline}
+section{padding:36px 0 8px;border-bottom:1px solid var(--line)}
+.secno{font:600 12.5px var(--mono);color:var(--ink-2);letter-spacing:.04em}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:12px 0}
+.tile{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.tile h3{margin:0 0 6px;font-size:16px}
+.tile p,.tile ul{font-size:14.5px;margin:0 0 6px}
+.tile p:last-child,.tile ul:last-child{margin-bottom:0}
+.callout{border-left:4px solid var(--c-broker);background:var(--surface);padding:12px 16px;border-radius:0 8px 8px 0;margin:12px 0;max-width:80ch}
+.callout.warn{border-left-color:var(--c-fw)}
+.callout p:last-child{margin:0}
+.tw{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface);margin:12px 0}
+table{border-collapse:collapse;width:100%;font-size:14.5px}
+caption{text-align:left;padding:10px 12px 0;font-weight:600}
+th,td{text-align:left;vertical-align:top;padding:8px 12px;border-bottom:1px solid var(--line)}
+tr:last-child td{border-bottom:0}
+thead th{font-size:12.5px;text-transform:uppercase;letter-spacing:.04em;color:var(--ink-2);background:var(--surface-2)}
+tbody th{font-weight:600}
+td.fixed{color:var(--good);font-weight:600;white-space:nowrap}
+td.open{color:var(--warn-ink);font-weight:600;white-space:nowrap}
+figure{margin:14px 0;background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+figure .scroll{overflow-x:auto;padding:8px}
+figcaption{padding:10px 16px 14px;border-top:1px solid var(--line);font-size:14.5px}
+figcaption ol{margin:6px 0 0;columns:2 340px;column-gap:28px}
+figcaption li{break-inside:avoid}
+.key{display:inline-block;width:22px;height:0;border-top:2.5px solid;vertical-align:middle;margin-right:4px}
+.key.dash{border-top-style:dashed}
+.k-ubt{border-color:var(--c-ubt)} .k-broker{border-color:var(--c-broker)} .k-helper{border-color:var(--c-helper)} .k-fw{border-color:var(--c-fw)} .k-ln{border-color:var(--ink-2)}
+.gloss{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:0 28px}
+.gloss div{padding:8px 0;border-bottom:1px dashed var(--line)}
+.gloss dt{font-weight:700}
+.gloss dd{margin:2px 0 0;font-size:15px;color:var(--ink-2)}
+footer{padding:28px 0 48px;color:var(--ink-2);font-size:14px}
+:focus-visible{outline:2px solid var(--c-ubt);outline-offset:2px}
+
+/* tabs without script: one radio per cloud */
+.tabs{position:relative;margin-top:12px}
+.tabs>input{position:absolute;opacity:0;pointer-events:none}
+.tabs>label{display:inline-block;padding:6px 16px;margin:0 4px 0 0;border:1px solid var(--line);border-bottom:0;border-radius:8px 8px 0 0;background:var(--surface-2);color:var(--ink-2);cursor:pointer;font-weight:600;font-size:15px}
+.tabs>input:checked+label{background:var(--surface);color:var(--ink);box-shadow:inset 0 3px 0 var(--c-broker)}
+.tabs>input:focus-visible+label{outline:2px solid var(--c-ubt);outline-offset:2px}
+.tabs .panel{display:none}
+#tab-gcp:checked~#panel-gcp,#tab-aws:checked~#panel-aws,#tab-azure:checked~#panel-azure{display:block}
+.tabs .panel figure{margin-top:0;border-top-left-radius:0}
+.panel h3.ph{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+/* diagrams: page tokens drive SVG colours, so dark mode follows */
+svg.defs{position:absolute;width:0;height:0}
+svg.dia{display:block;width:100%;min-width:760px;height:auto;font-family:var(--sans)}
+.dia text{fill:var(--ink)}
+.dia .t{font-size:13px}
+.dia .tb{font-size:13.5px;font-weight:650}
+.dia .t2{font-size:12px;fill:var(--ink-2)}
+.dia .tz{font-size:13px;font-weight:700;fill:var(--ink-2);letter-spacing:.03em}
+.dia .tt{font-size:12px;font-weight:700;fill:var(--ink)}
+.dia .zone{fill:none;stroke:var(--axis);stroke-width:1.2;stroke-dasharray:5 4}
+.dia rect{stroke-width:1.6}
+.dia .b-neutral{fill:var(--surface);stroke:var(--axis)}
+.dia .b-ubt{fill:color-mix(in srgb,var(--c-ubt) 9%,var(--surface));stroke:var(--c-ubt)}
+.dia .b-broker{fill:color-mix(in srgb,var(--c-broker) 9%,var(--surface));stroke:var(--c-broker)}
+.dia .b-helper{fill:color-mix(in srgb,var(--c-helper) 9%,var(--surface));stroke:var(--c-helper)}
+.dia .b-inner{fill:var(--surface);stroke:var(--c-helper)}
+.dia .b-fw{fill:none;stroke:var(--c-fw);stroke-width:2}
+.dia .plan{stroke-dasharray:6 4}
+.dia .note{fill:var(--surface-2);stroke:var(--line)}
+.dia .band{fill:color-mix(in srgb,var(--c-ubt) 12%,var(--surface));stroke:var(--c-ubt);stroke-dasharray:3 3}
+.dia .gate{fill:var(--c-fw);stroke:none}
+.dia .dot{fill:var(--ink-2)}
+.dia path{fill:none;stroke-width:2;stroke-linejoin:round}
+.dia .ln{stroke:var(--ink-2)}
+.dia .ln-ubt{stroke:var(--c-ubt)}
+.dia .ln-broker{stroke:var(--c-broker)}
+.dia .ln-helper{stroke:var(--c-helper)}
+.dia .ln-fw{stroke:var(--c-fw)}
+.dia .dash{stroke-dasharray:6 4}
+.dia .halo{stroke:var(--surface);stroke-width:8}
+.dia .life{stroke:var(--axis);stroke-width:1.2;stroke-dasharray:4 4}
+.dia .badge circle{fill:var(--ink)}
+.dia .badge text{fill:var(--surface);font-size:11.5px;font-weight:700}
+.mk{fill:var(--ink-2)} .mk-ubt{fill:var(--c-ubt)} .mk-broker{fill:var(--c-broker)} .mk-helper{fill:var(--c-helper)} .mk-fw{fill:var(--c-fw)}
+
+@media print{
+  body{background:#fff;font-size:12pt}
+  header.top,section{border-color:#ccc}
+  nav.toc{display:none}
+  .tabs>label{display:none}
+  .tabs .panel{display:block!important;break-inside:avoid}
+  .panel h3.ph{position:static;width:auto;height:auto;clip:auto}
+  figure,.tile,.tw{break-inside:avoid}
+  svg.dia{min-width:0}
+  figure .scroll{overflow:visible}
+  a{text-decoration:none}
+}
+@media (forced-colors: active){
+  .dia rect,.dia path{stroke:CanvasText}
+  .dia text{fill:CanvasText}
+  .dia .badge circle,.mk,.mk-ubt,.mk-broker,.mk-helper,.mk-fw,.dia .gate{fill:CanvasText}
+  .dia .badge text{fill:Canvas}
+}
+@media (prefers-reduced-motion: reduce){html{scroll-behavior:auto}}
+
+/* expert view and per-section details, no script: checkboxes reveal .more */
+.xt,.mt{position:absolute;opacity:0;pointer-events:none}
+.xl{display:inline-flex;align-items:center;gap:8px;margin-top:14px;padding:6px 14px;border:1px solid var(--line);border-radius:99px;background:var(--surface);cursor:pointer;font-weight:600;font-size:15px}
+.xl::before{content:"";width:14px;height:14px;border:2px solid var(--ink-2);border-radius:3px;background:var(--surface)}
+#expert:checked~header .xl::before{background:var(--c-broker);border-color:var(--c-broker);box-shadow:inset 0 0 0 2px var(--surface)}
+#expert:focus-visible~header .xl{outline:2px solid var(--c-ubt);outline-offset:2px}
+.ml{display:inline-block;margin:4px 0 8px;padding:3px 0;cursor:pointer;color:var(--ink-2);font-weight:600;font-size:15px;text-decoration:underline;text-decoration-color:var(--axis);text-underline-offset:4px}
+.ml::before{content:"\25B8  "}
+.mt:checked+.ml::before{content:"\25BE  "}
+.mt:focus-visible+.ml{outline:2px solid var(--c-ubt);outline-offset:2px}
+.more{display:none;border-left:3px solid var(--line);padding-left:16px;margin:4px 0 12px}
+.mt:checked+.ml+.more{display:block}
+#expert:checked~main .more{display:block}
+#expert:checked~main .ml{display:none}
+.short{font-size:17px;max-width:72ch}
+.lead{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:14px 0}
+.lead .tile h3{font-size:17px}
+.lead .tile p{font-size:15.5px}
+.cmd{display:block;font-family:var(--mono);font-size:13.5px;background:var(--surface-2);padding:6px 8px;border-radius:6px;margin:4px 0 8px;overflow-wrap:anywhere}
+.est{font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--warn-ink);border:1px solid currentColor;border-radius:4px;padding:0 4px;margin-left:4px}
+#stab-gcp:checked~#spanel-gcp,#stab-aws:checked~#spanel-aws,#stab-azure:checked~#spanel-azure{display:block}
+.dia .tl{font-size:21px;font-weight:700}
+.dia .tm{font-size:15px;fill:var(--ink-2)}
+svg.dia.simple{min-width:620px}
+@media print{
+  .xl,.ml{display:none!important}
+  .more{display:block!important;border:0;padding:0}
+}
+
+/* setup flow: step cards grouped by phase, no arrows */
+.flow{display:flex;flex-wrap:wrap;gap:10px;counter-reset:step;margin:12px 0}
+.flow+.flow{margin-top:4px}
+.phase{--ph:color-mix(in srgb,var(--phc) 13%,var(--surface));flex:1 1 auto;background:var(--ph);border:1px solid color-mix(in srgb,var(--phc) 40%,transparent);border-radius:12px;padding:8px 10px 10px;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.ph-check{--phc:var(--c-ubt)} .ph-prep{--phc:var(--axis)} .ph-build{--phc:var(--c-broker)}
+.ph-create{--phc:var(--c-green)} .ph-ready{--phc:var(--c-helper)} .ph-destroy{--phc:var(--c-red)}
+.phl{font-size:12.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-2);margin:0 2px 8px}
+.cards{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:8px;max-width:none}
+.cards>li{counter-increment:step;flex:1 1 140px;min-width:132px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:8px 10px 9px;margin:0}
+.cards>li::before{content:counter(step);display:inline-grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--ink);color:var(--surface);font-size:11.5px;font-weight:700;margin-right:6px;vertical-align:1px}
+.cards b{font-size:14.5px}
+.cards span{display:block;font-size:12.5px;color:var(--ink-2);margin-top:3px;line-height:1.35}
+.cards>li.pair{counter-increment:none;flex:2 1 300px;background:none;border:1px dashed color-mix(in srgb,var(--phc) 60%,transparent);padding:6px}
+.cards>li.pair::before{content:none}
+.pairl{font-size:12px;font-weight:600;color:var(--ink-2);margin:0 0 6px 2px}
+
+nav.toc .xall{margin-left:auto}
+.xl{display:inline-flex;align-items:center;gap:6px;margin:0;padding:0;border:0;background:none;font-weight:400;font-size:14.5px;color:var(--ink-2);cursor:pointer}
+.xl::before{width:12px;height:12px}
+.top h1{margin-top:0}
+.cards>li.gate{counter-increment:none;background:transparent;border-style:dashed;border-color:color-mix(in srgb,var(--phc) 70%,transparent)}
+.cards>li.gate::before{content:"?";background:var(--surface);color:var(--ink);border:1.5px solid var(--ink);box-sizing:border-box}
+.todo{font-size:14px;color:var(--warn-ink);margin-top:6px}
+</style>
+</head>
+<body>
+<svg class="defs" width="0" height="0" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg"><defs>
+<marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker><marker id="arr-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+<marker id="arr-ubt" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-ubt" d="M0,0 L10,5 L0,10 z"/></marker><marker id="arr-ubt-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-ubt" d="M0,0 L10,5 L0,10 z"/></marker>
+<marker id="arr-broker" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-broker" d="M0,0 L10,5 L0,10 z"/></marker><marker id="arr-broker-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-broker" d="M0,0 L10,5 L0,10 z"/></marker>
+<marker id="arr-helper" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-helper" d="M0,0 L10,5 L0,10 z"/></marker><marker id="arr-helper-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-helper" d="M0,0 L10,5 L0,10 z"/></marker>
+<marker id="arr-fw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-fw" d="M0,0 L10,5 L0,10 z"/></marker><marker id="arr-fw-s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk-fw" d="M0,0 L10,5 L0,10 z"/></marker>
+</defs></svg>
+<input type="checkbox" id="expert" class="xt">
+<header class="top">
+<div class="wrap">
+  <h1>UBACloud architecture</h1>
+  <p>This feature is Experimental. You can use it, but it may change or be removed in a future release.</p>
+  <p class="lede">Unreal Build Tool compiles on short-lived spot VMs in your cloud provider's account. Set it up once and give each developer one file. Getting started is in the <a href="../README.md">README</a>, every command and option in <a href="Commands.md">Commands.md</a>.</p>
+  <nav class="toc" aria-label="Contents">
+    <ol>
+      <li><a href="#glance">In one minute</a></li>
+      <li><a href="#build">During a build</a></li>
+      <li><a href="#setup">Setup and teammates</a></li>
+      <li><a href="#developers">Developers</a></li>
+      <li><a href="#security">Security</a></li>
+      <li><a href="#troubleshooting">Troubleshooting</a></li>
+      <li><a href="#glossary">Glossary</a></li>
+      <li class="xall"><label for="expert" class="xl">Expand all</label></li>
+    </ol>
+  </nav>
+</div>
+</header>
+
+<main>
+<section id="glance" aria-labelledby="h-glance">
+<div class="wrap">
+  <h2 id="h-glance">In one minute</h2>
+  <div class="lead">
+    <div class="tile">
+      <h3>What it is</h3>
+      <p>A small broker in your cloud provider's account (Google Cloud, AWS, Azure). It starts helper VMs when a build needs cores and deletes them when they sit idle. UBT itself is unchanged.</p>
+    </div>
+    <div class="tile">
+      <h3>Set it up</h3>
+      <p>From the folder that contains <code>Engine\</code>:</p>
+      <code class="cmd">Engine\Extras\UBACloud\UBACloud.bat setup gcp</code>
+      <p>Use <code>setup aws</code> for AWS. Azure: not tested yet; follow <code>Infra/Setup/Azure.md</code>. Pick your cloud project (on AWS: your AWS CLI profile, which you create first with <code>aws configure sso</code>) from a list, check the summary, confirm once, wait about 15 minutes (AWS: about 25).</p>
+    </div>
+    <div class="tile">
+      <h3>Developers: one file</h3>
+      <p><code>UBACloud.bat token add alice</code> prints alice's <code>BuildConfiguration.xml</code>. She saves it in <code>Engine\Saved\UnrealBuildTool\</code> and builds as usual.</p>
+    </div>
+  </div>
+  <div class="tabs">
+    <input type="radio" name="scloud" id="stab-gcp" checked><label for="stab-gcp">GCP</label>
+    <input type="radio" name="scloud" id="stab-aws"><label for="stab-aws">AWS</label>
+    <input type="radio" name="scloud" id="stab-azure"><label for="stab-azure">Azure</label>
+    <div class="panel" id="spanel-gcp"><h3 class="ph">GCP</h3><figure><div class="scroll">
+<svg class="dia" viewBox="0 0 960 310" role="img" aria-labelledby="simple-gcp-t simple-gcp-d" xmlns="http://www.w3.org/2000/svg">
+<title id="simple-gcp-t">UBACloud on GCP, simple view</title>
+<desc id="simple-gcp-d">Your PC running Unreal Build Tool asks the broker for helpers; the broker starts and stops helper VMs (spot, Linux with Wine) that exist only while you build; UBT sends compile work straight to the helpers, encrypted. UBACloud.bat setup creates everything once.</desc>
+<rect class="b-ubt" x="20" y="96" width="230" height="110" rx="12"/>
+<text class="tl" x="135" y="140" text-anchor="middle">Your PC</text>
+<text class="tm" x="135" y="166" text-anchor="middle">Unreal Build Tool,</text>
+<text class="tm" x="135" y="186" text-anchor="middle">unchanged</text>
+<rect class="b-broker" x="365" y="20" width="230" height="100" rx="12"/>
+<text class="tl" x="480" y="62" text-anchor="middle">Broker</text>
+<text class="tm" x="480" y="88" text-anchor="middle">Cloud Run</text>
+<rect class="b-helper" x="730" y="108" width="210" height="104" rx="12"/>
+<rect class="b-helper" x="720" y="100" width="210" height="104" rx="12"/>
+<rect class="b-helper" x="710" y="92" width="210" height="104" rx="12"/>
+<text class="tl" x="815" y="132" text-anchor="middle">Helper VMs</text>
+<text class="tm" x="815" y="158" text-anchor="middle">spot, Linux + Wine</text>
+<text class="tm" x="815" y="178" text-anchor="middle">only while you build</text>
+<path class="ln-ubt" d="M250,118 L361,74" marker-end="url(#arr-ubt)"/>
+<text class="tm" x="352" y="52" text-anchor="end">asks for helpers</text>
+<path class="ln-broker" d="M595,74 L706,118" marker-end="url(#arr-broker)"/>
+<text class="tm" x="612" y="62">starts, stops</text>
+<path class="ln-ubt" d="M250,176 H706" marker-end="url(#arr-ubt)"/>
+<text class="tm" x="262" y="168">compile work, encrypted</text>
+<rect class="b-neutral plan" x="365" y="240" width="230" height="56" rx="12"/>
+<text class="tb" x="480" y="264" text-anchor="middle">UBACloud.bat setup</text>
+<text class="t2" x="480" y="284" text-anchor="middle">Terraform + Packer, run for you</text>
+<path class="halo" d="M480,240 V124"/><path class="ln dash" d="M480,240 V124" marker-end="url(#arr)"/>
+<text class="tm" x="492" y="222">creates it all, once</text>
+</svg>
+    </div></figure></div>
+    <div class="panel" id="spanel-aws"><h3 class="ph">AWS</h3><figure><div class="scroll">
+<svg class="dia" viewBox="0 0 960 310" role="img" aria-labelledby="simple-aws-t simple-aws-d" xmlns="http://www.w3.org/2000/svg">
+<title id="simple-aws-t">UBACloud on AWS, simple view</title>
+<desc id="simple-aws-d">Your PC running Unreal Build Tool asks the broker for helpers; the broker starts and stops helper VMs (spot, Linux with Wine) that exist only while you build; UBT sends compile work straight to the helpers, encrypted. Terraform + Packer creates everything once.</desc>
+<rect class="b-ubt" x="20" y="96" width="230" height="110" rx="12"/>
+<text class="tl" x="135" y="140" text-anchor="middle">Your PC</text>
+<text class="tm" x="135" y="166" text-anchor="middle">Unreal Build Tool,</text>
+<text class="tm" x="135" y="186" text-anchor="middle">unchanged</text>
+<rect class="b-broker" x="365" y="20" width="230" height="100" rx="12"/>
+<text class="tl" x="480" y="62" text-anchor="middle">Broker</text>
+<text class="tm" x="480" y="88" text-anchor="middle">Lambda</text>
+<rect class="b-helper" x="730" y="108" width="210" height="104" rx="12"/>
+<rect class="b-helper" x="720" y="100" width="210" height="104" rx="12"/>
+<rect class="b-helper" x="710" y="92" width="210" height="104" rx="12"/>
+<text class="tl" x="815" y="132" text-anchor="middle">Helper VMs</text>
+<text class="tm" x="815" y="158" text-anchor="middle">spot, Linux + Wine</text>
+<text class="tm" x="815" y="178" text-anchor="middle">only while you build</text>
+<path class="ln-ubt" d="M250,118 L361,74" marker-end="url(#arr-ubt)"/>
+<text class="tm" x="352" y="52" text-anchor="end">asks for helpers</text>
+<path class="ln-broker" d="M595,74 L706,118" marker-end="url(#arr-broker)"/>
+<text class="tm" x="612" y="62">starts, stops</text>
+<path class="ln-ubt" d="M250,176 H706" marker-end="url(#arr-ubt)"/>
+<text class="tm" x="262" y="168">compile work, encrypted</text>
+<rect class="b-neutral plan" x="365" y="240" width="230" height="56" rx="12"/>
+<text class="tb" x="480" y="264" text-anchor="middle">UBACloud.bat setup</text>
+<text class="t2" x="480" y="284" text-anchor="middle">Terraform + Packer, run for you</text>
+<path class="halo" d="M480,240 V124"/><path class="ln dash" d="M480,240 V124" marker-end="url(#arr)"/>
+<text class="tm" x="492" y="222">creates it all, once</text>
+</svg>
+    </div></figure></div>
+    <div class="panel" id="spanel-azure"><h3 class="ph">Azure</h3><figure><div class="scroll">
+<svg class="dia" viewBox="0 0 960 310" role="img" aria-labelledby="simple-azure-t simple-azure-d" xmlns="http://www.w3.org/2000/svg">
+<title id="simple-azure-t">UBACloud on Azure, simple view</title>
+<desc id="simple-azure-d">Your PC running Unreal Build Tool asks the broker for helpers; the broker starts and stops helper VMs (spot, Linux with Wine) that exist only while you build; UBT sends compile work straight to the helpers, encrypted. Terraform + Packer creates everything once.</desc>
+<rect class="b-ubt" x="20" y="96" width="230" height="110" rx="12"/>
+<text class="tl" x="135" y="140" text-anchor="middle">Your PC</text>
+<text class="tm" x="135" y="166" text-anchor="middle">Unreal Build Tool,</text>
+<text class="tm" x="135" y="186" text-anchor="middle">unchanged</text>
+<rect class="b-broker" x="365" y="20" width="230" height="100" rx="12"/>
+<text class="tl" x="480" y="62" text-anchor="middle">Broker</text>
+<text class="tm" x="480" y="88" text-anchor="middle">Container Apps</text>
+<rect class="b-helper" x="730" y="108" width="210" height="104" rx="12"/>
+<rect class="b-helper" x="720" y="100" width="210" height="104" rx="12"/>
+<rect class="b-helper" x="710" y="92" width="210" height="104" rx="12"/>
+<text class="tl" x="815" y="132" text-anchor="middle">Helper VMs</text>
+<text class="tm" x="815" y="158" text-anchor="middle">spot, Linux + Wine</text>
+<text class="tm" x="815" y="178" text-anchor="middle">only while you build</text>
+<path class="ln-ubt" d="M250,118 L361,74" marker-end="url(#arr-ubt)"/>
+<text class="tm" x="352" y="52" text-anchor="end">asks for helpers</text>
+<path class="ln-broker" d="M595,74 L706,118" marker-end="url(#arr-broker)"/>
+<text class="tm" x="612" y="62">starts, stops</text>
+<path class="ln-ubt" d="M250,176 H706" marker-end="url(#arr-ubt)"/>
+<text class="tm" x="262" y="168">compile work, encrypted</text>
+<rect class="b-neutral plan" x="365" y="240" width="230" height="56" rx="12"/>
+<text class="tb" x="480" y="264" text-anchor="middle">UBACloud.bat setup</text>
+<text class="t2" x="480" y="284" text-anchor="middle">Terraform + Packer, run for you</text>
+<path class="halo" d="M480,240 V124"/><path class="ln dash" d="M480,240 V124" marker-end="url(#arr)"/>
+<text class="tm" x="492" y="222">creates it all, once</text>
+</svg>
+    </div></figure></div>
+  </div>
+  <input type="checkbox" id="m-arch" class="mt"><label for="m-arch" class="ml">Show the full architecture</label>
+  <div class="more">
+  <p>The three clouds share one design and one broker binary. Only the adapter behind the broker's <code>IHelperProvider</code> interface differs: it lists helpers, sets group sizes, deletes one VM, verifies a helper's identity document and opens or expires firewall rules.</p>
+  <div class="tabs">
+    <input type="radio" name="cloud" id="tab-gcp" checked><label for="tab-gcp">GCP</label>
+    <input type="radio" name="cloud" id="tab-aws"><label for="tab-aws">AWS</label>
+    <input type="radio" name="cloud" id="tab-azure"><label for="tab-azure">Azure</label>
+    <div class="panel" id="panel-gcp"><h3 class="ph">GCP, detailed</h3><figure><div class="scroll">
+<svg class="dia" viewBox="0 0 1000 560" role="img" aria-labelledby="arch-gcp-t arch-gcp-d" xmlns="http://www.w3.org/2000/svg">
+<title id="arch-gcp-t">UBACloud on GCP</title>
+<desc id="arch-gcp-d">Your side: developer workstation running UBT, and the creator. GCP project: a Cloud Run broker, Secret Manager, a Cloud Scheduler sweep job, Artifact Registry, and a VPC whose firewall admits tcp/7000-7001 only from your office's public IP ranges and per-client rules. Inside the VPC a spot and an on-demand managed instance group of helper VMs, each running the ubacloud agent and UbaAgent under Wine. Numbered arrows: 1 UBT to broker, 2 broker to secrets, 3 scheduler to broker, 4 broker to groups, 5 helper agent to broker, 6 UBT to helper ports, 7 creator to the project.</desc>
+<rect class="zone" x="10" y="20" width="195" height="520" rx="12"/>
+<text class="tz" x="24" y="44">Your team</text>
+<rect class="b-ubt" x="22" y="64" width="172" height="96" rx="8"/>
+<text class="tb" x="34" y="88">Developer workstation</text>
+<text class="t2" x="34" y="108">UBT, unchanged</text>
+<text class="t2" x="34" y="126">BuildConfiguration.xml</text>
+<text class="t2" x="34" y="144">with a developer token</text>
+<rect class="b-neutral" x="22" y="380" width="172" height="100" rx="8"/>
+<text class="tb" x="34" y="404">Creator (one per team)</text>
+<text class="t2" x="34" y="424">UBACloud.bat, or</text>
+<text class="t2" x="34" y="442">Terraform + Packer</text>
+<text class="t2" x="34" y="460">+ gcloud</text>
+<rect class="zone" x="228" y="20" width="762" height="520" rx="12"/>
+<text class="tz" x="242" y="44">GCP project: install ubacloud-&lt;install&gt;</text>
+<rect class="b-broker" x="250" y="64" width="250" height="96" rx="8"/>
+<text class="tb" x="262" y="88">Broker: Cloud Run</text>
+<text class="t2" x="262" y="108">max 1 instance, scales to 0</text>
+<text class="t2" x="262" y="126">Horde compute API + admin API</text>
+<text class="t2" x="262" y="144">HTTPS, public URL, port 8080</text>
+<rect class="b-broker" x="250" y="190" width="250" height="70" rx="8"/>
+<text class="tb" x="262" y="214">Secret Manager</text>
+<text class="t2" x="262" y="234">signing, admin, users</text>
+<text class="t2" x="262" y="250">Terraform creates them empty</text>
+<rect class="b-broker" x="250" y="290" width="250" height="62" rx="8"/>
+<text class="tb" x="262" y="314">Cloud Scheduler job</text>
+<text class="t2" x="262" y="334">POST /v1/admin/sweep every 2 min</text>
+<rect class="b-neutral" x="250" y="380" width="250" height="80" rx="8"/>
+<text class="tb" x="262" y="404">Artifact Registry</text>
+<text class="t2" x="262" y="424">broker container image</text>
+<text class="t2" x="262" y="444">helper image family ubacloud-helper</text>
+<rect class="b-fw" x="548" y="56" width="428" height="470" rx="10"/>
+<text class="tb" x="562" y="80">VPC + subnet 10.42.0.0/20</text>
+<text class="t2" x="562" y="452">firewall in: tcp/7000-7001 from studio_cidrs + per-client rules</text>
+<text class="t2" x="562" y="470">firewall out: 443, DNS, NTP, metadata, 7002 in subnet; rest denied</text>
+<rect class="b-helper" x="566" y="130" width="190" height="70" rx="8"/>
+<text class="tb" x="578" y="154">Spot MIG</text>
+<text class="t2" x="578" y="174">c2d-highcpu-32, starts at 0</text>
+<text class="t2" x="578" y="190">size set by the broker</text>
+<rect class="b-helper" x="770" y="130" width="190" height="70" rx="8"/>
+<text class="tb" x="782" y="154">On-demand MIG</text>
+<text class="t2" x="782" y="174">same type, starts at 0</text>
+<text class="t2" x="782" y="190">used when spot is out</text>
+<rect class="b-helper" x="566" y="222" width="394" height="206" rx="8"/>
+<text class="tb" x="578" y="246">Helper VM: Ubuntu 24.04, WineHQ 10.0</text>
+<text class="t2" x="578" y="266">identity: metadata-server JWT (audience = broker URL)</text>
+<text class="t2" x="578" y="283">service account with no roles; uba cannot reach metadata</text>
+<text class="t2" x="578" y="300">settings: broker URL + install from metadata</text>
+<text class="t2" x="578" y="317">reset between leases; recycled after 12 h or 100 leases</text>
+<rect class="b-inner" x="582" y="336" width="180" height="76" rx="8"/>
+<text class="tb" x="594" y="358">ubacloud agent</text>
+<text class="t2" x="594" y="376">user ubashim</text>
+<text class="t2" x="594" y="394">tcp/7000 setup channel</text>
+<rect class="b-inner" x="774" y="336" width="172" height="76" rx="8"/>
+<text class="tb" x="786" y="358">UbaAgent.exe in Wine</text>
+<text class="t2" x="786" y="376">user uba</text>
+<text class="t2" x="786" y="394">tcp/7001 UBA traffic</text>
+<path class="ln-ubt" d="M194,96 H246" marker-end="url(#arr-ubt)"/>
+<path class="ln" d="M375,161 V187" marker-start="url(#arr-s)" marker-end="url(#arr)"/>
+<path class="ln" d="M250,321 H238 V136 H246" marker-end="url(#arr)"/>
+<path class="ln-broker" d="M500,100 H661 V126" marker-end="url(#arr-broker)"/>
+<path class="ln-broker" d="M661,100 H865 V126" marker-end="url(#arr-broker)"/>
+<path class="ln-helper" d="M582,374 H530 V140 H504" marker-end="url(#arr-helper)"/>
+<path class="ln-ubt" d="M194,140 H214 V505 H860 V416" marker-end="url(#arr-ubt)"/>
+<path class="ln-ubt" d="M672,505 V416" marker-end="url(#arr-ubt)"/>
+<rect class="gate" x="543" y="494" width="10" height="22" rx="2"/>
+<text class="t2" x="562" y="520">per-client rule, opened by the broker on each lease</text>
+<path class="halo" d="M194,430 H246"/><path class="ln" d="M194,430 H246" marker-end="url(#arr)"/>
+<g class="badge"><circle cx="222" cy="84" r="10"/><text x="222" y="88" text-anchor="middle">1</text></g>
+<g class="badge"><circle cx="392" cy="174" r="10"/><text x="392" y="178" text-anchor="middle">2</text></g>
+<g class="badge"><circle cx="238" cy="230" r="10"/><text x="238" y="234" text-anchor="middle">3</text></g>
+<g class="badge"><circle cx="586" cy="100" r="10"/><text x="586" y="104" text-anchor="middle">4</text></g>
+<g class="badge"><circle cx="530" cy="250" r="10"/><text x="530" y="254" text-anchor="middle">5</text></g>
+<g class="badge"><circle cx="420" cy="505" r="10"/><text x="420" y="509" text-anchor="middle">6</text></g>
+<g class="badge"><circle cx="232" cy="450" r="10"/><text x="232" y="454" text-anchor="middle">7</text></g>
+</svg>
+    </div></figure></div>
+    <div class="panel" id="panel-aws"><h3 class="ph">AWS, detailed</h3><figure><div class="scroll">
+<svg class="dia" viewBox="0 0 1000 560" role="img" aria-labelledby="arch-aws-t arch-aws-d" xmlns="http://www.w3.org/2000/svg">
+<title id="arch-aws-t">UBACloud on AWS</title>
+<desc id="arch-aws-d">Your side: developer workstation running UBT, and the creator. AWS account: a Lambda broker behind a function URL, Secrets Manager, an EventBridge sweep rule, an S3 bucket with the broker package, and a VPC whose security group admits tcp/7000-7001 only from your office's public IP ranges and per-client rules. Inside, a spot and an on-demand Auto Scaling group of helper instances, each running the ubacloud agent and UbaAgent under Wine. Numbered arrows as on the GCP diagram.</desc>
+<rect class="zone" x="10" y="20" width="195" height="520" rx="12"/>
+<text class="tz" x="24" y="44">Your team</text>
+<rect class="b-ubt" x="22" y="64" width="172" height="96" rx="8"/>
+<text class="tb" x="34" y="88">Developer workstation</text>
+<text class="t2" x="34" y="108">UBT, unchanged</text>
+<text class="t2" x="34" y="126">BuildConfiguration.xml</text>
+<text class="t2" x="34" y="144">with a developer token</text>
+<rect class="b-neutral" x="22" y="380" width="172" height="100" rx="8"/>
+<text class="tb" x="34" y="404">Creator (one per team)</text>
+<text class="t2" x="34" y="424">UBACloud.bat, or</text>
+<text class="t2" x="34" y="442">Terraform + Packer</text>
+<text class="t2" x="34" y="460">+ aws CLI</text>
+<rect class="zone" x="228" y="20" width="762" height="520" rx="12"/>
+<text class="tz" x="242" y="44">AWS account: install ubacloud-&lt;install&gt;</text>
+<rect class="b-broker" x="250" y="64" width="250" height="96" rx="8"/>
+<text class="tb" x="262" y="88">Broker: Lambda + function URL</text>
+<text class="t2" x="262" y="108">reserved concurrency 1</text>
+<text class="t2" x="262" y="126">Horde compute API + admin API</text>
+<text class="t2" x="262" y="144">HTTPS, public URL, port 8080</text>
+<rect class="b-broker" x="250" y="190" width="250" height="70" rx="8"/>
+<text class="tb" x="262" y="214">Secrets Manager</text>
+<text class="t2" x="262" y="234">signing, admin, users</text>
+<text class="t2" x="262" y="250">Terraform creates them empty</text>
+<rect class="b-broker" x="250" y="290" width="250" height="62" rx="8"/>
+<text class="tb" x="262" y="314">EventBridge rule</text>
+<text class="t2" x="262" y="334">POST /v1/admin/sweep every 2 min</text>
+<rect class="b-neutral" x="250" y="380" width="250" height="80" rx="8"/>
+<text class="tb" x="262" y="404">S3 bucket</text>
+<text class="t2" x="262" y="424">broker zip package (no container)</text>
+<text class="t2" x="262" y="444">helper AMI ubacloud-helper-*</text>
+<rect class="b-fw" x="548" y="56" width="428" height="470" rx="10"/>
+<text class="tb" x="562" y="80">VPC + subnet + security group</text>
+<text class="t2" x="562" y="452">firewall in: tcp/7000-7001 from studio_cidrs + per-client rules</text>
+<text class="t2" x="562" y="470">firewall out: 443, DNS, NTP, metadata, 7002 in subnet; rest denied</text>
+<rect class="b-helper" x="566" y="130" width="190" height="70" rx="8"/>
+<text class="tb" x="578" y="154">Spot ASG</text>
+<text class="t2" x="578" y="174">c6a / c7i / c7a .8xlarge, 0</text>
+<text class="t2" x="578" y="190">size set by the broker</text>
+<rect class="b-helper" x="770" y="130" width="190" height="70" rx="8"/>
+<text class="tb" x="782" y="154">On-demand ASG</text>
+<text class="t2" x="782" y="174">same type, starts at 0</text>
+<text class="t2" x="782" y="190">used when spot is out</text>
+<rect class="b-helper" x="566" y="222" width="394" height="206" rx="8"/>
+<text class="tb" x="578" y="246">Helper EC2: Ubuntu 24.04, WineHQ 10.0</text>
+<text class="t2" x="578" y="266">identity: signed instance identity document</text>
+<text class="t2" x="578" y="283">no instance profile; IMDSv2; uba cannot reach IMDS</text>
+<text class="t2" x="578" y="300">settings: broker URL + install from instance tags</text>
+<text class="t2" x="578" y="317">reset between leases; recycled after 12 h or 100 leases</text>
+<rect class="b-inner" x="582" y="336" width="180" height="76" rx="8"/>
+<text class="tb" x="594" y="358">ubacloud agent</text>
+<text class="t2" x="594" y="376">user ubashim</text>
+<text class="t2" x="594" y="394">tcp/7000 setup channel</text>
+<rect class="b-inner" x="774" y="336" width="172" height="76" rx="8"/>
+<text class="tb" x="786" y="358">UbaAgent.exe in Wine</text>
+<text class="t2" x="786" y="376">user uba</text>
+<text class="t2" x="786" y="394">tcp/7001 UBA traffic</text>
+<path class="ln-ubt" d="M194,96 H246" marker-end="url(#arr-ubt)"/>
+<path class="ln" d="M375,161 V187" marker-start="url(#arr-s)" marker-end="url(#arr)"/>
+<path class="ln" d="M250,321 H238 V136 H246" marker-end="url(#arr)"/>
+<path class="ln-broker" d="M500,100 H661 V126" marker-end="url(#arr-broker)"/>
+<path class="ln-broker" d="M661,100 H865 V126" marker-end="url(#arr-broker)"/>
+<path class="ln-helper" d="M582,374 H530 V140 H504" marker-end="url(#arr-helper)"/>
+<path class="ln-ubt" d="M194,140 H214 V505 H860 V416" marker-end="url(#arr-ubt)"/>
+<path class="ln-ubt" d="M672,505 V416" marker-end="url(#arr-ubt)"/>
+<rect class="gate" x="543" y="494" width="10" height="22" rx="2"/>
+<text class="t2" x="562" y="520">per-client rule, opened by the broker on each lease</text>
+<path class="halo" d="M194,430 H246"/><path class="ln" d="M194,430 H246" marker-end="url(#arr)"/>
+<g class="badge"><circle cx="222" cy="84" r="10"/><text x="222" y="88" text-anchor="middle">1</text></g>
+<g class="badge"><circle cx="392" cy="174" r="10"/><text x="392" y="178" text-anchor="middle">2</text></g>
+<g class="badge"><circle cx="238" cy="230" r="10"/><text x="238" y="234" text-anchor="middle">3</text></g>
+<g class="badge"><circle cx="586" cy="100" r="10"/><text x="586" y="104" text-anchor="middle">4</text></g>
+<g class="badge"><circle cx="530" cy="250" r="10"/><text x="530" y="254" text-anchor="middle">5</text></g>
+<g class="badge"><circle cx="420" cy="505" r="10"/><text x="420" y="509" text-anchor="middle">6</text></g>
+<g class="badge"><circle cx="232" cy="450" r="10"/><text x="232" y="454" text-anchor="middle">7</text></g>
+</svg>
+    </div></figure></div>
+    <div class="panel" id="panel-azure"><h3 class="ph">Azure, detailed</h3><figure><div class="scroll">
+<svg class="dia" viewBox="0 0 1000 560" role="img" aria-labelledby="arch-azure-t arch-azure-d" xmlns="http://www.w3.org/2000/svg">
+<title id="arch-azure-t">UBACloud on Azure</title>
+<desc id="arch-azure-d">Your side: developer workstation running UBT, and the creator. Azure resource group: a Container Apps broker with a managed identity, Key Vault, a Container Apps sweep job, Container Registry, and a virtual network whose security group admits tcp/7000-7001 only from your office's public IP ranges and per-client rules. Inside, a spot and a regular flexible scale set of helper VMs, each running the ubacloud agent and UbaAgent under Wine. Numbered arrows as on the GCP diagram.</desc>
+<rect class="zone" x="10" y="20" width="195" height="520" rx="12"/>
+<text class="tz" x="24" y="44">Your team</text>
+<rect class="b-ubt" x="22" y="64" width="172" height="96" rx="8"/>
+<text class="tb" x="34" y="88">Developer workstation</text>
+<text class="t2" x="34" y="108">UBT, unchanged</text>
+<text class="t2" x="34" y="126">BuildConfiguration.xml</text>
+<text class="t2" x="34" y="144">with a developer token</text>
+<rect class="b-neutral" x="22" y="380" width="172" height="100" rx="8"/>
+<text class="tb" x="34" y="404">Creator (one per team)</text>
+<text class="t2" x="34" y="424">UBACloud.bat, or</text>
+<text class="t2" x="34" y="442">Terraform + Packer</text>
+<text class="t2" x="34" y="460">+ az CLI</text>
+<rect class="zone" x="228" y="20" width="762" height="520" rx="12"/>
+<text class="tz" x="242" y="44">Azure subscription: resource group ubacloud-&lt;install&gt;</text>
+<rect class="b-broker" x="250" y="64" width="250" height="96" rx="8"/>
+<text class="tb" x="262" y="88">Broker: Container Apps</text>
+<text class="t2" x="262" y="108">max 1 replica, scales to 0</text>
+<text class="t2" x="262" y="126">Horde compute API + admin API</text>
+<text class="t2" x="262" y="144">HTTPS, public URL, port 8080</text>
+<rect class="b-broker" x="250" y="190" width="250" height="70" rx="8"/>
+<text class="tb" x="262" y="214">Key Vault</text>
+<text class="t2" x="262" y="234">signing, admin, users</text>
+<text class="t2" x="262" y="250">Terraform creates only the vault</text>
+<rect class="b-broker" x="250" y="290" width="250" height="62" rx="8"/>
+<text class="tb" x="262" y="314">Container Apps job</text>
+<text class="t2" x="262" y="334">POST /v1/admin/sweep every 2 min</text>
+<rect class="b-neutral" x="250" y="380" width="250" height="80" rx="8"/>
+<text class="tb" x="262" y="404">Container Registry</text>
+<text class="t2" x="262" y="424">broker container image</text>
+<text class="t2" x="262" y="444">managed image ubacloud-helper</text>
+<rect class="b-fw" x="548" y="56" width="428" height="470" rx="10"/>
+<text class="tb" x="562" y="80">VNet + subnet + NSG</text>
+<text class="t2" x="562" y="452">firewall in: tcp/7000-7001 from studio_cidrs + per-client rules</text>
+<text class="t2" x="562" y="470">firewall out: 443, DNS, NTP, metadata, 7002 in subnet; rest denied</text>
+<rect class="b-helper" x="566" y="130" width="190" height="70" rx="8"/>
+<text class="tb" x="578" y="154">Spot scale set</text>
+<text class="t2" x="578" y="174">Standard_F32s_v2, starts at 0</text>
+<text class="t2" x="578" y="190">size set by the broker</text>
+<rect class="b-helper" x="770" y="130" width="190" height="70" rx="8"/>
+<text class="tb" x="782" y="154">Regular scale set</text>
+<text class="t2" x="782" y="174">same type, starts at 0</text>
+<text class="t2" x="782" y="190">used when spot is out</text>
+<rect class="b-helper" x="566" y="222" width="394" height="206" rx="8"/>
+<text class="tb" x="578" y="246">Helper VM: Ubuntu 24.04, WineHQ 10.0</text>
+<text class="t2" x="578" y="266">identity: attested document (signed)</text>
+<text class="t2" x="578" y="283">no managed identity; uba cannot reach IMDS</text>
+<text class="t2" x="578" y="300">settings: broker URL + install from VM tags</text>
+<text class="t2" x="578" y="317">reset between leases; recycled after 12 h or 100 leases</text>
+<rect class="b-inner" x="582" y="336" width="180" height="76" rx="8"/>
+<text class="tb" x="594" y="358">ubacloud agent</text>
+<text class="t2" x="594" y="376">user ubashim</text>
+<text class="t2" x="594" y="394">tcp/7000 setup channel</text>
+<rect class="b-inner" x="774" y="336" width="172" height="76" rx="8"/>
+<text class="tb" x="786" y="358">UbaAgent.exe in Wine</text>
+<text class="t2" x="786" y="376">user uba</text>
+<text class="t2" x="786" y="394">tcp/7001 UBA traffic</text>
+<path class="ln-ubt" d="M194,96 H246" marker-end="url(#arr-ubt)"/>
+<path class="ln" d="M375,161 V187" marker-start="url(#arr-s)" marker-end="url(#arr)"/>
+<path class="ln" d="M250,321 H238 V136 H246" marker-end="url(#arr)"/>
+<path class="ln-broker" d="M500,100 H661 V126" marker-end="url(#arr-broker)"/>
+<path class="ln-broker" d="M661,100 H865 V126" marker-end="url(#arr-broker)"/>
+<path class="ln-helper" d="M582,374 H530 V140 H504" marker-end="url(#arr-helper)"/>
+<path class="ln-ubt" d="M194,140 H214 V505 H860 V416" marker-end="url(#arr-ubt)"/>
+<path class="ln-ubt" d="M672,505 V416" marker-end="url(#arr-ubt)"/>
+<rect class="gate" x="543" y="494" width="10" height="22" rx="2"/>
+<text class="t2" x="562" y="520">per-client rule, opened by the broker on each lease</text>
+<path class="halo" d="M194,430 H246"/><path class="ln" d="M194,430 H246" marker-end="url(#arr)"/>
+<g class="badge"><circle cx="222" cy="84" r="10"/><text x="222" y="88" text-anchor="middle">1</text></g>
+<g class="badge"><circle cx="392" cy="174" r="10"/><text x="392" y="178" text-anchor="middle">2</text></g>
+<g class="badge"><circle cx="238" cy="230" r="10"/><text x="238" y="234" text-anchor="middle">3</text></g>
+<g class="badge"><circle cx="586" cy="100" r="10"/><text x="586" y="104" text-anchor="middle">4</text></g>
+<g class="badge"><circle cx="530" cy="250" r="10"/><text x="530" y="254" text-anchor="middle">5</text></g>
+<g class="badge"><circle cx="420" cy="505" r="10"/><text x="420" y="509" text-anchor="middle">6</text></g>
+<g class="badge"><circle cx="232" cy="450" r="10"/><text x="232" y="454" text-anchor="middle">7</text></g>
+</svg>
+    </div></figure></div>
+  </div>
+  <figure>
+    <figcaption>
+      <b>The numbered connections</b> (same on every cloud). Line colour shows who starts the connection: <span class="key k-ubt"></span>UBT, <span class="key k-broker"></span>broker, <span class="key k-helper"></span>helper, <span class="key k-ln"></span>other; the orange frame is the helper firewall.
+      <ol>
+        <li>UBT calls the broker over HTTPS with the developer token: server info, cluster, <code>resource-needs</code> (cores wanted) and assign.</li>
+        <li>The broker reads its signing key, admin token and user list from the secret store, and creates the first two on its first start.</li>
+        <li>The scheduler calls <code>POST /v1/admin/sweep</code> every 2 minutes so idle helpers are deleted even when nobody builds.</li>
+        <li>The broker sets the group sizes, deletes single VMs and adds a firewall rule per client IP.</li>
+        <li>The helper agent registers with a cloud-signed identity document and heartbeats every 15 seconds, outbound over HTTPS.</li>
+        <li>UBT connects straight to the helper's public IPv4: tcp/7000 for the setup channel, then tcp/7001 for UBA. The firewall admits only your office's public IP ranges (<code>studio_cidrs</code>) and the client IP of each lease, for up to 2 hours after that client's last lease ends.</li>
+        <li>The creator sets it up once with <code>UBACloud.bat setup gcp|aws</code> (Azure: not tested yet; follow <code>Infra/Setup/Azure.md</code>); tokens come from the admin API.</li>
+      </ol>
+    </figcaption>
+  </figure>
+  <div class="tw">
+  <table>
+    <caption>The same roles on each cloud</caption>
+    <thead><tr><th scope="col">Role</th><th scope="col">GCP</th><th scope="col">AWS</th><th scope="col">Azure</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Broker</th><td>Cloud Run, max 1 instance, 1 vCPU, 512 MiB</td><td>Lambda with function URL and Lambda Web Adapter, reserved concurrency 1</td><td>Container Apps, max 1 replica, 0.5 vCPU, 1 GiB</td></tr>
+      <tr><th scope="row">Broker package</th><td>Container image in Artifact Registry</td><td>Zip of the self-contained build in S3</td><td>Container image in Container Registry</td></tr>
+      <tr><th scope="row">Broker's cloud rights</th><td>Service account with a custom role</td><td>Function role scoped to the two groups, the security group and the secrets</td><td>Managed identity with a custom role on the resource group</td></tr>
+      <tr><th scope="row">Secret store</th><td>Secret Manager</td><td>Secrets Manager</td><td>Key Vault</td></tr>
+      <tr><th scope="row">Sweep</th><td>Cloud Scheduler, no auth header</td><td>EventBridge rule; fixed non-secret header <code>X-UBACloud-Sweep</code></td><td>Container Apps job running curl</td></tr>
+      <tr><th scope="row">Helper groups</th><td>Managed instance groups, one zone</td><td>Auto Scaling groups, one zone</td><td>Flexible scale sets</td></tr>
+      <tr><th scope="row">Default helper</th><td><code>c2d-highcpu-32</code></td><td><code>c6a.8xlarge</code>, <code>c7i.8xlarge</code>, <code>c7a.8xlarge</code></td><td><code>Standard_F32s_v2</code></td></tr>
+      <tr><th scope="row">Spot on preemption</th><td>VM stops; group recreates it under the same name</td><td>The group replaces the instance</td><td>Eviction policy Delete</td></tr>
+      <tr><th scope="row">Helper identity</th><td>Metadata-server JWT, audience = broker URL</td><td>PKCS7 instance identity document</td><td>Attested document signature</td></tr>
+      <tr><th scope="row">Per-client rule</th><td>Firewall rule <code>ubacloud-&lt;install&gt;-&lt;10 hex&gt;</code></td><td>Security group rule described <code>ubacloud until=&lt;time&gt;</code></td><td>NSG rule, priority 1000-3999</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <h3>Good to know</h3>
+  <ul>
+    <li><b>Horde-compatible API:</b> UBT sees the broker as a Horde server, so it needs no change; UBACloud works with the 5.9 engine as shipped.</li>
+    <li><b>One broker instance, leases in memory:</b> there is no database. After a restart the broker rebuilds its view from the cloud inventory and the helpers' heartbeats.</li>
+    <li><b>Groups at 0, broker owns the size:</b> Terraform creates the groups and ignores their size afterwards. The broker raises targets and removes helpers one by one, so the cloud never picks a busy VM to delete.</li>
+    <li><b>Generic images:</b> the broker image and the helper image hold no install-specific value. Terraform passes settings at runtime; helpers read the broker URL and install name from instance metadata or tags.</li>
+  </ul>
+  
+  </div>
+  <input type="checkbox" id="m-glance" class="mt"><label for="m-glance" class="ml">What you need and how long it takes</label>
+  <div class="more">
+    <ul>
+      <li><b>What a creator installs:</b> on GCP only the Unreal Engine 5.9 source tree; the script asks once, then fetches pinned gcloud, Terraform and Packer (about 171 MB; on AWS the AWS CLI instead of gcloud, about 118 MB) into <code>Engine\Saved\UBACloud\tools</code> and checks their SHA-256. No admin rights, no Docker, no PATH change. On Azure you install the Azure CLI yourself and follow <code>Infra/Setup/Azure.md</code> (not tested yet).</li>
+      <li><b>Time:</b> setup takes about 15 minutes on GCP and about 25 on AWS, most of it the helper image bake (8-12 minutes on GCP, 15-20 on AWS).</li>
+      <li><b>Clouds:</b> the same command for every cloud: <code>UBACloud.bat setup gcp</code> or <code>setup aws</code>. Azure: not tested yet; follow <code>Infra/Setup/Azure.md</code>.</li>
+      <li><b>What you can rely on:</b> no cloud credentials on workstations or helpers; no broker secret in Terraform state (on Azure the state holds the helpers' admin SSH key) and nothing secret in VM startup data; no always-on server to patch.</li>
+    </ul>
+  
+  </div>
+</div>
+</section>
+
+<section id="build" aria-labelledby="h-build">
+<div class="wrap">
+  <h2 id="h-build">During a build</h2>
+  <p class="short">UBT asks the broker for cores. The broker starts helpers, which are usually ready about a minute later, and gives UBT a lease with a one-time key. UBT then sends compile work straight to the helper; only your IP can reach it. After 5 idle minutes, the broker deletes the helper.</p>
+  <input type="checkbox" id="m-lease" class="mt"><label for="m-lease" class="ml">Show the build step by step</label>
+  <div class="more">
+  <p>Times on the left are typical, counted from the moment the broker raises the spot group's size.</p>
+  <figure>
+    <div class="scroll">
+<svg class="dia" viewBox="0 0 1000 690" role="img" aria-labelledby="seq-t seq-d" xmlns="http://www.w3.org/2000/svg">
+<title id="seq-t">Lease flow from UBT&#x27;s first request to helper retirement</title>
+<desc id="seq-d">Sequence across five participants: UBT, broker, cloud API, helper agent and UbaAgent under Wine. UBT reports the cores it wants; the broker resizes the spot group; the new VM registers with a cloud-signed identity token and receives its agent secret; UBT&#x27;s assign request leases the helper and the broker opens the firewall to the client IP; UBT attaches on tcp/7000 with the nonce, UbaAgent starts under Wine and UBT runs remote actions over tcp/7001. When the lease ends the helper resets, stays warm for 5 minutes, then the broker deletes it. Typical times after the scale-up: helper idle after about 25 seconds, lease after about 50 seconds, UbaAgent connection after about a minute.</desc>
+<rect class="b-ubt" x="75" y="14" width="150" height="62" rx="8"/>
+<text class="tb" x="150" y="36" text-anchor="middle">UBT</text>
+<text class="t2" x="150" y="53" text-anchor="middle">developer workstation</text>
+<path class="life" d="M150,76 V676"/>
+<rect class="b-broker" x="285" y="14" width="150" height="62" rx="8"/>
+<text class="tb" x="360" y="36" text-anchor="middle">Broker</text>
+<text class="t2" x="360" y="53" text-anchor="middle">one instance</text>
+<path class="life" d="M360,76 V676"/>
+<rect class="b-neutral" x="485" y="14" width="150" height="62" rx="8"/>
+<text class="tb" x="560" y="36" text-anchor="middle">Cloud API</text>
+<text class="t2" x="560" y="53" text-anchor="middle">group + firewall</text>
+<path class="life" d="M560,76 V676"/>
+<rect class="b-helper" x="675" y="14" width="150" height="62" rx="8"/>
+<text class="tb" x="750" y="36" text-anchor="middle">Helper agent</text>
+<text class="t2" x="750" y="53" text-anchor="middle">tcp/7000, user ubashim</text>
+<text class="t2" x="750" y="68" text-anchor="middle">heartbeat every 15 s</text>
+<path class="life" d="M750,76 V676"/>
+<rect class="b-helper" x="840" y="14" width="150" height="62" rx="8"/>
+<text class="tb" x="915" y="36" text-anchor="middle">UbaAgent.exe</text>
+<text class="t2" x="915" y="53" text-anchor="middle">in Wine, user uba</text>
+<text class="t2" x="915" y="68" text-anchor="middle">tcp/7001</text>
+<path class="life" d="M915,76 V676"/>
+<path class="ln-ubt" d="M172,104 H356" marker-end="url(#arr-ubt)"/>
+<g class="badge"><circle cx="162" cy="104" r="10"/><text x="162" y="108" text-anchor="middle">1</text></g>
+<text class="t2" x="263" y="97" text-anchor="middle">resource-needs (cores)</text>
+<path class="ln-broker" d="M382,134 H556" marker-end="url(#arr-broker)"/>
+<g class="badge"><circle cx="372" cy="134" r="10"/><text x="372" y="138" text-anchor="middle">2</text></g>
+<text class="t2" x="468" y="127" text-anchor="middle">resize spot group</text>
+<text class="tt" x="8" y="138">0 s</text>
+<path class="ln dash" d="M582,166 H746" marker-end="url(#arr)"/>
+<g class="badge"><circle cx="572" cy="166" r="10"/><text x="572" y="170" text-anchor="middle">3</text></g>
+<text class="t2" x="663" y="159" text-anchor="middle">create VM, boot</text>
+<path class="ln-helper" d="M728,198 H364" marker-end="url(#arr-helper)"/>
+<g class="badge"><circle cx="738" cy="198" r="10"/><text x="738" y="202" text-anchor="middle">4</text></g>
+<text class="t2" x="547" y="191" text-anchor="middle">register with cloud-signed identity</text>
+<path class="ln-broker dash" d="M382,228 H746" marker-end="url(#arr-broker)"/>
+<g class="badge"><circle cx="372" cy="228" r="10"/><text x="372" y="232" text-anchor="middle">5</text></g>
+<text class="t2" x="563" y="221" text-anchor="middle">agent secret for this boot: Idle</text>
+<text class="tt" x="8" y="232">~25 s</text>
+<path class="ln-ubt" d="M172,266 H356" marker-end="url(#arr-ubt)"/>
+<g class="badge"><circle cx="162" cy="266" r="10"/><text x="162" y="270" text-anchor="middle">6</text></g>
+<text class="t2" x="263" y="259" text-anchor="middle">assign (503 until idle)</text>
+<path class="ln-fw" d="M382,296 H556" marker-end="url(#arr-fw)"/>
+<g class="badge"><circle cx="372" cy="296" r="10"/><text x="372" y="300" text-anchor="middle">7</text></g>
+<text class="t2" x="468" y="289" text-anchor="middle">rule: client IP /32</text>
+<path class="ln-broker dash" d="M338,326 H154" marker-end="url(#arr-broker)"/>
+<g class="badge"><circle cx="348" cy="326" r="10"/><text x="348" y="330" text-anchor="middle">8</text></g>
+<text class="t2" x="247" y="319" text-anchor="middle">IP:7000, nonce, key</text>
+<text class="tt" x="8" y="330">~50 s</text>
+<path class="ln-ubt" d="M172,364 H746" marker-end="url(#arr-ubt)"/>
+<g class="badge"><circle cx="162" cy="364" r="10"/><text x="162" y="368" text-anchor="middle">9</text></g>
+<text class="t2" x="458" y="357" text-anchor="middle">nonce on tcp/7000 (AES-256-GCM channel)</text>
+<path class="ln-helper" d="M772,394 H911" marker-end="url(#arr-helper)"/>
+<g class="badge"><circle cx="762" cy="394" r="10"/><text x="762" y="398" text-anchor="middle">10</text></g>
+<text class="t2" x="840" y="387" text-anchor="middle">start via Wine</text>
+<path class="ln-ubt" d="M172,428 H911" marker-end="url(#arr-ubt)"/>
+<g class="badge"><circle cx="162" cy="428" r="10"/><text x="162" y="432" text-anchor="middle">11</text></g>
+<text class="t2" x="540" y="421" text-anchor="middle">UBA session on tcp/7001, encrypted with UBT&#x27;s UBA key</text>
+<text class="tt" x="8" y="432">~1 min</text>
+<rect class="band" x="130" y="446" width="805" height="34" rx="6"/>
+<text class="t2" x="532" y="468" text-anchor="middle">remote actions: UBT sends compile work, the helper returns results</text>
+<path class="ln-ubt" d="M172,510 H746" marker-end="url(#arr-ubt)"/>
+<g class="badge"><circle cx="162" cy="510" r="10"/><text x="162" y="514" text-anchor="middle">12</text></g>
+<text class="t2" x="458" y="503" text-anchor="middle">lease ends, channel closes</text>
+<path class="ln-helper" d="M728,542 H364" marker-end="url(#arr-helper)"/>
+<g class="badge"><circle cx="738" cy="542" r="10"/><text x="738" y="546" text-anchor="middle">13</text></g>
+<text class="t2" x="547" y="535" text-anchor="middle">heartbeat without lease: released</text>
+<rect class="note" x="770" y="556" width="210" height="40" rx="6"/>
+<text class="t2" x="780" y="573">reset-lease.sh: kill uba processes,</text>
+<text class="t2" x="780" y="588">restore Wine prefix, wipe temp</text>
+<rect class="note" x="260" y="580" width="200" height="32" rx="6"/>
+<text class="t2" x="360" y="600" text-anchor="middle">idle for 5 min (warm)</text>
+<text class="tt" x="8" y="604">+5 min</text>
+<path class="ln-broker" d="M382,640 H556" marker-end="url(#arr-broker)"/>
+<g class="badge"><circle cx="372" cy="640" r="10"/><text x="372" y="644" text-anchor="middle">14</text></g>
+<text class="t2" x="468" y="633" text-anchor="middle">delete VM, lower target</text>
+</svg>
+    </div>
+    <figcaption>
+      <span class="key k-ln"></span>solid: request · <span class="key k-ln dash"></span>dashed: reply or background work. Colour shows the sender, as in §2.
+      <ol>
+        <li>UBT reports how many cores it wants. It often asks for more than a small build needs.</li>
+        <li>The broker turns demand into helpers (32 cores each, capped by <code>max_helpers</code>) and raises the spot target.</li>
+        <li>The group creates the VMs; they boot in well under a minute.</li>
+        <li>The agent asks the cloud's metadata service for a signed identity document and posts it. The broker checks the signature, the project or account, and that the VM is one of its own.</li>
+        <li>The broker returns a secret derived from its signing key, the instance and this boot. The helper is Idle.</li>
+        <li>UBT asks for a helper. While none is idle the broker answers 503 and UBT retries; each 503 also counts as demand.</li>
+        <li>The broker opens tcp/7000-7001 to the client IP it saw on the HTTPS request, for 2 hours, renewed while leases last.</li>
+        <li>The reply carries the helper IP, port 7000, a one-time nonce and a session key, both derived from the helper's secret.</li>
+        <li>UBT connects to tcp/7000 and sends the nonce. The agent checks it and refuses a wrong, expired, replayed or second nonce.</li>
+        <li>The agent starts a worker as user <code>uba</code>. UBT uploads its tool bundle through it and starts UbaAgent.exe, which the worker runs under Wine with the <code>-crypto=</code> key.</li>
+        <li>UBT connects to UbaAgent on tcp/7001, usually about 10 seconds after the assign.</li>
+        <li>The build finishes, or UBT goes idle, and the channel closes.</li>
+        <li>The agent's next heartbeat carries no lease, so the broker releases it. A reset script returns the VM to its baked state.</li>
+        <li>After 5 minutes without a lease (<code>-IdleMinutes</code> on setup changes it), the broker deletes that VM and lowers the group target in the same call.</li>
+      </ol>
+    </figcaption>
+  </figure>
+  <p>A small build can start more helpers than it uses, because UBT asks for more cores than it needs. Each unused helper costs its 5 warm minutes; a lower <code>MaxHelpers</code> limits this.</p>
+  
+  </div>
+  <input type="checkbox" id="m-life" class="mt"><label for="m-life" class="ml">Show when helpers start and go away</label>
+  <div class="more">
+  <ol>
+    <li>A build asks the broker for helpers.</li>
+    <li>The broker starts new helpers or reuses idle ones.</li>
+    <li>The helpers compile for the build.</li>
+    <li>After 5 idle minutes (<code>-IdleMinutes</code>), the broker deletes them.</li>
+  </ol>
+  <ul>
+    <li><b>Silence limit, 3 minutes.</b> A helper that never registers or stops heartbeating is deleted, leased or not.</li>
+    <li><b>Scale-up pause.</b> Three helpers in a row deleted without ever registering point at a broken image. The broker then starts no helper for 10 minutes and logs <code>Helpers are not registering</code>, instead of replacing a broken VM every 3 minutes. A successful registration ends the pause.</li>
+    <li><b>Recycling.</b> A helper is retired after 12 hours or 100 leases, and at once if its reset script fails.</li>
+    <li><b>Preemption.</b> The agent polls the cloud's preemption signal every 5 seconds and reports it; the broker drops the lease. On GCP the group recreates the stopped spot VM under the same name with a new boot, which registers again. On Azure the spot set deletes evicted VMs; on AWS the group replaces the instance.</li>
+    <li><b>Dead-man switch.</b> An agent that has had no successful heartbeat for 30 minutes and holds no lease stops accepting leases, in case the broker is gone.</li>
+  </ul>
+  
+  </div>
+</div>
+</section>
+
+<section id="setup" aria-labelledby="h-setup">
+<div class="wrap">
+  <h2 id="h-setup">Setup and teammates</h2>
+  <p class="short">One script does everything: <code>UBACloud.bat setup gcp</code> or <code>setup aws</code> (Azure: not tested yet; follow <code>Infra/Setup/Azure.md</code>). It asks before it downloads its tools, signs you in, and asks one question: which Google Cloud project, or on AWS which AWS CLI profile, to use (create the profile first with <code>aws configure sso</code>, or <code>aws configure</code> for access keys; see the <a href="../README.md#setup">README</a>). Install <code>dev</code> (on every cloud; a second install, for example on another cloud, needs <code>-Install &lt;name&gt;</code>), region <code>europe-west4</code> (AWS: <code>eu-west-1</code>), 4 helpers and 5 idle minutes are defaults the summary shows; change them with <code>-Install</code>, <code>-Region</code>, <code>-MaxHelpers</code> and <code>-IdleMinutes</code>. The summary also says whether the helper image is built new or reused. It confirms once before it creates anything in your cloud and ends by asking where your developer config goes. If it stops, fix what it prints and run it again: it resumes.</p>
+<div class="flow" role="list" aria-label="What setup does, in order">
+    <div class="phase ph-check" role="listitem"><div class="phl">Check</div><ol class="cards">
+      <li><b>Get the tools</b><span>asks once before downloading</span></li>
+      <li><b>Sign in</b><span>browser opens only if needed</span></li>
+      <li><b>Pick your project</b><span>from a numbered list</span></li>
+      <li><b>Enable APIs</b><span>three base APIs, quota project</span></li>
+      <li><b>Check permissions</b><span>stops with the exact grants</span></li>
+    </ol></div>
+    <div class="phase ph-prep" role="listitem"><div class="phl">Prepare</div><ol class="cards">
+      <li><b>Clean leftovers</b><span>only after an interrupted run</span></li>
+      <li><b>Check capacity</b><span>zone, quota warning</span></li>
+      <li><b>Prepare Terraform</b><span>work folder, terraform init, helper agent</span></li>
+      <li class="gate"><b>Summary</b><span>Continue? [Y/n]</span></li>
+    </ol></div>
+    <div class="phase ph-build" role="listitem"><div class="phl">Build</div><ol class="cards">
+      <li><b>Helper image</b><span>Packer bake, 8-12 min; reused if unchanged</span></li>
+    </ol></div>
+    <div class="phase ph-create" role="listitem"><div class="phl">Create</div><ol class="cards">
+      <li><b>Cloud resources</b><span>first terraform apply</span></li>
+      <li><b>Broker image</b><span>built by the engine's .NET SDK</span></li>
+      <li><b>Start the broker</b><span>second terraform apply</span></li>
+    </ol></div>
+    <div class="phase ph-ready" role="listitem"><div class="phl">Ready</div><ol class="cards">
+      <li><b>Check the broker</b><span>ready, sees your IP</span></li>
+      <li><b>Your token</b><span>for your cloud account name</span></li>
+      <li class="gate"><b>Your config</b><span>[1] this tree, [2] all trees, [3] just show</span></li>
+    </ol></div>
+  </div>
+  <div class="flow" role="list" aria-label="What destroy does, in order">
+    <div class="phase ph-destroy" role="listitem"><div class="phl">Destroy: UBACloud.bat destroy</div><ol class="cards">
+      <li class="gate"><b>Confirm</b><span>Continue? [y/N], default No</span></li>
+      <li><b>Get the tools</b><span>if missing</span></li>
+      <li><b>Clean leftovers</b><span>of an interrupted bake</span></li>
+      <li><b>Prepare Terraform</b><span>terraform init</span></li>
+      <li><b>Remove client rules</b><span>the broker's firewall rules</span></li>
+      <li><b>terraform destroy</b><span>everything Terraform created</span></li>
+      <li><b>Delete images</b><span>the baked helper images</span></li>
+      <li><b>Check leftovers</b><span>and that the state is empty</span></li>
+      <li><b>Tidy your config</b><span>broker removed from BuildConfiguration.xml</span></li>
+    </ol></div>
+  </div>
+  <p class="sub small">Numbers match the step lines on screen (<code>[5/14] Checking permissions ... ok</code>). Unnumbered cards are where setup asks you. On AWS setup has 13 steps: your AWS CLI profile takes the place of the project and the APIs; after the summary setup creates its own helper network (the account needs no default VPC), bakes the helper image in it (15-20 min), packages the broker for Lambda and creates the rest in one more apply.</p>
+
+  <div class="tw">
+  <table>
+    <caption>Day-to-day commands (creator)</caption>
+    <tbody>
+      <tr><th scope="row"><code>UBACloud.bat token add alice</code></th><td>Prints alice's <code>BuildConfiguration.xml</code> with her personal token (for your own name it offers the same config choice as setup). Add <code>-MaxHelpers 2</code> to cap her helpers, <code>-TtlHours 720</code> for a token that expires.</td></tr>
+      <tr><th scope="row"><code>UBACloud.bat token revoke alice</code></th><td>Every token of alice stops working within 60 seconds.</td></tr>
+      <tr><th scope="row"><code>UBACloud.bat status</code></th><td>Helpers, their states and the broker URL.</td></tr>
+      <tr><th scope="row"><code>UBACloud.bat destroy</code></th><td>Removes the whole install. It asks <code>Continue? [y/N]</code> first; the answer defaults to No.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <input type="checkbox" id="m-setup" class="mt"><label for="m-setup" class="ml">How the script works</label>
+  <div class="more">
+
+  
+  <ul>
+    <li><b>Two files to read.</b> <code>UBACloud.ps1</code> parses the command, picks the cloud and install, resolves Terraform and Packer, and runs <code>Infra/Setup/&lt;Cloud&gt;.ps1</code>. <code>Gcp.ps1</code> holds the whole GCP recipe top to bottom and also runs on its own.</li>
+    <li><b>Tools without admin rights.</b> Pinned zips go to <code>Engine/Saved/UBACloud/tools/</code> after a SHA-256 check and are called by path. Elsewhere than Windows the script uses gcloud, Terraform and Packer from PATH.</li>
+    <li><b>Permissions tested up front.</b> <code>testIamPermissions</code> checks every permission setup and destroy use. On a gap the script prints the missing permissions, the <code>gcloud projects add-iam-policy-binding</code> lines and the Policy Troubleshooter link, and stops before creating anything.</li>
+    <li><b>One line per step, details in a log.</b> The screen shows <code>ok</code> (green), <code>warning</code> (yellow) or <code>failed</code> (red) per step. Every command and everything the tools print go to <code>Engine\Saved\UBACloud\&lt;install&gt;\logs\&lt;command&gt;-&lt;time&gt;.log</code>; <code>-Verbose</code> shows them on screen too, and a failed step shows the tool's last lines and the log's path.</li>
+    <li><b>One question, defaults in the summary.</b> Setup asks before downloading missing tools (with their size) and then only for the project. Install <code>dev</code>, region <code>europe-west4</code> and 4 helpers are defaults; change them with <code>-Install</code>, <code>-Region</code> and <code>-MaxHelpers</code>. The summary names the install with its resource prefix (<code>ubacloud-dev-…</code>) and the Google Cloud project, which holds all your UBACloud installs. Answer <code>n</code> and nothing is created; setup removes the install folder it just made. <code>-Yes</code> asks nothing.</li>
+    <li><b>Two plain applies.</b> The first <code>terraform apply</code> creates everything except the broker; once the broker image is in the registry, the second starts the broker. The agent is hashed together with <code>Infra/Image</code>, and a helper image or broker image with that hash is reused, so a re-run with unchanged content bakes nothing, pushes nothing and runs one apply.</li>
+    <li><b>Your developer config.</b> At the end setup asks where it goes: [1] this engine tree (default, also with <code>-Yes</code>), [2] all your engine trees (<code>%APPDATA%\Unreal Engine\UnrealBuildTool</code>), or [3] just show it. Settings already in the file stay.</li>
+    <li><b>Clean bake.</b> Packer gets a temporary SSH rule for your IP only (and a temporary <code>default</code> network if the project has none); both are deleted whatever happens. Packer's noisy output goes to <code>packer.log</code>.</li>
+    <li><b>Secrets stay out of command lines.</b> The admin token goes from gcloud into a request header; the registry push token lives only in the environment of the one publish that needs it.</li>
+    <li><b>Teardown.</b> The broker's per-client firewall rules are not in Terraform state and would block the network delete, so <code>destroy</code> deletes them before <code>terraform destroy</code>, then deletes the helper images and removes the broker from this tree's and your user's <code>BuildConfiguration.xml</code>. The project's APIs stay enabled; they cost nothing.</li>
+  </ul>
+  
+  </div>
+</div>
+</section>
+
+<section id="developers" aria-labelledby="h-dev">
+<div class="wrap">
+  <h2 id="h-dev">Developers</h2>
+  <p class="short">Save the <code>BuildConfiguration.xml</code> your creator sends you as <code>Engine\Saved\UnrealBuildTool\BuildConfiguration.xml</code> in your engine tree, then build as usual. Actions that ran on a helper end with <code>[RemoteExecutor: &lt;helper&gt;]</code> in the build output.</p>
+  <input type="checkbox" id="m-dev" class="mt"><label for="m-dev" class="ml">Other places, flags and checks</label>
+  <div class="more">
+  <ul>
+    <li><b>For every engine tree of your Windows user:</b> save the file as <code>%APPDATA%\Unreal Engine\UnrealBuildTool\BuildConfiguration.xml</code> instead.</li>
+    <li><b>File already exists:</b> add its <code>UnrealBuildAccelerator</code> and <code>Horde</code> elements inside your <code>Configuration</code>. Keep <code>bUseCrypto</code> on (helpers refuse UbaAgent without a key) and <code>Pool</code> at <code>ubacloud</code> (without it no helper starts).</li>
+    <li><b>Command line instead of the file:</b> <code>-UBAHorde=&lt;broker URL&gt; -UBAHordeToken=&lt;your token&gt; -UBAHordePool=ubacloud -UBACrypto</code>.</li>
+    <li><b>Prove remote work:</b> add <code>-UBAForceRemote</code>. While no helper is ready yet, the first few actions may still run on your PC.</li>
+    <li><b>See where actions ran:</b> open <code>Engine\Programs\UnrealBuildTool\Trace.uba</code> with <code>Engine\Binaries\Win64\UnrealBuildAccelerator\x64\UbaVisualizer.exe</code>.</li>
+    <li><b>First build after a quiet period:</b> UBT compiles locally while helpers start and moves work to them as they register. Helpers stay warm for 5 minutes (setup's <code>-IdleMinutes</code>), so the next build starts remote work at once.</li>
+    <li><b>Shader compiles:</b> remote shader compiles from the editor and cooks are off by default, because that path sends no UBA key. You can allow them without encryption (<a href="../README.md#shaders">opt-in</a>). C++ compiles are unaffected.</li>
+    <li>Keep the file out of source control: the token is personal.</li>
+  </ul>
+  </div>
+</div>
+</section>
+
+<section id="security" aria-labelledby="h-sec">
+<div class="wrap">
+  <h2 id="h-sec">Security</h2>
+  <p class="short">No cloud credentials live on PCs or helpers, and Terraform state holds no broker secret (on Azure it holds the helpers' admin SSH key). Each developer has a personal token you can revoke. Helper ports open only to the IP of whoever holds a lease. Treat helpers like your team's build machines: anyone with a token can run code on them during a lease.</p>
+  <input type="checkbox" id="m-sec" class="mt"><label for="m-sec" class="ml">Security details and known weaknesses</label>
+  <div class="more">
+  <h3>Tokens and keys</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th scope="col">Secret</th><th scope="col">Who creates it</th><th scope="col">What it does</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Signing key</th><td>The broker, on first start: 32 random bytes in <code>ubacloud-&lt;install&gt;-signing</code></td><td>Signs developer tokens (HS256 with a key derived from it) and derives each helper boot's secret. Rotating it invalidates every developer token; helpers re-register on their own.</td></tr>
+      <tr><th scope="row">Admin token</th><td>The broker, on first start: 32 random bytes in <code>ubacloud-&lt;install&gt;-admin</code></td><td>Opens <code>/v1/admin/*</code>: mint and revoke tokens, status, whoami. The setup script reads it with your own gcloud login and sends it only in a request header.</td></tr>
+      <tr><th scope="row">Developer token</th><td>Admin API (<code>UBACloud.bat token add</code>), one per person</td><td>A JWT with user name, user version and helper cap, optionally with an expiry. Revoking bumps the user's version in <code>ubacloud-&lt;install&gt;-users</code>; the old token stops working within 60 seconds.</td></tr>
+      <tr><th scope="row">Helper secret</th><td>The broker, on registration</td><td>Derived from the signing key, instance and boot ID; never stored. Signs heartbeats and the lease nonces.</td></tr>
+      <tr><th scope="row">Lease nonce and key</th><td>The broker, per lease</td><td>Travel only in the HTTPS assign reply. The nonce lets one client attach once before its deadline; the key encrypts the setup channel.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p><b>No broker secret in Terraform state.</b> Terraform creates empty secret containers (on Azure only the vault); the broker writes the values. The only exception is Azure's required VM admin SSH key, <code>tls_private_key.helper</code>: password login is off and the security group denies inbound SSH. No key or secret goes into VM metadata or startup data either.</p>
+  <h3>Helper isolation</h3>
+  <ul>
+    <li><b>Two users.</b> The agent runs as <code>ubashim</code>; lease code runs as <code>uba</code>. <code>/proc</code> is mounted with <code>hidepid=2</code>, so <code>uba</code> cannot see the agent's processes or the <code>-crypto=</code> key on command lines.</li>
+    <li><b>Two sudo commands, exact arguments.</b> <code>ubashim</code> may run only <code>start-worker</code> (with exactly the arguments the agent passes) and <code>reset-lease.sh</code> (with none).</li>
+    <li><b>Metadata blocked for lease code.</b> iptables owner rules reject <code>uba</code> traffic to the metadata addresses on all three clouds, IPv4 and IPv6. The agent unit requires this rule, so a helper without it never registers. Helpers hold no cloud credentials anyway.</li>
+    <li><b>Wine wrapper.</b> <code>run-wine</code> runs only UbaAgent.exe and, by default, only with a <code>-crypto=</code> key. If you <a href="../README.md#shaders">allow remote shader compiles</a>, helpers also start it without a key.</li>
+    <li><b>Memory cap.</b> Lease workers run in a systemd slice capped at 90% of memory with no swap, because UBA's memory watchdog is off under Wine. The kernel kills inside the slice, never the agent.</li>
+    <li><b>Per-lease reset.</b> Kill every <code>uba</code> process, restore the Wine prefix from a root-owned baseline, wipe the sandbox, <code>/tmp</code>, <code>/var/tmp</code>, <code>/dev/shm</code> and the other shared temp folders. <code>uba</code> may not use cron or at.</li>
+    <li><b>Per-user cache, optional.</b> With <code>cas_partition = "User"</code> each helper serves only the developer of its first lease, recorded on its own disk, so even after a broker restart it refuses anyone else and retires.</li>
+  </ul>
+  <h3>Network</h3>
+  <ul>
+    <li><b>Firewall per client IP.</b> Helper ports tcp/7000-7001 are open only to your office's public IP ranges (<code>studio_cidrs</code>) and to the source IP of each live lease's HTTPS request (UBT does not send its own address). One rule per client IP, valid 2 hours, renewed while leases last, removed after expiry.</li>
+    <li><b>Egress allowlist.</b> Helpers may reach tcp/443 anywhere, DNS, NTP, the metadata server and tcp/7002 inside the subnet; everything else is denied. Because 443 is open to anywhere, lease code can still reach any HTTPS endpoint.</li>
+    <li><b>Encrypted channels.</b> The setup channel on tcp/7000 uses AES-256-GCM with the per-lease key. UBA traffic on tcp/7001 uses UBA's own cipher with the build's key; by default helpers refuse UbaAgent without one, so <code>bUseCrypto</code> is mandatory.</li>
+  </ul>
+  <h3>The sweep route needs no token</h3>
+  <p><code>POST /v1/admin/sweep</code> needs no token, so the platform scheduler needs no secret and no identity. A caller can only trigger the reconcile pass the broker runs anyway: at most one sweep pass a minute, at most one pass every 10 seconds overall, never two at once, and a pass runs to the end even if the caller disconnects. Every other route requires a bearer token and answers 401 without one, except health and the helper routes, which carry a signed identity document or a MAC instead.</p>
+  <h3>Known weaknesses</h3>
+  <ul>
+    <li><b>UBA traffic is not integrity-protected.</b> UBA's cipher on tcp/7001 is AES-128-CBC without a MAC, and messages under 16 bytes are only XOR-ed. The key keeps strangers out of a session but does not stop tampering on the network path. Fixing it needs an engine change.</li>
+    <li><b>Remote shader compiles are off by default.</b> Shader leases carry no UBA key, so helpers refuse them unless the install allows them without encryption (<a href="../README.md#shaders">opt-in</a>); their sources and results then cross the internet unprotected. C++ compiles are unaffected.</li>
+    <li><b>The broker is public.</b> UBT cannot mint cloud tokens, so the broker URL accepts anyone; every route checks its own token.</li>
+    <li><b>Compute channel can stall.</b> A lost-wakeup race in <code>EpicGames.Horde</code> can stall a channel until the next write or the 90-second idle timeout. HordeAgent has the same race.</li>
+    <li><b>IPv6 clients.</b> Helpers are IPv4-only. A workstation that reaches the broker over IPv6 gets a rule for its IPv6 address and cannot connect; add your office's public IPv4 range to <code>studio_cidrs</code>.</li>
+  </ul>
+  
+  </div>
+</div>
+</section>
+
+<section id="troubleshooting" aria-labelledby="h-ops">
+<div class="wrap">
+  <h2 id="h-ops">Troubleshooting</h2>
+  <p class="short">Start with <code>UBACloud.bat status</code>. If setup stops on a permission, API or policy problem, it prints the exact fix; fix it and run the same command again.</p>
+  <input type="checkbox" id="m-ops" class="mt"><label for="m-ops" class="ml">Where to look and common problems</label>
+  <div class="more">
+  <h3>Where to look</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th scope="col">Place</th><th scope="col">What it tells you</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">UBT log</th><td><code>Horde server: ubacloud-…</code> and <code>Horde URL: …, Pool: ubacloud, …, MaxCores: …</code> show UBT found the broker. <code>[Worker0] Connected to &lt;HELPER&gt; (&lt;ip&gt;) under lease …</code> and <code>Connecting to UbaAgent on &lt;ip&gt;:7001 … seconds after assigned</code> show a lease. Lines ending in <code>[RemoteExecutor: &lt;helper&gt;]</code> ran remotely.</td></tr>
+      <tr><th scope="row">Trace.uba</th><td>UBT ends with <code>Trace written to file …\Engine\Programs\UnrealBuildTool\Trace.uba</code>. Open it in <code>UbaVisualizer.exe</code> (<code>Engine/Binaries/Win64/UnrealBuildAccelerator/x64/</code>) to see which actions ran where and when.</td></tr>
+      <tr><th scope="row">Broker status</th><td><code>UBACloud.bat status</code>, or <code>GET /v1/admin/status</code> with the admin token: each helper's state, cloud status, spot or not, public IP, cores, lease count and user, creation and last heartbeat; group targets, stock-out flag and demand; <code>lastTickAt</code>. Lease nonces and keys are never included.</td></tr>
+      <tr><th scope="row">Setup log</th><td>Every command and all tool output of a run: <code>Engine\Saved\UBACloud\&lt;install&gt;\logs\&lt;command&gt;-&lt;time&gt;.log</code>, and <code>packer.log</code> for the bake. Run with <code>-Verbose</code> to see it on screen.</td></tr>
+      <tr><th scope="row">Client IP check</th><td>Setup's step "Checking the broker" compares the IP the broker sees for you (<code>GET /v1/admin/whoami</code>) with your public IPv4 and warns on a mismatch; helpers stay closed to any other address.</td></tr>
+      <tr><th scope="row">Broker log</th><td>The broker service's log in your cloud's console. Warnings start with <code>Reconcile: … failed</code>, or <code>Helpers are not registering: …</code> during a scale-up pause.<br>AWS: <code>aws logs tail /aws/lambda/ubacloud-&lt;install&gt; --follow --profile &lt;profile&gt; --region &lt;region&gt;</code></td></tr>
+      <tr><th scope="row">Helper console log</th><td>The agent logs to the VM's console (serial) output, which your cloud's console shows: <code>Registered as &lt;name&gt; (boot …)</code>, <code>Compute listener open on port 7000</code>, <code>Lease … attached</code>, <code>Registration returned 401; retrying in … s</code>.<br>Google Cloud: <code>gcloud compute instances get-serial-port-output &lt;vm&gt;</code><br>AWS: <code>aws ec2 get-console-output --instance-id &lt;id&gt;</code></td></tr>
+      <tr><th scope="row">Group errors</th><td>Why a helper group cannot create VMs, for example quota or stock-out; your cloud's console shows them on the group.<br>Google Cloud: <code>gcloud compute instance-groups managed list-errors &lt;group&gt;</code><br>AWS: <code>aws autoscaling describe-scaling-activities --auto-scaling-group-name &lt;group&gt;</code></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <h3>Common problems</h3>
+  <div class="tw">
+  <table>
+    <thead><tr><th scope="col">Symptom</th><th scope="col">Cause</th><th scope="col">Fix</th></tr></thead>
+    <tbody>
+      <tr><td>Setup stops and lists missing permissions</td><td>Your account lacks rights to create the resources</td><td>Get the permissions setup names (it prints the grant lines where it can), then run setup again; it resumes</td></tr>
+      <tr><td>Setup fails on an organization policy</td><td>A company policy blocks public access to the broker or public IPs for helpers</td><td>Ask your cloud administrator to allow them for this project or account; UBT does not sign in to your cloud, so the broker must be public. Then run setup again</td></tr>
+      <tr><td>Packer cannot connect over SSH</td><td>Your SSH traffic leaves through another address (VPN, proxy)</td><td>Run setup from a network where your public IP is the one SSH uses</td></tr>
+      <tr><td>Packer log full of Fontconfig and X errors</td><td>Harmless output of the Wine setup during the bake</td><td>Nothing to do; it only appears in <code>packer.log</code></td></tr>
+      <tr><td>Helpers start, then vanish after about 3 minutes</td><td>Helpers cannot register with the broker</td><td>Read the helper's console log and the broker log; after three such helpers the broker pauses scale-up for 10 minutes</td></tr>
+      <tr><td>No helper starts, target above 0</td><td>The group cannot create VMs (quota, stock-out, policy)</td><td>Check the group's errors and raise the quota</td></tr>
+      <tr><td>A small build starts several helpers but uses one</td><td>UBT asks for more cores than it needs</td><td>Expected; unused helpers go after 5 idle minutes. Lower <code>MaxHelpers</code> to limit it</td></tr>
+      <tr><td>With <code>-UBAForceRemote</code> the first few actions still run locally</td><td>No helper was ready yet</td><td>Expected; look for <code>[RemoteExecutor: …]</code> lines</td></tr>
+    </tbody>
+  </table>
+  </div>
+  
+  </div>
+</div>
+</section>
+
+<section id="glossary" aria-labelledby="h-gloss">
+<div class="wrap">
+  <h2 id="h-gloss">Glossary</h2>
+  <p class="short"><b>Broker:</b> the small service that hands out helpers. <b>Helper:</b> a Linux VM that compiles for UBT. <b>Lease:</b> one build's use of one helper.</p>
+  <input type="checkbox" id="m-gloss" class="mt"><label for="m-gloss" class="ml">All terms</label>
+  <div class="more">
+  <dl class="gloss">
+    <div><dt>Broker</dt><dd>The one serverless process that answers UBT, tracks helpers and leases in memory, and holds the only cloud rights.</dd></div>
+    <div><dt>Helper</dt><dd>A Linux VM in your account that runs compile actions for UBT through UbaAgent under Wine.</dd></div>
+    <div><dt>Lease</dt><dd>One UBT session's exclusive use of one helper, from the assign reply until the channel closes.</dd></div>
+    <div><dt>Install</dt><dd>One complete UBACloud deployment, named by <code>install</code> (2-14 characters); every resource is called <code>ubacloud-&lt;install&gt;-…</code>.</dd></div>
+    <div><dt>Creator</dt><dd>The one person on your team who sets up the install and mints developer tokens.</dd></div>
+    <div><dt>Spot</dt><dd>Spare cloud capacity at a discount that the cloud can reclaim at short notice. On-demand capacity costs more and is not reclaimed.</dd></div>
+    <div><dt>Stock-out</dt><dd>The cloud has no spot capacity of the requested type; after 90 seconds the broker uses on-demand.</dd></div>
+    <div><dt>Sweep</dt><dd>The scheduled call every 2 minutes that wakes the broker so it can retire idle helpers and expire firewall rules.</dd></div>
+    <div><dt>Reconcile pass</dt><dd>One round of listing helpers, setting group targets and deleting helpers due for retirement.</dd></div>
+    <div><dt>UBA</dt><dd>Unreal Build Accelerator: UBT's distributed executor. UbaAgent.exe runs on helpers and executes actions the workstation sends.</dd></div>
+    <div><dt>Horde-compatible</dt><dd>The broker implements the Horde compute calls UBT already makes (server info, cluster, assign, resource-needs), so UBT treats it as a Horde server.</dd></div>
+    <div><dt>Nonce</dt><dd>A one-time 64-byte ticket in the assign reply that lets one client attach to one helper before a deadline.</dd></div>
+    <div><dt>CAS partition</dt><dd>Whether helpers share one compile cache (<code>Shared</code>, default) or serve one developer each (<code>User</code>).</dd></div>
+    <div><dt>MIG, ASG, scale set</dt><dd>The cloud's group of identical VMs: managed instance group (GCP), Auto Scaling group (AWS), virtual machine scale set (Azure).</dd></div>
+  </dl>
+  
+  </div>
+</div>
+</section>
+</main>
+
+<footer>
+<div class="wrap">
+  <p>Generated 2026-11-06 from revision 719 of the UBACloud sources. For commands, see <a href="Commands.md">Commands.md</a>.</p>
+</div>
+</footer>
+</body>
+</html>

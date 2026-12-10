@@ -1,0 +1,87 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#include "GaussianSplatCommon.ush"
+
+uint NumSplats;
+StructuredBuffer<FPackedShadedGaussianSplatData> ShadedGaussianSplatBuffer;
+
+int2 TileSize;
+int2 TileDimension;
+Buffer<uint> SplatOffsetPerTileBuffer;
+Buffer<uint> MinDepthPerTileBuffer;
+Buffer<uint> MaxDepthPerTileBuffer;
+
+RWBuffer<uint> RWNumSplatsPerTileBuffer;
+RWBuffer<uint> RWSortKeyBuffer;
+RWBuffer<uint> RWSplatIndexBuffer;
+
+uint ComputeSortKey(uint TileID, float Depth)
+{
+	float MinDepth = asfloat(MinDepthPerTileBuffer[TileID]);
+	float MaxDepth = asfloat(MaxDepthPerTileBuffer[TileID]);
+	float NormalizedDepth = (Depth - MinDepth) / max(MaxDepth - MinDepth, 1.0e-6);
+
+	// Front-to-back
+	uint SortKey = ((TileID & 0x1FFFF) << 15) | ((asuint(NormalizedDepth) >> 16) & 0x7FFF);
+	// Back-to-front
+	//uint SortKey = ((TileID & 0x1FFFF) << 15) | ((~asuint(NormalizedDepth) >> 16) & 0x7FFF);
+	return SortKey;
+}
+
+[numthreads(THREADGROUP_SIZE_1D, 1, 1)]
+void MainCS(
+	uint3 GroupId : SV_GroupID,
+	uint GroupThreadIndex : SV_GroupIndex
+)
+{
+	uint DispatchThreadId = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE_1D);
+	if (DispatchThreadId >= NumSplats)
+	{
+		return;
+	}
+
+	FPackedShadedGaussianSplatData PackedSplatData = ShadedGaussianSplatBuffer[DispatchThreadId];
+	FShadedGaussianSplatData SplatData = UnpackShadedGaussianSplat(PackedSplatData);
+	if (SplatData.Position.w > 0)
+	{
+		float2 ViewSize = PrimaryView.ViewSizeAndInvSize.xy;
+
+		// Convert position to screen space
+		float2 NDC = SplatData.Position.xy / SplatData.Position.w;
+		float2 UV = NDC * float2(0.5, -0.5) + 0.5;
+		float2 ScreenPos = UV * ViewSize;// +PrimaryView.ViewRectMin.xy;
+
+		// Focii
+		float2 Axis[] = {
+			SplatData.Axes.xy * float2(1, -1),
+			SplatData.Axes.zw * float2(1, -1)
+		};
+
+		float4 BBox2D = ComputeBBox(ScreenPos, Axis[0], Axis[1]);
+		BBox2D.xy = clamp(BBox2D.xy, 0, ViewSize - 1);
+		BBox2D.zw = clamp(BBox2D.zw, 0, ViewSize - 1);
+
+		uint2 Tiles[] = {
+			ComputeTile2D(floor(BBox2D.xy), TileSize),
+			ComputeTile2D(ceil(BBox2D.zw), TileSize)
+		};
+
+		for (uint TileY = Tiles[0].y; TileY <= Tiles[1].y; ++TileY)
+		{
+			for (uint TileX = Tiles[0].x; TileX <= Tiles[1].x; ++TileX)
+			{
+				uint TileID = ComputeTileId(uint2(TileX, TileY), TileDimension);
+				uint SplatOffset = SplatOffsetPerTileBuffer[TileID];
+
+				uint SplatIndex = 0;
+				InterlockedAdd(RWNumSplatsPerTileBuffer[TileID], 1, SplatIndex);
+
+				RWSortKeyBuffer[SplatOffset + SplatIndex] = ComputeSortKey(TileID, PackedSplatData.ViewZ);
+				RWSplatIndexBuffer[SplatOffset + SplatIndex] = DispatchThreadId;
+			}
+		}
+	}
+}

@@ -1,0 +1,459 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "LumenRadianceCacheInterpolation.ush"
+#include "LumenReflectionsCombine.ush"
+#include "../ShaderPrint.ush"
+
+#ifndef IRRADIANCE_FIELD_GATHER_DEBUG_PRINT
+#define IRRADIANCE_FIELD_GATHER_DEBUG_PRINT 0
+#endif
+
+Texture2D<float3> RadianceCacheFinalIrradianceAtlas;
+Texture2D<float2> RadianceCacheProbeOcclusionAtlas;
+RWBuffer<uint> RWProbeLastUsedFrame;
+Buffer<uint> ProbeAdaptiveIndices;
+Buffer<float> ProbeValid;
+uint FinalIrradianceProbeResolution;
+float2 FinalIrradianceAtlasTexelSize;
+uint CalculateIrradiance;
+uint IrradianceProbeResolution; 
+float2 IrradianceProbeUVToFinalUVScaleBias;
+// Resolution of Octahedral layout for sampling
+uint OcclusionProbeResolution;
+uint FinalOcclusionProbeResolution;
+float2 FinalOcclusionAtlasTexelSize;
+float2 OcclusionProbeUVToFinalUVScaleBias;
+
+float3 SampleIrradianceCacheProbe(float2 ProbeAtlasBaseUV, float2 FinalProbeUV)
+{
+	float2 ProbeAtlasUV = ProbeAtlasBaseUV + FinalProbeUV * InvProbeAtlasResolutionInProbes;
+	return RadianceCacheFinalIrradianceAtlas.SampleLevel(GlobalBilinearClampedSampler, ProbeAtlasUV, 0.0f);
+}
+
+float2 SampleProbeRelativeOcclusion(float2 ProbeAtlasBaseUV, float3 NormalizedWorldDirection)
+{
+	float2 ProbeUV = InverseEquiAreaSphericalMapping(NormalizedWorldDirection, false /*bNormalize*/);
+	float2 FinalProbeUV = ProbeUV * OcclusionProbeUVToFinalUVScaleBias.x + OcclusionProbeUVToFinalUVScaleBias.y;
+	float2 ProbeAtlasUV = FinalProbeUV * InvProbeAtlasResolutionInProbes + ProbeAtlasBaseUV;
+	return RadianceCacheProbeOcclusionAtlas.SampleLevel(GlobalBilinearClampedSampler, ProbeAtlasUV, 0.0f);
+}
+
+float SampleProbeValid(uint ProbeIndex)
+{
+	return ProbeValid[ProbeIndex];
+}
+
+float3 SampleIrradianceCacheProbeCoord(uint3 ProbeCoord, uint ProbeClipmapIndex, float2 FinalProbeUV)
+{
+	FProbeIndirectionDesc ProbeIndirection = GetProbeIndirection(ProbeCoord, ProbeClipmapIndex);
+
+#define DEBUG_VISUALIZE_UNMAPPED_PROBES 0
+#if DEBUG_VISUALIZE_UNMAPPED_PROBES
+	if (any(ProbeCoord >= RadianceProbeClipmapResolution))
+	{
+		return float3(1, 0, 0);
+	}
+	else if (ProbeIndirection.ProbeIndex == INVALID_PROBE_INDEX)
+	{
+		// Show bright green when an unallocated probe is sampled
+		return float3(0.0f, 10.0f, 0.0f);
+	}
+#endif
+
+	float2 ProbeAtlasCoord = float2(ProbeIndirection.ProbeIndex & ProbeAtlasResolutionModuloMask, ProbeIndirection.ProbeIndex >> ProbeAtlasResolutionDivideShift);
+	float2 ProbeAtlasBaseUV = ProbeAtlasCoord * InvProbeAtlasResolutionInProbes;
+	return ProbeIndirection.ProbeIndex == INVALID_PROBE_INDEX ? 0.0 : SampleIrradianceCacheProbe(ProbeAtlasBaseUV, FinalProbeUV);
+}
+
+uint GetAdaptiveProbeIndex(uint UniformProbeIndex, uint ArrayIndex)
+{
+	return ProbeAdaptiveIndices[UniformProbeIndex * MAX_ADAPTIVE_PROBES + ArrayIndex];
+}
+
+void InterpolateIrradianceFromProbe(
+	float3 TranslatedPixelPosition, 
+	float3 TranslatedSamplePosition, 
+	float3 ProbeTranslatedWorldPosition,
+	float3 WorldSpaceNormal, 
+	float2 IrradianceProbeUV,
+	float2 ReflectionProbeUV,
+	float ReflectionMipLevel,
+	bool bPixelShouldProcessFeedback, 
+	uint3 ProbeCoordOffset,
+	uint ProbeIndex,
+	float2 ProbeAtlasBaseUV,
+	float TrilinearWeight,
+	float InvCellSize,
+	bool bAdaptiveProbe,
+	bool bSampleReflection,
+	float MinWeight,
+	inout float3 OutIrradiance,
+	inout float3 OutReflectionRadiance,
+	inout float OutTotalWeight,
+	inout FShaderPrintContext DebugContext)
+{
+	float3 SamplePositionToProbe = ProbeTranslatedWorldPosition - TranslatedSamplePosition;
+	float DistanceToProbe = length(SamplePositionToProbe);
+
+	float Weight = 1.0f;	
+
+	float3 PixelToProbe = ProbeTranslatedWorldPosition - TranslatedPixelPosition;
+	float WrapShading = (dot(PixelToProbe, WorldSpaceNormal) / length(PixelToProbe) + 1.0f) * .5f;
+	float NormalWeight = WrapShading * WrapShading + 0.2;
+	Weight *= NormalWeight;
+
+	float DepthWeight = 1.0;
+#define CHEBYSHEV_PROBE_OCCLUSION 1
+#if CHEBYSHEV_PROBE_OCCLUSION
+	float2 MeanAndMeanSq = SampleProbeRelativeOcclusion(ProbeAtlasBaseUV, -SamplePositionToProbe / DistanceToProbe);
+	float ChebyshevWeight = 1.0f;
+
+	if (DistanceToProbe * InvCellSize > MeanAndMeanSq.x)
+	{
+		float Variance = abs(Square(MeanAndMeanSq.x) - MeanAndMeanSq.y);
+		float VisibilityWeight = Variance / (Variance + Square(DistanceToProbe * InvCellSize - MeanAndMeanSq.x));
+		ChebyshevWeight = max(VisibilityWeight * VisibilityWeight * VisibilityWeight, 0.05);
+	}
+
+	DepthWeight = ChebyshevWeight;
+	Weight *= DepthWeight;
+
+	float WeightCrushThreshold = .2f;
+
+	if (Weight < WeightCrushThreshold)
+	{
+		Weight *= Square(Weight) / Square(WeightCrushThreshold);
+	}
+#elif 0
+	float ProbeDepth = SampleProbeRelativeOcclusion(ProbeAtlasBaseUV, -SamplePositionToProbe / DistanceToProbe).x;
+	DepthWeight = DistanceToProbe * InvCellSize < ProbeDepth ? 1 : 0;
+	Weight *= DepthWeight;
+#endif
+
+#define DISCARD_INVALID_PROBES 1
+#if DISCARD_INVALID_PROBES
+	float ProbeValid = max(SampleProbeValid(ProbeIndex), .001f);
+	Weight = max(Weight * ProbeValid, MinWeight);
+#endif
+
+	Weight *= TrilinearWeight;
+
+#if ADAPTIVE_PROBES
+	if (Weight > MinWeight && bAdaptiveProbe && bPixelShouldProcessFeedback)
+	{
+		RWProbeLastUsedFrame[ProbeIndex] = View.StateFrameIndex;
+	}
+#endif
+
+	float3 SampleIrradiance = SampleIrradianceCacheProbe(ProbeAtlasBaseUV, IrradianceProbeUV);
+	float3 SampleReflectionRadiance = bSampleReflection ? SampleRadianceCacheProbe(ProbeAtlasBaseUV, ReflectionProbeUV, ReflectionMipLevel).Radiance : 0;
+
+	OutIrradiance += sqrt(SampleIrradiance) * Weight;
+	OutReflectionRadiance += sqrt(SampleReflectionRadiance) * Weight;
+	OutTotalWeight += Weight;
+
+#if IRRADIANCE_FIELD_GATHER_DEBUG_PRINT
+	static const float4 ProbeDebugColors[8] = { ColorRed, ColorGreen, ColorBlue, ColorYellow, ColorCyan, ColorMagenta, ColorOrange, ColorWhite };
+	float4 ProbeDebugColor = ProbeDebugColors[ProbeCoordOffset.x + ProbeCoordOffset.y * 2 + ProbeCoordOffset.z * 4] * (bAdaptiveProbe ? 0.5 : 1.0);
+	FFontColor ProbeFontColor = InitFontColor(ProbeDebugColor.rgb);
+
+	Print(DebugContext, TEXT("NormW: "), ProbeFontColor);
+	Print(DebugContext, NormalWeight, ProbeFontColor, 6 /*MaxDigit*/, 3 /*MaxDecimal*/);
+	Print(DebugContext, TEXT("DepthW: "), ProbeFontColor);
+	Print(DebugContext, DepthWeight, ProbeFontColor, 6 /*MaxDigit*/, 3 /*MaxDecimal*/);
+	Print(DebugContext, TEXT("Valid: "), ProbeFontColor);
+	Print(DebugContext, ProbeValid, ProbeFontColor, 4 /*MaxDigit*/, 1 /*MaxDecimal*/);
+	Print(DebugContext, TEXT("TriW: "), ProbeFontColor);
+	Print(DebugContext, TrilinearWeight, ProbeFontColor, 7 /*MaxDigit*/, 4 /*MaxDecimal*/);
+	Print(DebugContext, TEXT("Weight: "), ProbeFontColor);
+	Print(DebugContext, Weight, ProbeFontColor, 7 /*MaxDigit*/, 4 /*MaxDecimal*/);
+	Newline(DebugContext);
+
+	Print(DebugContext, TEXT("IL: "), ProbeFontColor);
+	Print(DebugContext, SampleIrradiance * View.PreExposure, ProbeFontColor, 9 /*MaxDigit*/, 4 /*MaxDecimal*/);
+	Print(DebugContext, TEXT("RL: "), ProbeFontColor);
+	Print(DebugContext, SampleReflectionRadiance * View.PreExposure, ProbeFontColor, 9 /*MaxDigit*/, 4 /*MaxDecimal*/);
+	Newline(DebugContext);
+
+	float3 LineColor = SampleIrradiance / max(max3(SampleIrradiance.r, SampleIrradiance.g, SampleIrradiance.b), 1e-8) * (DepthWeight > 0.05 ? 1.0 : 0.3);
+	AddLineTWS(DebugContext, ProbeTranslatedWorldPosition, TranslatedSamplePosition, float4(LineColor, 1.0));
+	AddSphereTWS(DebugContext, ProbeTranslatedWorldPosition, 0.05 / InvCellSize, ProbeDebugColor);
+#endif
+}
+
+struct FIrradianceCacheInterpolation
+{
+	bool bSuccess;
+	uint3 ProbeCoord;
+};
+
+float3 SampleIrradianceCacheInterpolated(
+	float3 TranslatedPixelPosition, 
+	float3 TranslatedSamplePosition, 
+	float3 WorldSpaceNormal, 
+	float2 ReflectionProbeUV,
+	float ReflectionConeHalfAngle,
+	uint ClipmapIndex, 
+	bool bPixelShouldProcessFeedback, 
+	bool bSampleReflection,
+	out float3 OutReflectionRadiance,
+	out FIrradianceCacheInterpolation OutInterpolation,
+	inout FShaderPrintContext DebugContext)
+{
+	float2 IrradianceProbeUV = InverseEquiAreaSphericalMapping(WorldSpaceNormal, false /*bNormalize*/) * IrradianceProbeUVToFinalUVScaleBias.x + IrradianceProbeUVToFinalUVScaleBias.y;
+	float MinWeight = .0001f;
+
+	float3 Irradiance = 0;
+	OutReflectionRadiance = 0;
+	OutInterpolation = (FIrradianceCacheInterpolation)0;
+	OutInterpolation.bSuccess = true;
+
+#define PROBE_OCCLUSION_INTERPOLATION 1
+#if PROBE_OCCLUSION_INTERPOLATION
+
+	float3 ProbeCoordFloat = GetRadianceProbeCoordFloat(TranslatedSamplePosition, ClipmapIndex);
+	float3 CornerProbeCoordFloat = ProbeCoordFloat - .5f;
+	uint3 CornerProbeCoord = clamp(int3(CornerProbeCoordFloat), (int3)0, (int3)(RadianceProbeClipmapResolution - 2));
+	float3 LerpAlphas = clamp(frac(CornerProbeCoordFloat), 0.001, 0.999);
+	float ReflectionConeNumTexels = sqrt(1.0f - cos(ReflectionConeHalfAngle)) * RadianceProbeResolution;
+	float ReflectionMipLevel = clamp(log2(ReflectionConeNumTexels), 0, (float)FinalRadianceAtlasMaxMip);
+	
+	float TotalWeight = 0;
+
+	for (uint OffsetZ = 0; OffsetZ <= 1; ++OffsetZ)
+	{
+		LerpAlphas.z = 1.0 - LerpAlphas.z;
+
+		for (uint OffsetY = 0; OffsetY <= 1; ++OffsetY)
+		{
+			LerpAlphas.y = 1.0 - LerpAlphas.y;
+
+			for (uint OffsetX = 0; OffsetX <= 1; ++OffsetX)
+			{
+				LerpAlphas.x = 1.0 - LerpAlphas.x;
+
+				uint3 ProbeOffset = uint3(OffsetX, OffsetY, OffsetZ);
+				uint3 ProbeCoord = CornerProbeCoord + ProbeOffset;
+				FProbeIndirectionDesc ProbeIndirection = GetProbeIndirection(ProbeCoord, ClipmapIndex);
+
+				if (ProbeIndirection.bValid)
+				{
+					float2 ProbeAtlasCoord = float2(ProbeIndirection.ProbeIndex & ProbeAtlasResolutionModuloMask, ProbeIndirection.ProbeIndex >> ProbeAtlasResolutionDivideShift);
+					float2 ProbeAtlasBaseUV = ProbeAtlasCoord * InvProbeAtlasResolutionInProbes;
+
+					float3 ProbeTranslatedWorldPosition = GetProbeTranslatedWorldPosition(ProbeCoord, ClipmapIndex, ProbeIndirection.ProbeIndex);
+					float TrilinearWeight = LerpAlphas.x * LerpAlphas.y * LerpAlphas.z;
+
+					InterpolateIrradianceFromProbe(
+						TranslatedPixelPosition, 
+						TranslatedSamplePosition, 
+						ProbeTranslatedWorldPosition,
+						WorldSpaceNormal, 
+						IrradianceProbeUV,
+						ReflectionProbeUV, 
+						ReflectionMipLevel,
+						bPixelShouldProcessFeedback,
+						ProbeOffset,
+						ProbeIndirection.ProbeIndex,
+						ProbeAtlasBaseUV,
+						TrilinearWeight,
+						GetRadianceProbeClipmapInvCellSize(ClipmapIndex),
+						false,
+						bSampleReflection,
+						MinWeight,
+						Irradiance,
+						OutReflectionRadiance,
+						TotalWeight,
+						DebugContext);
+
+					#if ADAPTIVE_PROBES
+					for (uint i = 0; i < ProbeIndirection.NumAdaptiveProbes; i++)
+					{
+						uint AdaptiveProbeIndex = GetAdaptiveProbeIndex(ProbeIndirection.ProbeIndex, i);
+				
+						float3 AdaptiveProbeTranslatedWorldPosition = GetProbeTranslatedWorldPosition(ProbeCoord, ClipmapIndex, AdaptiveProbeIndex);
+
+						ProbeAtlasCoord = float2(AdaptiveProbeIndex & ProbeAtlasResolutionModuloMask, AdaptiveProbeIndex >> ProbeAtlasResolutionDivideShift);
+						ProbeAtlasBaseUV = ProbeAtlasCoord * InvProbeAtlasResolutionInProbes;
+
+						InterpolateIrradianceFromProbe(
+							TranslatedPixelPosition, 
+							TranslatedSamplePosition, 
+							AdaptiveProbeTranslatedWorldPosition,
+							WorldSpaceNormal,
+							IrradianceProbeUV, 
+							ReflectionProbeUV, 
+							ReflectionMipLevel,
+							bPixelShouldProcessFeedback,
+							ProbeOffset,
+							AdaptiveProbeIndex,
+							ProbeAtlasBaseUV,
+							TrilinearWeight,
+							GetRadianceProbeClipmapInvCellSize(ClipmapIndex),
+							true,
+							bSampleReflection,
+							MinWeight,
+							Irradiance,
+							OutReflectionRadiance,
+							TotalWeight,
+							DebugContext);
+					}
+					#endif
+				}
+			}
+		}
+	}
+
+	float InvTotalWeight = 1.0f / max(TotalWeight, MinWeight);
+	Irradiance = Square(Irradiance * InvTotalWeight) * RadianceCacheOneOverCachedLightingPreExposure;
+	OutReflectionRadiance = Square(OutReflectionRadiance * InvTotalWeight) * RadianceCacheOneOverCachedLightingPreExposure;
+
+	if (TotalWeight < MinWeight * 8 * 1.5f)
+	{
+		OutInterpolation.bSuccess = false;
+		OutInterpolation.ProbeCoord = clamp((int3)floor(ProbeCoordFloat), (int3)0, (int3)(RadianceProbeClipmapResolution - 1));
+	}
+
+#else
+
+	float3 ProbeCoordFloat = GetRadianceProbeCoordFloat(TranslatedPixelPosition, ClipmapIndex);
+	float3 CornerProbeCoordFloat = ProbeCoordFloat - .5f;
+	uint3 CornerProbeCoord = clamp(int3(CornerProbeCoordFloat), (int3)0, (int3)(RadianceProbeClipmapResolution - 2));
+	float3 LerpAlphas = frac(CornerProbeCoordFloat);
+
+	float3 Lighting000 = SampleIrradianceCacheProbeCoord(CornerProbeCoord + int3(0, 0, 0), ClipmapIndex, IrradianceProbeUV);
+	float3 Lighting001 = SampleIrradianceCacheProbeCoord(CornerProbeCoord + int3(0, 0, 1), ClipmapIndex, IrradianceProbeUV);
+	float3 Lighting010 = SampleIrradianceCacheProbeCoord(CornerProbeCoord + int3(0, 1, 0), ClipmapIndex, IrradianceProbeUV);
+	float3 Lighting011 = SampleIrradianceCacheProbeCoord(CornerProbeCoord + int3(0, 1, 1), ClipmapIndex, IrradianceProbeUV);
+	float3 Lighting100 = SampleIrradianceCacheProbeCoord(CornerProbeCoord + int3(1, 0, 0), ClipmapIndex, IrradianceProbeUV);
+	float3 Lighting101 = SampleIrradianceCacheProbeCoord(CornerProbeCoord + int3(1, 0, 1), ClipmapIndex, IrradianceProbeUV);
+	float3 Lighting110 = SampleIrradianceCacheProbeCoord(CornerProbeCoord + int3(1, 1, 0), ClipmapIndex, IrradianceProbeUV);
+	float3 Lighting111 = SampleIrradianceCacheProbeCoord(CornerProbeCoord + int3(1, 1, 1), ClipmapIndex, IrradianceProbeUV);
+
+	float3 ZLerp00 = lerp(Lighting000, Lighting001, LerpAlphas.z);
+	float3 ZLerp01 = lerp(Lighting010, Lighting011, LerpAlphas.z);
+	float3 ZLerp10 = lerp(Lighting100, Lighting101, LerpAlphas.z);
+	float3 ZLerp11 = lerp(Lighting110, Lighting111, LerpAlphas.z);
+
+	float3 YLerp0 = lerp(ZLerp00, ZLerp01, LerpAlphas.y);
+	float3 YLerp1 = lerp(ZLerp10, ZLerp11, LerpAlphas.y);
+
+	Irradiance = lerp(YLerp0, YLerp1, LerpAlphas.x) * RadianceCacheOneOverCachedLightingPreExposure;
+#endif
+
+	return Irradiance;
+}
+
+
+#if ADAPTIVE_PROBES
+RWBuffer<uint> RWProbeInterpolationMisses;
+uint MaxNumProbes;
+
+void HandleInterpolationMisses(FIrradianceCacheInterpolation Interpolation, uint ClipmapIndex, float3 TranslatedSamplePosition)
+{
+	if (!Interpolation.bSuccess)
+	{
+		uint ProbeIndex = GetProbeIndexFromIndirectionTexture(Interpolation.ProbeCoord, ClipmapIndex);
+		float3 ProbeTranslatedWorldPosition = GetProbeTranslatedWorldPositionNoOffset(Interpolation.ProbeCoord, ClipmapIndex);
+		float3 IdealProbeOffset = TranslatedSamplePosition - ProbeTranslatedWorldPosition;
+		InterlockedAdd(RWProbeInterpolationMisses[ProbeIndex], 1);
+		//@todo - handle overflow
+		float CellPrecision = 128.0f;
+		float2 QuantizeScaleAndBias = CellPrecision * float2(.5f / GetRadianceProbeClipmapCellSize(ClipmapIndex), .5f);
+		uint3 QuantizedIdealProbeOffset = clamp(round(IdealProbeOffset * QuantizeScaleAndBias.x + QuantizeScaleAndBias.y), 0.0f, CellPrecision);
+		InterlockedAdd(RWProbeInterpolationMisses[1 * MaxNumProbes + ProbeIndex], QuantizedIdealProbeOffset.x);
+		InterlockedAdd(RWProbeInterpolationMisses[2 * MaxNumProbes + ProbeIndex], QuantizedIdealProbeOffset.y);
+		InterlockedAdd(RWProbeInterpolationMisses[3 * MaxNumProbes + ProbeIndex], QuantizedIdealProbeOffset.z);
+	}
+}
+#endif
+
+float MaxRoughnessToEvaluateRoughSpecular;
+float ProbeOcclusionBias;
+
+float3 GetIrradianceFieldSamplingOffset(float3 TranslatedWorldPosition, float3 MaterialWorldNormal, float CellSize)
+{
+	float3 V = -GetCameraVectorFromTranslatedWorldPosition(TranslatedWorldPosition);
+	float CameraDistance = GetDistanceToCameraFromViewVector(PrimaryView.TranslatedWorldCameraOrigin - TranslatedWorldPosition);
+	// Reduce the view dependent bias as the camera gets closer than the distance between probes
+	float ViewBias = lerp(0.0, 0.8, saturate(CameraDistance / CellSize));
+	// Single tweakable interpolation bias that combines normal offset with offset toward camera and is proportional to the distance between probes
+	float3 BiasOffset = (MaterialWorldNormal * 0.2 + V * ViewBias) * (0.75 * CellSize * ProbeOcclusionBias);
+	return BiasOffset;
+}
+
+void GetIrradianceFieldInterpolatedLighting(
+	float2 PixelPos,
+	float3 TranslatedWorldPosition,
+	float3 MaterialWorldNormal,
+	float  MaterialRoughness,
+	float3 WorldNormalForReflection,
+	bool bHasBackfaceDiffuse,
+	bool bPixelShouldProcessFeedback,
+	inout float3 OutDiffuseLighting, 
+	inout float3 OutSpecularLighting,
+	inout FShaderPrintContext DebugContext)
+{
+	float3 V = -GetCameraVectorFromTranslatedWorldPosition(TranslatedWorldPosition);
+	float ClipmapDither = InterleavedGradientNoise(PixelPos, View.StateFrameIndexMod8);
+	uint ClipmapIndex = GetRadianceProbeClipmap(TranslatedWorldPosition, ClipmapDither);
+	float3 ReflectionVector = reflect(-V, WorldNormalForReflection);
+	float2 ReflectionProbeUV = InverseEquiAreaSphericalMapping(ReflectionVector, false /*bNormalize*/) * RadianceProbeUVToFinalUVScaleBias.x + RadianceProbeUVToFinalUVScaleBias.y;
+	float ConeHalfAngle = saturate(MaterialRoughness * .8f);
+	float DiffuseLerp = RoughReflectionsDiffuseLerp(MaterialRoughness, bHasBackfaceDiffuse, 0.1f /*FadeLength*/, MaxRoughnessToEvaluateRoughSpecular, 0.0f /*MaxRoughnessToEvaluateRoughSpecularForFoliage*/);
+
+	OutDiffuseLighting = 0;
+	OutSpecularLighting = 0;
+
+	if (ClipmapIndex < NumRadianceProbeClipmaps)
+	{
+		float CellSize = GetRadianceProbeClipmapCellSize(ClipmapIndex);
+		float3 BiasOffset = GetIrradianceFieldSamplingOffset(TranslatedWorldPosition, MaterialWorldNormal, CellSize);
+		float3 TranslatedSamplePosition = TranslatedWorldPosition + BiasOffset;
+
+		bool bSampleReflection = DiffuseLerp < 1.0f;
+
+		FIrradianceCacheInterpolation Interpolation;
+		OutDiffuseLighting = SampleIrradianceCacheInterpolated(
+			TranslatedWorldPosition, 
+			TranslatedSamplePosition, 
+			MaterialWorldNormal, 
+			ReflectionProbeUV, 
+			ConeHalfAngle, 
+			ClipmapIndex, 
+			bPixelShouldProcessFeedback, 
+			bSampleReflection, 
+			OutSpecularLighting, 
+			Interpolation,
+			DebugContext);
+
+		#if ADAPTIVE_PROBES
+		if (bPixelShouldProcessFeedback)
+		{
+			HandleInterpolationMisses(Interpolation, ClipmapIndex, TranslatedSamplePosition);
+		}
+		#endif
+
+		#define DEBUG_VISUALIZE_INTERPOLATION_MISS 0
+		#if DEBUG_VISUALIZE_INTERPOLATION_MISS
+		if (!Interpolation.bSuccess)
+		{
+			OutDiffuseLighting = float3(1, 0, 0);
+		}
+		#endif
+
+		#if IRRADIANCE_FIELD_GATHER_DEBUG_PRINT
+		AddLineTWS(DebugContext, TranslatedWorldPosition, TranslatedSamplePosition, Interpolation.bSuccess ? ColorGreen : ColorRed);
+		#endif
+	}
+	else
+	{
+		OutDiffuseLighting = GetSkySHDiffuse(MaterialWorldNormal) * View.SkyLightColor.rgb;
+		OutSpecularLighting = EvaluateSkyRadiance(ReflectionVector, RadianceProbeResolution);
+	}
+
+	OutSpecularLighting = lerp(OutSpecularLighting, OutDiffuseLighting, DiffuseLerp);
+}

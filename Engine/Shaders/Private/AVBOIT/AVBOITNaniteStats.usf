@@ -1,0 +1,67 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*
+	On-screen readout of the software vs hardware translucent cluster split
+	produced by the AVBOIT Nanite extinction cull (r.AVBOIT.NaniteSWExtinction).
+
+	Sums the per-group SW/HW cluster counts over just the raster groups that back the
+	cull's translucent bins - opaque clusters share the same group meta, so scoping to
+	these groups keeps the readout translucent-only and consistent with the extinction
+	overlay. Driven by NaniteTranslucency.cpp / AVBOIT.cpp when
+	r.AVBOIT.NaniteSWExtinction.ShowStats != 0.
+*/
+
+#include "../Common.ush"
+#include "../ShaderPrint.ush"
+#include "../Nanite/NaniteCulling.ush"
+
+uint TranslucentGroupCount;
+uint2 PrintPosition;
+StructuredBuffer<FNaniteRasterGroupMeta> RasterGroupMeta;
+StructuredBuffer<uint> TranslucentGroups;
+
+[numthreads(1, 1, 1)]
+void MainCS()
+{
+	uint NumSWClusters = 0;
+	uint NumHWClusters = 0;
+
+	LOOP
+	for (uint Index = 0; Index < TranslucentGroupCount; ++Index)
+	{
+		const uint GroupIndex = TranslucentGroups[Index];
+		NumSWClusters += RasterGroupMeta[GroupIndex].SWCount;
+		NumHWClusters += RasterGroupMeta[GroupIndex].HWCount;
+	}
+
+	const uint NumActiveGroups = TranslucentGroupCount;
+
+	const uint NumTotalClusters = NumSWClusters + NumHWClusters;
+	const float SWRatio = NumTotalClusters > 0 ? (float(NumSWClusters) / float(NumTotalClusters)) : 0.0f;
+
+	FShaderPrintContext Context = InitShaderPrintContext(true, PrintPosition);
+
+	Print(Context, TEXT("AVBOIT Nanite Extinction Clusters"), FontEmerald);
+	Newline(Context);
+
+	Print(Context, TEXT("Software : "), FontWhite);
+	Print(Context, NumSWClusters, FontYellow, 7, 0);
+	Newline(Context);
+
+	Print(Context, TEXT("Hardware : "), FontWhite);
+	Print(Context, NumHWClusters, FontYellow, 7, 0);
+	Newline(Context);
+
+	Print(Context, TEXT("Total    : "), FontWhite);
+	Print(Context, NumTotalClusters, FontYellow, 7, 0);
+	Newline(Context);
+
+	Print(Context, TEXT("SW ratio : "), FontWhite);
+	Print(Context, SWRatio, FontYellow, 5, 3);
+	Newline(Context);
+
+	Print(Context, TEXT("Groups   : "), FontWhite);
+	Print(Context, NumActiveGroups, FontYellow, 7, 0);
+	Newline(Context);
+}

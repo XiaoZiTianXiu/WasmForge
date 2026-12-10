@@ -1,0 +1,34 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+using Microsoft.IdentityModel.Tokens;
+using MongoDB.Bson;
+
+namespace HordeServer.Server
+{
+	/// <summary>
+	/// Global server settings
+	/// </summary>
+	public interface IGlobals
+	{
+		/// <summary>
+		/// Unique instance id of this database
+		/// </summary>
+		ObjectId InstanceId { get; }
+
+		/// <summary>
+		/// Issuer for JWT keys. Can be overridden by config file.
+		/// </summary>
+		string JwtIssuer { get; }
+
+		/// <summary>
+		/// The signing key for this server cluster
+		/// </summary>
+		public SecurityKey JwtSigningKey { get; }
+
+		/// <summary>
+		/// RSA security key for this cluster
+		/// </summary>
+		public RsaSecurityKey RsaSigningKey { get; }
+	}
+}

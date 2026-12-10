@@ -1,0 +1,56 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#if RAY_TRACING_USE_SER
+#include "/Engine/Public/NvidiaExtensionsCommon.ush"
+#endif
+
+
+#ifdef OVERRIDE_LUMENHARDWARERAYTRACINGPLATFORMCOMMON_USH
+#include "/Platform/Private/LumenHardwareRayTracingPlatformCommon.ush"
+#else
+
+void TraceLumenShadingRay(
+	RaytracingAccelerationStructure AccelerationStructure,
+	uint RayFlags,
+	uint InstanceInclusionMask,
+	uint RayContributionToHitGroupIndex,
+	uint MultiplierForGeometryContributionToHitGroupIndex,
+	uint MissShaderIndex,
+	RayDesc Ray,
+	inout FPackedMaterialClosestHitPayload Payload)
+{
+#if RAY_TRACING_USE_SER
+	NvHitObject Hit;
+	NvTraceRayHitObject(AccelerationStructure, RayFlags, InstanceInclusionMask, RayContributionToHitGroupIndex, MultiplierForGeometryContributionToHitGroupIndex, MissShaderIndex, Ray, Payload, Hit);
+	NvReorderThread(Hit);
+	NvInvokeHitObject(AccelerationStructure, Hit, Payload);
+#else
+	TraceRay(AccelerationStructure, RayFlags, InstanceInclusionMask, RayContributionToHitGroupIndex, MultiplierForGeometryContributionToHitGroupIndex, MissShaderIndex, Ray, Payload);
+#endif
+}
+
+void TraceLumenShadingRay(
+	RaytracingAccelerationStructure AccelerationStructure,
+	uint RayFlags,
+	uint InstanceInclusionMask,
+	uint RayContributionToHitGroupIndex,
+	uint MultiplierForGeometryContributionToHitGroupIndex,
+	uint MissShaderIndex,
+	RayDesc Ray,
+	inout FLumenRayHitBookmark Bookmark,
+	inout FPackedMaterialClosestHitPayload Payload)
+{
+#if RAY_TRACING_USE_SER
+	NvHitObject Hit;
+	NvTraceRayHitObject(AccelerationStructure, RayFlags, InstanceInclusionMask, RayContributionToHitGroupIndex, MultiplierForGeometryContributionToHitGroupIndex, MissShaderIndex, Ray, Payload, Hit);
+	NvReorderThread(Hit);
+	NvInvokeHitObject(AccelerationStructure, Hit, Payload);
+#else
+	TraceRay(AccelerationStructure, RayFlags, InstanceInclusionMask, RayContributionToHitGroupIndex, MultiplierForGeometryContributionToHitGroupIndex, MissShaderIndex, Ray, Payload);
+#endif
+}
+
+#endif

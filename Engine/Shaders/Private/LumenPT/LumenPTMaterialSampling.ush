@@ -1,0 +1,347 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "../ClearCoatCommon.ush"
+
+#define MIN_ROUGHNESS	0.01
+#define MIN_ANISOTROPY	0.01
+
+
+/**
+ * Stochastically select one lobe out of 2
+ */
+float SelectLobe2(
+	float Rand,
+	float3 Lobe0,
+	float3 Lobe1,
+	inout bool bLobe0)
+{
+	float Weight0 = Luminance(Lobe0);
+	float Weight1 = Luminance(Lobe1);
+
+	float WeightSum = Weight0 + Weight1;
+
+	Weight0 = WeightSum > 0.0 ? Weight0 / WeightSum : 1.0;
+	Weight1 = saturate(1.0 - Weight0);
+
+	if (Rand < Weight0)
+	{
+		bLobe0 = true;
+		return 1.0 / Weight0;
+	}
+	else
+	{
+		bLobe0 = false;
+		return 1.0 / Weight1;
+	}
+}
+
+/**
+ * Stochastically select one lobe out of 3
+ */
+float SelectLobe3(
+	float Rand,
+	float3 Lobe0,
+	float3 Lobe1,
+	float3 Lobe2,
+	inout bool bLobe0,
+	inout bool bLobe1)
+{
+	float Weight0 = Luminance(Lobe0);
+	float Weight1 = Luminance(Lobe1);
+	float Weight2 = Luminance(Lobe2);
+
+	float WeightSum = Weight0 + Weight1 + Weight2;
+
+	Weight0 = WeightSum > 0.0 ? Weight0 / WeightSum : 1.0;
+	Weight1 = WeightSum > 0.0 ? Weight1 / WeightSum : 0.0;
+	Weight2 = saturate(1.0 - Weight0 - Weight1);
+
+	if (Rand < Weight0)
+	{
+		bLobe0 = true;
+		bLobe1 = false;
+		return 1.0 / Weight0;
+	}
+	else if (Rand < Weight0 + Weight1)
+	{
+		bLobe0 = false;
+		bLobe1 = true;
+		return 1.0 / Weight1;
+	}
+	else
+	{
+		bLobe0 = false;
+		bLobe1 = false;
+		return 1.0 / Weight2;
+	}
+}
+
+struct FMaterialSample
+{
+	float3 WorldRayDirection;
+	float3 Weight;
+	bool bBackface; // Whether ray is traced from the backface
+	bool bDiffuse;	// Whether diffuse or specular was sampled
+};
+
+FMaterialSample InitMaterialSample()
+{
+	FMaterialSample MaterialSample;
+	MaterialSample.WorldRayDirection = float3(0, 0, 1);
+	MaterialSample.Weight = 1.0;
+	MaterialSample.bBackface = false;
+	MaterialSample.bDiffuse = true;
+	return MaterialSample;
+}
+
+FMaterialSample SampleSpecularLobe(float3 ViewDirection, float2 E, float3 WorldNormal, float Roughness, float3 SpecularColor, float3 LobeWeight)
+{
+	float3x3 TangentBasis = GetTangentBasis(WorldNormal);
+	float3 TangentV = mul(TangentBasis, ViewDirection);
+
+	float2 Alpha = Pow2(Roughness);
+	float4 GGXSample = ImportanceSampleVisibleGGX(E, Alpha, TangentV);
+	float3 WorldH = mul(GGXSample.xyz, TangentBasis);
+	float3 WorldRayDirection = reflect(-ViewDirection, WorldH);
+
+	float VoH = saturate(dot(ViewDirection, WorldH));
+	float NoL = saturate(dot(WorldNormal, WorldRayDirection));
+	float NoV = saturate(TangentV.z);
+
+	float a2 = Alpha.x * Alpha.x;
+	float LenL = sqrt(NoL * (NoL - NoL * a2) + a2);
+	float LenV = sqrt(NoV * (NoV - NoV * a2) + a2);
+
+	float k = 1.0;
+#if GGX_BOUNDED_VNDF_SAMPLING
+	{
+		float s = 1.0 + length(TangentV.xy);
+		float s2 = s * s;
+		k = (s2 - a2 * s2) / (s2 + a2 * NoV * NoV);
+	}
+#endif
+
+	// #LUMEN_PT_TODO: Reuse GGXEvalReflection?
+	float SpecularWeight = NoL > 0.0 && NoV > 0.0 ? NoL * (k * NoV + LenV) / (NoV * LenL + NoL * LenV) : 0.0;
+	float3 F = F_Schlick(SpecularColor, VoH);
+
+	FMaterialSample MaterialSample = InitMaterialSample();
+	MaterialSample.WorldRayDirection = WorldRayDirection;
+	MaterialSample.Weight = F * SpecularWeight * LobeWeight;
+	MaterialSample.bDiffuse = false;
+	return MaterialSample;
+}
+
+FMaterialSample SampleSpecularLobeAniso(float3 ViewDirection, float2 E, float3 WorldNormal, float3 WorldTangent, float Roughness, float Anisotropy, float3 SpecularColor, float3 LobeWeight)
+{
+	float3x3 TangentBasis;
+	TangentBasis[0] = WorldTangent;
+	TangentBasis[1] = cross(WorldNormal, WorldTangent);
+	TangentBasis[2] = WorldNormal;
+
+	float3 TangentV = mul(TangentBasis, ViewDirection);
+
+	float2 Alpha;
+	GetAnisotropicRoughness(Pow2(Roughness), Anisotropy, Alpha.x, Alpha.y);
+
+	float4 GGXSample = ImportanceSampleVisibleGGX(E, Alpha, TangentV);
+	float3 WorldH = mul(GGXSample.xyz, TangentBasis);
+	float3 WorldRayDirection = reflect(-ViewDirection, WorldH);
+
+	float VoH = saturate(dot(ViewDirection, WorldH));
+
+	float3 TangentL = mul(TangentBasis, WorldRayDirection);
+	float NoL = saturate(TangentL.z);
+	float NoV = saturate(TangentV.z);
+	float LenL = length(float3(TangentL.xy * Alpha, NoL));
+	float LenV = length(float3(TangentV.xy * Alpha, NoV));
+
+	float k = 1.0;
+#if GGX_BOUNDED_VNDF_SAMPLING
+	{
+		float a = saturate(min(Alpha.x, Alpha.y));
+		float s = 1.0 + length(TangentV.xy);
+		float a2 = a * a, s2 = s * s;
+		k = (s2 - a2 * s2) / (s2 + a2 * NoV * NoV);
+	}
+#endif
+
+	// #LUMEN_PT_TODO: Reuse GGXEvalReflection?
+	float SpecularWeight = NoL > 0.0 && NoV > 0.0 ? NoL * (k * NoV + LenV) / (NoV * LenL + NoL * LenV) : 0.0;
+	float3 F = F_Schlick(SpecularColor, VoH);
+
+	FMaterialSample MaterialSample = InitMaterialSample();
+	MaterialSample.WorldRayDirection = WorldRayDirection;
+	MaterialSample.Weight = F * SpecularWeight * LobeWeight;
+	MaterialSample.bDiffuse = false;
+	return MaterialSample;
+}
+
+FMaterialSample SampleDiffuseLobe(float2 E, float3 WorldNormal, float3 DiffuseColor, float LobeWeight)
+{
+	float3x3 TangentBasis = GetTangentBasis(WorldNormal);
+	const float4 HemisphereSample = CosineSampleHemisphereConcentric(E);
+	float3 LocalRayDirection = HemisphereSample.xyz;
+	float3 WorldRayDirection = mul(LocalRayDirection, TangentBasis);
+
+	FMaterialSample MaterialSample = InitMaterialSample();
+	MaterialSample.WorldRayDirection = WorldRayDirection;
+	MaterialSample.Weight = DiffuseColor * LobeWeight;
+	MaterialSample.bDiffuse = true;
+	return MaterialSample;
+}
+
+FMaterialSample SampleMaterialTwoSidedFoliage(inout FRandomSequence RandSequence, FGBufferData GBufferData, float3 ViewDirection, inout FDebugContext DebugContext)
+{
+	float3 BackfaceDiffuseColor = ExtractSubsurfaceColor(GBufferData);
+
+	float NoV = saturate(dot(GBufferData.WorldNormal, ViewDirection));
+	FBxDFEnergyTerms SpecEnergyTerms = ComputeGGXSpecEnergyTerms(GBufferData.Roughness, NoV, GBufferData.SpecularColor);
+	float DiffuseEnergyPreservationFactor = ComputeEnergyPreservation(SpecEnergyTerms);
+
+	bool bSampleDiffuse;
+	bool bSampleBackfaceDiffuse;
+	float LobeWeight = SelectLobe3(
+		RandSequence.Get1D(),
+		GBufferData.DiffuseColor * DiffuseEnergyPreservationFactor,
+		BackfaceDiffuseColor,
+		SpecEnergyTerms.E,
+		bSampleDiffuse,
+		bSampleBackfaceDiffuse);
+
+	float2 E = RandSequence.Get2D();
+	FMaterialSample MaterialSample = InitMaterialSample();
+
+	if (bSampleDiffuse || bSampleBackfaceDiffuse)
+	{
+		MaterialSample = SampleDiffuseLobe(
+			E,
+			bSampleBackfaceDiffuse ? -GBufferData.WorldNormal : GBufferData.WorldNormal,
+			bSampleBackfaceDiffuse ? BackfaceDiffuseColor : GBufferData.DiffuseColor * DiffuseEnergyPreservationFactor, 
+			LobeWeight);
+		MaterialSample.bBackface = bSampleBackfaceDiffuse;
+	}
+	else
+	{
+		MaterialSample = SampleSpecularLobe(ViewDirection, E, GBufferData.WorldNormal, GBufferData.Roughness, GBufferData.SpecularColor, SpecEnergyTerms.W * LobeWeight);
+	}
+
+	return MaterialSample;
+}
+
+FMaterialSample SampleMaterialClearCoat(inout FRandomSequence RandSequence, FGBufferData GBufferData, float3 ViewDirection, inout FDebugContext DebugContext)
+{
+	float3 BaseWorldNormal = GetClearCoatBottomNormal(GBufferData, GBufferData.WorldNormal);
+	float3 CoatWorldNormal = GBufferData.WorldNormal;
+
+	float BaseRoughness = GBufferData.Roughness;
+	float CoatRoughness = max(GetClearCoatRoughness(GBufferData), MIN_ROUGHNESS);
+
+	float3 BaseSpecularColor = GBufferData.SpecularColor;
+	float3 CoatSpecularColor = 0.04;
+
+	float BaseNoV = saturate(dot(BaseWorldNormal, ViewDirection));
+	float CoatNoV = saturate(dot(CoatWorldNormal, ViewDirection));
+
+	FBxDFEnergyTerms BaseSpecEnergyTerms = ComputeGGXSpecEnergyTerms(BaseRoughness, BaseNoV, BaseSpecularColor);
+	FBxDFEnergyTerms CoatSpecEnergyTerms = ComputeGGXSpecEnergyTerms(CoatRoughness, CoatNoV, CoatSpecularColor);
+
+	float BaseDiffuseEnergyPreservationFactor = ComputeEnergyPreservation(BaseSpecEnergyTerms);
+	float CoatFresnelTransmission = Pow2(ComputeEnergyPreservation(CoatSpecEnergyTerms));
+
+	float ClearCoatAlpha = GBufferData.CustomData.x;
+	float BaseLobeCoatAttenuation = lerp(1.0, CoatFresnelTransmission, ClearCoatAlpha);
+	BaseSpecEnergyTerms.E *= BaseLobeCoatAttenuation;
+	CoatSpecEnergyTerms.E *= ClearCoatAlpha;
+
+	bool bSampleDiffuse = false;
+	bool bSampleBaseSpecular = false;
+	float LobeWeight = SelectLobe3(
+		RandSequence.Get1D(),
+		GBufferData.DiffuseColor * BaseDiffuseEnergyPreservationFactor * BaseLobeCoatAttenuation,
+		BaseSpecEnergyTerms.E,
+		CoatSpecEnergyTerms.E,
+		bSampleDiffuse,
+		bSampleBaseSpecular);
+
+	float2 E = RandSequence.Get2D();
+	FMaterialSample MaterialSample = InitMaterialSample();
+
+	if (bSampleDiffuse)
+	{
+		MaterialSample = SampleDiffuseLobe(E, GBufferData.WorldNormal, GBufferData.DiffuseColor * BaseDiffuseEnergyPreservationFactor, LobeWeight);
+	}
+	else if (bSampleBaseSpecular)
+	{
+		MaterialSample = SampleSpecularLobe(ViewDirection, E, BaseWorldNormal, BaseRoughness, BaseSpecularColor, BaseSpecEnergyTerms.W * LobeWeight);
+	}
+	else
+	{
+		MaterialSample = SampleSpecularLobe(ViewDirection, E, CoatWorldNormal, CoatRoughness, CoatSpecularColor, CoatSpecEnergyTerms.W * ClearCoatAlpha * LobeWeight);
+	}
+
+	if (bSampleDiffuse || bSampleBaseSpecular)
+	{
+		float CoatNoL = saturate(dot(CoatWorldNormal, MaterialSample.WorldRayDirection));
+		float3 Transmittance = SimpleClearCoatTransmittance(CoatNoL, CoatNoV, GBufferData.Metallic, GBufferData.BaseColor);
+		MaterialSample.Weight *= lerp(1.0, CoatFresnelTransmission * Transmittance, ClearCoatAlpha);
+	}
+
+	return MaterialSample;
+}
+
+FMaterialSample SampleMaterialDefaultLit(inout FRandomSequence RandSequence, FGBufferData GBufferData, float3 ViewDirection, inout FDebugContext DebugContext)
+{
+	float NoV = saturate(dot(GBufferData.WorldNormal, ViewDirection));
+	FBxDFEnergyTerms SpecEnergyTerms = ComputeGGXSpecEnergyTerms(GBufferData.Roughness, NoV, GBufferData.SpecularColor);
+	float DiffuseEnergyPreservationFactor = ComputeEnergyPreservation(SpecEnergyTerms);
+
+	bool bSampleDiffuse = false;
+	float LobeWeight = SelectLobe2(
+		RandSequence.Get1D(),
+		GBufferData.DiffuseColor * DiffuseEnergyPreservationFactor,
+		SpecEnergyTerms.E,
+		bSampleDiffuse);
+
+	float2 E = RandSequence.Get2D();
+	FMaterialSample MaterialSample = InitMaterialSample();
+
+	if (bSampleDiffuse)
+	{
+		MaterialSample = SampleDiffuseLobe(E, GBufferData.WorldNormal, GBufferData.DiffuseColor * DiffuseEnergyPreservationFactor, LobeWeight);
+	}
+	else
+	{
+		if (abs(GBufferData.Anisotropy) >= MIN_ANISOTROPY)
+		{
+			MaterialSample = SampleSpecularLobeAniso(ViewDirection, E, GBufferData.WorldNormal, GBufferData.WorldTangent, GBufferData.Roughness, GBufferData.Anisotropy, GBufferData.SpecularColor, SpecEnergyTerms.W * LobeWeight);
+		}
+		else
+		{
+			MaterialSample = SampleSpecularLobe(ViewDirection, E, GBufferData.WorldNormal, GBufferData.Roughness, GBufferData.SpecularColor, SpecEnergyTerms.W * LobeWeight);
+		}
+	}
+
+	return MaterialSample;
+}
+
+FMaterialSample SampleMaterial(inout FRandomSequence RandSequence, FGBufferData GBufferData, float3 ViewDirection, inout FDebugContext DebugContext)
+{
+	GBufferData.Roughness = max(GBufferData.Roughness, MIN_ROUGHNESS);
+
+	if ((GBufferData.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE || GBufferData.ShadingModelID == SHADINGMODELID_SUBSURFACE))
+	{
+		return SampleMaterialTwoSidedFoliage(RandSequence, GBufferData, ViewDirection, DebugContext);
+	}
+	else if (GBufferData.ShadingModelID == SHADINGMODELID_CLEAR_COAT)
+	{
+		return SampleMaterialClearCoat(RandSequence, GBufferData, ViewDirection, DebugContext);
+	}
+	else
+	{
+		return SampleMaterialDefaultLit(RandSequence, GBufferData, ViewDirection, DebugContext);
+	}
+}

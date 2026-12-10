@@ -1,0 +1,20 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	MinMaterialTexCoords.usf: Definition allowing implementing MinMaterialTexCoords.
+=============================================================================*/
+
+// Allow some shader types to change the number of coords used. 
+
+#if MIN_MATERIAL_TEXCOORDS > NUM_MATERIAL_TEXCOORDS_VERTEX
+	#undef NUM_MATERIAL_TEXCOORDS_VERTEX
+	#define NUM_MATERIAL_TEXCOORDS_VERTEX MIN_MATERIAL_TEXCOORDS
+#endif
+
+#if MIN_MATERIAL_TEXCOORDS > NUM_MATERIAL_TEXCOORDS
+	#undef NUM_MATERIAL_TEXCOORDS
+	#define NUM_MATERIAL_TEXCOORDS MIN_MATERIAL_TEXCOORDS
+	#undef NUM_TEX_COORD_INTERPOLATORS
+	#define NUM_TEX_COORD_INTERPOLATORS (MIN_MATERIAL_TEXCOORDS + NUM_CUSTOM_VERTEX_INTERPOLATORS)
+#endif

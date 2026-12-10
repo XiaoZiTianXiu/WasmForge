@@ -1,0 +1,315 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+//
+// Two-pass cull for DynamicWind, riding on FSceneCulling's hierarchical
+// spatial hash:
+//   1) ChunkCullMain     — rejects chunks whose union AABB doesn't overlap any wind sphere.
+//   2) InstanceCullMain  — per-instance sphere/OBB test on survivors of pass 1.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#include "/Engine/Private/SceneData.ush"
+#include "/Engine/Private/WaveOpUtil.ush"
+#include "/Engine/Private/SceneCulling/SceneCulling.ush"
+#include "/Engine/Private/ViewData.ush"
+#include "/Plugin/DynamicWind/DynamicWindUtils.ush"
+#include "/Plugin/DynamicWind/DynamicWindInstanceOverlap.ush"
+#include "/Plugin/DynamicWind/DynamicWindOccupancyCommon.ush"
+
+StructuredBuffer<uint>                              AssetIndexByPrimitive;  // uint16 AssetIndex (or 0xFFFF) packed 2 per uint32
+StructuredBuffer<FDynamicWindCullVolume>             CullVolumes;
+RWStructuredBuffer<FDynamicWindVisibleInstance>     OutVisibleInstances;
+RWBuffer<uint>                                      DispatchCounters;  // see DYNAMIC_WIND_COUNTER_* slots
+RWStructuredBuffer<uint>                            ChunkWorkQueue;
+RWBuffer<uint>                                      ChunkIndirectArgs;
+StructuredBuffer<uint>                              ChunkWorkQueueSRV;
+
+#if DYNAMIC_WIND_EXTERNAL_VOLUME_CULL
+StructuredBuffer<uint> ExternalPackedOccupancy;
+uint4    ExternalLevelInfo[DYNAMIC_WIND_MAX_EXTERNAL_LEVEL_INFO];
+float4x4 ExternalWorldToVolumeUV[DYNAMIC_WIND_MAX_EXTERNAL_VOLUMES];
+uint4    ExternalResolution[DYNAMIC_WIND_MAX_EXTERNAL_VOLUMES];  // xyz = cell resolution, w = level count
+uint     NumExternalVolumes;
+uint4    ExternalVolumeRefineInfo[DYNAMIC_WIND_MAX_EXTERNAL_VOLUMES]; // x = per-volume refinement floor
+uint     ExternalVolumeMaxBlocksToWalk;  // per-level block budget; exceeding it keeps the test conservative
+#endif
+
+uint NumForces;
+uint NumCullVolumes;
+uint AssetIndexByPrimitiveSize;    // entries in AssetIndexByPrimitive (uint16 slots); bounds-check before reading
+uint MaxVisibleInstances;
+
+// Pass 1 — chunk cull. One thread per allocated chunk.
+[numthreads(64, 1, 1)]
+void ChunkCullMain(uint ChunkId : SV_DispatchThreadID)
+{
+	if (ChunkId >= NumAllocatedChunks)
+	{
+		return;
+	}
+	if (!IsChunkUsed(ChunkId))
+	{
+		return;
+	}
+
+	FPackedChunkAttributes      Packed     = LoadPackedExplicitChunkBounds(ChunkId);
+	uint                        CellId     = ExplicitChunkCellIds[ChunkId];
+	FSceneHiearchyCellData      CellData   = GetSceneHiearchyCellData(CellId);
+	const float                 LevelCellSize = CellData.BlockData.LevelCellSize;
+	FInstanceChunkAttributes    ChunkAttrs = UnpackInstanceChunkAttributes(Packed, LevelCellSize * 2.0f, LevelCellSize * 0.5f);
+
+	// Reject chunks with no skinned-mesh instances (rejects the bulk of the scene).
+	if ((ChunkAttrs.AnyFlags & PCAF_ANY_SKINNED_MESH) == 0u)
+	{
+		return;
+	}
+
+	// Chunk AABB is stored cell-local; fold in the cell origin and the block's world position to produce
+	// world-space bounds. Mirrors NaniteSkinningUpdateChunkCullCS.
+	const float3 ImplicitMin   = float3(CellData.LocalCellCoord) * LevelCellSize - (LevelCellSize * 0.5f).xxx;
+	const float3 LocalCenter   = (ChunkAttrs.Aabb.Min + ChunkAttrs.Aabb.Max) * 0.5f + ImplicitMin;
+	const float3 LocalExtent   = (ChunkAttrs.Aabb.Max - ChunkAttrs.Aabb.Min) * 0.5f;
+	const float  ChunkRadius   = length(LocalExtent);
+	const float3 ChunkCenterWS = DFDemote(DFFastAdd(CellData.BlockData.WorldPos, LocalCenter));
+
+	bool bOverlapsAny = false;
+
+#if DYNAMIC_WIND_EXTERNAL_VOLUME_CULL
+	for (uint ExternalIndex = 0u; ExternalIndex < NumExternalVolumes; ++ExternalIndex)
+	{
+		if (DynamicWindBoxTouchesExternalVolume(
+				ExternalPackedOccupancy, ExternalLevelInfo, ExternalIndex * DYNAMIC_WIND_OCCUPANCY_MAX_LEVELS,
+				ExternalWorldToVolumeUV[ExternalIndex], ChunkCenterWS, LocalExtent,
+				ExternalResolution[ExternalIndex].xyz, ExternalResolution[ExternalIndex].w,
+				ExternalVolumeRefineInfo[ExternalIndex].x, ExternalVolumeMaxBlocksToWalk))
+		{
+			bOverlapsAny = true;
+			break;
+		}
+	}
+#endif
+
+	for (uint VolumeIndex = 0; VolumeIndex < NumCullVolumes; ++VolumeIndex)
+	{
+		const FDynamicWindCullVolume CullVolume = CullVolumes[VolumeIndex];
+		const float4 Volume = CullVolume.PairingStart;
+		const float4 End = CullVolume.PairingEnd;
+		const bool bCone = End.w >= 0.0f;
+		if ((bCone
+				? dot(ChunkCenterWS - Volume.xyz, ChunkCenterWS - Volume.xyz)
+				: DynamicWindPointSegmentDistSq(ChunkCenterWS, Volume.xyz, End.xyz)) > (ChunkRadius + Volume.w) * (ChunkRadius + Volume.w))
+		{
+			continue;
+		}
+
+		if (bCone)
+		{
+			const float3 ConeAxis = End.xyz - Volume.xyz;
+			const float ConeLengthSq = dot(ConeAxis, ConeAxis);
+			if (ConeLengthSq > 1e-8f
+				&& DynamicWindConeRejects(ChunkCenterWS, ChunkRadius, Volume.xyz, ConeAxis * rsqrt(ConeLengthSq), sqrt(ConeLengthSq), End.w))
+			{
+				continue;
+			}
+		}
+
+		bOverlapsAny = true;
+		break;
+	}
+
+	if (!bOverlapsAny)
+	{
+		return;
+	}
+
+	DYNAMIC_WIND_DEBUG_COUNT(DYNAMIC_WIND_DEBUG_CHUNKS_SURVIVED);
+
+	// Counter doubles as ThreadGroupCountX for the indirect Pass 2.
+	uint WriteIdx;
+	WaveInterlockedAddScalar_(ChunkIndirectArgs[0], 1u, WriteIdx);
+	ChunkWorkQueue[WriteIdx] = ChunkId;
+}
+
+// Pass 2 — per-instance cull. One threadgroup per surviving chunk, one thread per instance slot.
+[numthreads(INSTANCE_HIERARCHY_MAX_CHUNK_SIZE, 1, 1)]
+void InstanceCullMain(uint3 GroupId : SV_GroupID, uint GroupThreadIndex : SV_GroupIndex)
+{
+	const uint ChunkId         = ChunkWorkQueueSRV[GroupId.x];
+	const uint PackedDesc      = InstanceHierarchyItemChunks[ChunkId];
+
+	bool bIsRLEPackedChunk = false;
+	const uint NumInChunk  = UnpackChunkInstanceCount(PackedDesc, bIsRLEPackedChunk);
+	if (GroupThreadIndex >= NumInChunk)
+	{
+		return;
+	}
+
+	const uint InstanceId = UnpackChunkInstanceId(bIsRLEPackedChunk, PackedDesc, GroupThreadIndex);
+
+	const FInstanceSceneData InstanceData = GetInstanceSceneData(InstanceId);
+	if (!InstanceData.ValidInstance)
+	{
+		return;
+	}
+	if ((InstanceData.Flags & INSTANCE_SCENE_DATA_FLAG_HIDDEN) != 0u)
+	{
+		return;
+	}
+
+
+	// Filter: is this primitive one of ours? 0xFFFF sentinel = no.
+	if (InstanceData.PrimitiveId >= AssetIndexByPrimitiveSize)
+	{
+		DYNAMIC_WIND_DEBUG_COUNT(DYNAMIC_WIND_DEBUG_LOOKUP_MISSES);
+		return;
+	}
+	const uint LookupWord = AssetIndexByPrimitive[InstanceData.PrimitiveId >> 1u];
+	const uint LookupLane = InstanceData.PrimitiveId & 1u;
+	const uint AssetIndex = (LookupWord >> (LookupLane * 16u)) & 0xFFFFu;
+	if (AssetIndex == 0xFFFFu)
+	{
+		DYNAMIC_WIND_DEBUG_COUNT(DYNAMIC_WIND_DEBUG_LOOKUP_MISSES);
+		return;
+	}
+
+	DYNAMIC_WIND_DEBUG_COUNT(DYNAMIC_WIND_DEBUG_CANDIDATES);
+
+#if DYNAMIC_WIND_USE_DEFORMING_HINT
+	// Demotion hint: for Nanite instances, if no view marked this instance as deforming
+	// this frame (offscreen, or below AnimationMinScreenSize), skip the cull emit and let
+	// Sweep's grace period demote the slot to the cardinal slice. Cardinal sim continues
+	// globally so re-promotion seeds from a coherent, continuously-integrated source.
+	//
+	// Gate on Nanite-only: NaniteSkinningUpdateViewData is currently the sole writer to
+	// DeformingInstanceViewMask, so non-Nanite skinned content reads as "not deforming"
+	// and would mass-demote on first hit if we tested it unconditionally.
+	if (InstanceData.NaniteRuntimeResourceID != 0xFFFFFFFFu)
+	{
+		const uint NumPrimaryViews = GetViewData().NumSceneRendererPrimaryViews;
+		bool bAnyViewAnimating = false;
+		for (uint ViewIndex = 0u; ViewIndex < NumPrimaryViews; ++ViewIndex)
+		{
+			if (IsInstanceDeforming(InstanceId, (int)ViewIndex))
+			{
+				bAnyViewAnimating = true;
+				break;
+			}
+		}
+		if (!bAnyViewAnimating)
+		{
+#if DYNAMIC_WIND_DEBUG_PIPELINE
+			// Rejected instances fill the tail half of the state buffer, after the visible entries.
+			uint RejectedIndex;
+			InterlockedAdd(DebugCounters[DYNAMIC_WIND_DEBUG_DEFORMING_REJECTED], 1u, RejectedIndex);
+			if (RejectedIndex < MaxVisibleInstances)
+			{
+				DYNAMIC_WIND_DEBUG_STATE(MaxVisibleInstances + RejectedIndex, InstanceId, DYNAMIC_WIND_DEBUG_STATE_DEFORMING_REJECTED);
+			}
+#endif
+			return;
+		}
+	}
+#endif
+
+	// Broad-phase: world-space bounding sphere; OBB test only runs on survivors.
+	const FDFVector3 InstanceCenterDF = DFMultiplyAffine(InstanceData.LocalBoundsCenter, InstanceData.LocalToWorld);
+	const float3 InstanceCenterWS     = DFDemote(InstanceCenterDF);
+	const float  MaxScale             = max3(InstanceData.NonUniformScale.x, InstanceData.NonUniformScale.y, InstanceData.NonUniformScale.z);
+	const float  ConservativeRadius   = length(InstanceData.LocalBoundsExtent) * MaxScale;
+
+	const float3 LocalMin = InstanceData.LocalBoundsCenter - InstanceData.LocalBoundsExtent;
+	const float3 LocalMax = InstanceData.LocalBoundsCenter + InstanceData.LocalBoundsExtent;
+
+	bool bHit = false;
+	bool bCanPromote = false;
+
+#if DYNAMIC_WIND_EXTERNAL_VOLUME_CULL
+	const float3 InstanceExtentWS = mul(InstanceData.LocalBoundsExtent, abs((float3x3)InstanceData.LocalToWorld.M));
+
+	for (uint ExternalIndex = 0u; ExternalIndex < NumExternalVolumes; ++ExternalIndex)
+	{
+		if (DynamicWindBoxTouchesExternalVolume(
+				ExternalPackedOccupancy, ExternalLevelInfo, ExternalIndex * DYNAMIC_WIND_OCCUPANCY_MAX_LEVELS,
+				ExternalWorldToVolumeUV[ExternalIndex], InstanceCenterWS, InstanceExtentWS,
+				ExternalResolution[ExternalIndex].xyz, ExternalResolution[ExternalIndex].w,
+				ExternalVolumeRefineInfo[ExternalIndex].x, ExternalVolumeMaxBlocksToWalk))
+		{
+			bHit = true;
+			bCanPromote = true;
+			break;
+		}
+	}
+#endif
+
+	// Force pairing includes propagated history, while promotion covers only the current
+	// force or an active event. Track both independently in one traversal.
+	for (uint ForceIndex = 0; ForceIndex < NumForces; ++ForceIndex)
+	{
+		const FDynamicWindCullVolume CullVolume = CullVolumes[ForceIndex];
+		if (!bHit && DynamicWindInstanceOverlapsCapsule(
+				InstanceData, InstanceCenterWS, ConservativeRadius, LocalMin, LocalMax,
+				CullVolume.PairingStart, CullVolume.PairingEnd))
+		{
+			bHit = true;
+		}
+
+		if (!bCanPromote
+			&& CullVolume.PromotionStart.w >= 0.0f
+			&& DynamicWindInstanceOverlapsCapsule(
+				InstanceData, InstanceCenterWS, ConservativeRadius, LocalMin, LocalMax,
+				CullVolume.PromotionStart, CullVolume.PromotionEnd))
+		{
+			bCanPromote = true;
+		}
+
+		if (bHit && bCanPromote)
+		{
+			break;
+		}
+	}
+
+	// Push capsules have identical pairing and promotion volumes, so one overlap test
+	// establishes both. Skip them when another source already permits promotion.
+	if (!bCanPromote)
+	{
+		for (uint VolumeIndex = NumForces; VolumeIndex < NumCullVolumes; ++VolumeIndex)
+		{
+			const FDynamicWindCullVolume CullVolume = CullVolumes[VolumeIndex];
+			if (DynamicWindInstanceOverlapsCapsule(
+					InstanceData, InstanceCenterWS, ConservativeRadius, LocalMin, LocalMax,
+					CullVolume.PairingStart, CullVolume.PairingEnd))
+			{
+				bHit = true;
+				bCanPromote = true;
+				break;
+			}
+		}
+	}
+
+	if (!bHit)
+	{
+		return;
+	}
+
+
+	DYNAMIC_WIND_DEBUG_COUNT(DYNAMIC_WIND_DEBUG_VISIBLE);
+	if (bCanPromote)
+	{
+		DYNAMIC_WIND_DEBUG_COUNT(DYNAMIC_WIND_DEBUG_PROMOTABLE);
+	}
+
+	uint WriteIndex;
+	WaveInterlockedAddScalar_(DispatchCounters[DYNAMIC_WIND_COUNTER_VISIBLE_COUNT], 1u, WriteIndex);
+	if (WriteIndex >= MaxVisibleInstances)
+	{
+		DYNAMIC_WIND_DEBUG_COUNT(DYNAMIC_WIND_DEBUG_VISIBLE_OVERFLOW);
+	}
+
+	if (WriteIndex < MaxVisibleInstances)
+	{
+		FDynamicWindVisibleInstance Visible;
+		Visible.InstanceId = InstanceId;
+		Visible.bCanPromote = bCanPromote ? 1u : 0u;
+		OutVisibleInstances[WriteIndex] = Visible;
+	}
+}

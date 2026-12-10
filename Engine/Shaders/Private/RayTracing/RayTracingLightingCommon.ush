@@ -1,0 +1,478 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "RayTracingCommon.ush"
+#include "../DeferredLightingCommon.ush"
+#include "../PathTracing/Utilities/PathTracingRandomSequence.ush" 
+#include "../LightShaderParameters.ush"
+#include "RayTracingLightSampling.ush"
+#if !RT_SIMPLIFIED_MATERIAL_PAYLOAD
+#include "RayTracingSkyLightEvaluation.ush"
+#endif
+#include "../LightGridCommon.ush"
+#include "../LightCulling.ush"
+#include "/Engine/Shared/LightDefinitions.h"
+#include "/Engine/Shared/RayTracingTypes.h"
+
+#if SUBSTRATE_ENABLED
+	#include "../Substrate/SubstrateDeferredLighting.ush"
+#endif
+
+#if LUMEN_HARDWARE_RAYTRACING
+	#include "../Lumen/LumenDiffuseColorBoost.ush"
+#endif
+
+#ifndef ENABLE_FAR_FIELD_TRACING
+#define ENABLE_FAR_FIELD_TRACING 0
+#endif // ENABLE_FAR_FIELD_TRACING
+
+float3 GenerateReflectedRayDirection(
+	float3 IncidentDirection,
+	float3 WorldNormal,
+	float Roughness,
+	float2 RandSample
+)
+{
+	float3 RayDirection;
+	if (Roughness < 0.001) //ReflectionSmoothClamp)
+	{
+		RayDirection = reflect(IncidentDirection, WorldNormal);
+	}
+	else
+	{
+		float3 N = WorldNormal;
+		float3 V = -IncidentDirection;
+		float2 E = RandSample;
+
+		float3x3 TangentBasis = GetTangentBasis(N);
+		float3 TangentV = mul(TangentBasis, V);
+
+		float NoV = saturate(dot(V, WorldNormal));
+
+		float4 Sample = ImportanceSampleVisibleGGX(E, Pow2(Roughness), TangentV);
+
+		float3 H = mul(Sample.xyz, TangentBasis);
+		float3 L = 2 * dot(V, H) * H - V;
+
+		RayDirection = L;
+	}
+
+	return RayDirection;
+}
+
+#if !RT_SIMPLIFIED_MATERIAL_PAYLOAD
+
+float3 ComputeIndirectLighting(
+	in float3 TranslatedWorldPosition,
+	in float3 ViewDirection,
+	in RaytracingAccelerationStructure TLAS,
+	in uint2 PixelCoord,
+	in FPackedMaterialClosestHitPayload Payload,
+	in bool bRayTraceSkyLightContribution,
+	in bool bEnableSkyLightContribution,
+	in bool bDecoupleSampleGeneration)
+#if SUBSTRATE_GBUFFER_FORMAT==1
+{
+	// SUBSTRATE_TODO
+	return 0;
+}
+#else
+{
+	float3 IndirectLighting = float3(0.0f, 0.0f, 0.0f);
+
+	float3 DiffuseColor = Payload.GetDiffuseColor();
+	if (Payload.GetShadingModelID() == SHADINGMODELID_CLOTH)
+	{
+		float4 CustomData = Payload.GetCustomData();
+		DiffuseColor += DecodeSubsurfaceColor(CustomData.rgb) * CustomData.a;
+	}
+
+#if ALLOW_STATIC_LIGHTING
+	IndirectLighting += DiffuseColor * Payload.GetIndirectIrradiance();
+#else
+	if (bEnableSkyLightContribution)
+	{
+		IndirectLighting += DiffuseColor * GetSkySHDiffuse(Payload.GetWorldNormal()) * View.SkyLightColor.rgb;
+	}
+#endif
+
+	// Ray traced sky light contribution
+	if (bRayTraceSkyLightContribution)
+	{
+		FGBufferData GBufferData = GetGBufferDataFromPayload(Payload);
+
+		// Evaluate the Sky Light at the surface point
+		const bool bGBufferSampleOrigin = false;
+		const float DeviceZ = 0.0f; // No camera related depth needed since sample is not from g-buffer
+		float3 ExitantRadiance;
+		float3 DiffuseExitantRadiance;
+		float AmbientOcclusion;
+		float HitDistance;
+
+		SkyLightEvaluate(
+			PixelCoord,
+			SkyLight.SamplesPerPixel,
+			TranslatedWorldPosition,
+			GBufferData.WorldNormal,
+			ViewDirection,
+			GBufferData,
+			TLAS,
+			bGBufferSampleOrigin,
+			DeviceZ,
+			bDecoupleSampleGeneration,
+			ExitantRadiance,
+			DiffuseExitantRadiance,
+			AmbientOcclusion,
+			HitDistance);
+
+		// Add the diffuse exitant radiance to the contribution
+		IndirectLighting += DiffuseExitantRadiance;
+	}
+
+	return IndirectLighting;
+}
+#endif
+
+bool HasBackfaceDiffuse(FPackedMaterialClosestHitPayload Payload)
+{
+	#if SUBSTRATE_GBUFFER_FORMAT==1
+	{
+		#if SUBSTRATE_MATERIALCONTAINER_IS_VIEWRESOURCE == 0
+		FSubstrateAddressing SubstrateAddressing = GetSubstratePixelDataByteOffset(0,0,0);
+		FSubstratePixelHeader SubstratePixelHeader = UnpackSubstrateHeaderIn(Payload.SubstrateData, SubstrateAddressing, Payload.SubstrateData);
+		const uint BSDFType = SubstratePixelHeader.SubstrateGetBSDFType();
+		return BSDFType == SUBSTRATE_BSDF_TYPE_SLAB && SubstratePixelHeader.HasSubsurface();
+		#else
+		return false;
+		#endif
+	}
+	#else
+	{
+		const uint ShadingModelID = Payload.GetShadingModelID();
+		return ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE 
+			|| ShadingModelID == SHADINGMODELID_SUBSURFACE;
+	}
+	#endif
+}
+
+float3 ComputeDirectLighting(
+	FDeferredLightData LightData,
+	float3 TranslatedWorldPosition,
+	float3 ViewDirection,
+	FRayCone RayCone,
+	RaytracingAccelerationStructure TLAS,
+	RaytracingAccelerationStructure FarFieldTLAS,
+	inout FPackedMaterialClosestHitPayload Payload,
+	inout FRandomSequence RandSequence,
+	uint ShadowsType,
+	uint ShadowsTranslucencyType,
+	float ShadowMaxNormalBias,
+	float MaxTraceDistance)
+{
+	float3 DirectLighting = float3(0, 0, 0);
+
+	if (!PassesLightGridEnergyCull(LightData, TranslatedWorldPosition, ForwardLightStruct.LightCullingMinSampleWeightEstimate))
+	{
+		return DirectLighting;
+	}
+
+	float3 ShadowRayDirection;
+	// ToLight should not be normalized because its length is used to compute the shadow ray TMax
+	float3 ToLight = LightData.TranslatedWorldPosition - TranslatedWorldPosition;
+	float LightMask = 1.0;
+
+	if (LightData.bRadialLight)
+	{
+		LightMask = GetLocalLightAttenuation(TranslatedWorldPosition, LightData, ToLight, ShadowRayDirection);
+	}
+	else
+	{
+		ShadowRayDirection = LightData.Direction;
+		ToLight = LightData.Direction * MaxTraceDistance;
+	}
+
+	const bool bHasBackfaceDiffuse = HasBackfaceDiffuse(Payload);
+	const bool bBackFace = dot(Payload.GetWorldNormal(), normalize(ToLight)) <= 0;
+
+	// We can skip the light sample pointing backwards if we don't need to compute backface diffuse (e.g. SHADINGMODELID_TWOSIDED_FOLIAGE)
+	if (LightMask > 0.0
+		&& (!bBackFace || bHasBackfaceDiffuse))
+	{
+		float ShadowRayLength = 0.0;
+		if (ShadowsType == RAY_TRACING_SHADOWS_TYPE_SOFT)
+		{
+			FShadowRay ShadowRay = SampleAreaLightDirection(
+				LightData,
+				TranslatedWorldPosition,
+				RandSequence.Get2D());
+
+			ShadowRayDirection = ShadowRay.Direction;
+			ShadowRayLength = ShadowRay.Distance;
+		}
+		else
+		{
+			// hard shadow or no shadow -- just trace toward light center
+			ShadowRayLength = length(ToLight);
+		}
+
+		bool bCastShadows = LightData.bCastShadows && ShadowRayLength > 0.0 && ShadowsType != RAY_TRACING_SHADOWS_TYPE_OFF;
+
+		FRayDesc ShadowRay;
+		ShadowRay.Origin = TranslatedWorldPosition;
+		ShadowRay.Direction = ShadowRayDirection;
+		ShadowRay.TMin = 1e-4f;
+		ShadowRay.TMax = ShadowRayLength;
+
+		// Always bias towards the light
+		ApplyPositionBias(ShadowRay, bBackFace ? -Payload.GetWorldNormal() : Payload.GetWorldNormal(), ShadowMaxNormalBias);
+
+		uint RayFlags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH	// Terminate immediately after detecting a hit
+						| (ShadowsTranslucencyType == RAY_TRACING_SHADOWS_TRANSLUCENCY_TYPE_OPAQUE ? RAY_FLAG_FORCE_OPAQUE : 0) // Optionally skip Any Hit Shader
+						| RAY_FLAG_SKIP_CLOSEST_HIT_SHADER;			// Skip Closest Hit shader, only run Any Hit shader
+		const uint TranslucencyMask = (ShadowsTranslucencyType == RAY_TRACING_SHADOWS_TRANSLUCENCY_TYPE_FRACTIONAL_VISIBILITY ? RAY_TRACING_MASK_NON_OPAQUE_SHADOW : 0);
+		const uint InstanceInclusionMask = RAY_TRACING_MASK_SHADOW | TranslucencyMask;
+
+	#if !ENABLE_TWO_SIDED_GEOMETRY
+		RayFlags |= RAY_FLAG_CULL_FRONT_FACING_TRIANGLES;
+	#endif // !ENABLE_TWO_SIDED_GEOMETRY
+
+		bool bLightVisible = true;
+		float3 TransmittancePreCoverage = float3(1.0, 1.0, 1.0);
+
+	#if ENABLE_FAR_FIELD_TRACING
+		if (bCastShadows)
+		{
+			// Rebase origin for far-field rays
+			FRayDesc FarFieldShadowRay = ShadowRay;
+
+			FPackedMaterialClosestHitPayload ShadowRayPayload = (FPackedMaterialClosestHitPayload)0;
+			ShadowRayPayload.SetShadowRay();
+			ShadowRayPayload.SetMinimalPayloadMode();
+			ShadowRayPayload.SetShadowVisibility(1.0);
+			ShadowRayPayload.HitT = 0.0;
+
+			TraceRay(FarFieldTLAS, RayFlags, InstanceInclusionMask, RAY_TRACING_SHADER_SLOT_SHADOW, RAY_TRACING_NUM_SHADER_SLOTS, RAY_TRACING_MISS_SHADER_SLOT_DEFAULT, FarFieldShadowRay.GetNativeDesc(), ShadowRayPayload);
+
+			bLightVisible = !ShadowRayPayload.IsHit();
+		}
+	#endif // ENABLE_FAR_FIELD_TRACING
+
+		if (bCastShadows && bLightVisible)
+		{
+			FPackedMaterialClosestHitPayload ShadowRayPayload = (FPackedMaterialClosestHitPayload)0;
+			ShadowRayPayload.SetShadowRay();
+			ShadowRayPayload.SetMinimalPayloadMode();
+			ShadowRayPayload.SetShadowVisibility(1.0);
+			ShadowRayPayload.HitT = 0.0;
+
+			TraceRay(TLAS, RayFlags, InstanceInclusionMask, RAY_TRACING_SHADER_SLOT_SHADOW, RAY_TRACING_NUM_SHADER_SLOTS, RAY_TRACING_MISS_SHADER_SLOT_DEFAULT, ShadowRay.GetNativeDesc(), ShadowRayPayload);
+
+			bLightVisible = !ShadowRayPayload.IsHit();
+			TransmittancePreCoverage = ShadowRayPayload.GetShadowVisibility();
+		}
+
+		if (bLightVisible)
+		{
+			const float3 CameraVector = ViewDirection;
+			float LightProfileMultiplier = ComputeLightProfileMultiplier(TranslatedWorldPosition, LightData.TranslatedWorldPosition, -LightData.Direction, LightData.Tangent, LightData.IESAtlasIndex);
+			float4 LightAttenuation = 1.0f;
+			const float Dither = 0.5f;
+			const uint2 SVPos = uint2(0, 0);
+
+			// LWC_TODO - lighting wants translated world space
+		#if SUBSTRATE_GBUFFER_FORMAT==1
+			float3 LightContribution = 0;
+
+		#if SUBSTRATE_MATERIALCONTAINER_IS_VIEWRESOURCE == 0
+			FSubstrateAddressing SubstrateAddressing = GetSubstratePixelDataByteOffset(0,0,0);
+			FSubstratePixelHeader SubstratePixelHeader = UnpackSubstrateHeaderIn(Payload.SubstrateData, SubstrateAddressing, Payload.SubstrateData);
+
+			FSubstrateShadowTermInputParameters SubstrateShadowTermInputParameters	= GetInitialisedSubstrateShadowTermInputParameters();
+			SubstrateShadowTermInputParameters.bEvaluateShadowTerm					= true;
+			SubstrateShadowTermInputParameters.SceneDepth							= 1.0f; // Do not use depth
+			SubstrateShadowTermInputParameters.PrecomputedShadowFactors				= 1.0f; // Do not use precomputed factors
+			SubstrateShadowTermInputParameters.TranslatedWorldPosition				= TranslatedWorldPosition;
+			SubstrateShadowTermInputParameters.LightAttenuation						= LightAttenuation;
+			SubstrateShadowTermInputParameters.Dither								= Dither;
+
+			// RayTracing + Lighting + Substrate is too expensive (as in uses too many registers) to be supported on some platforms
+			FSubstrateDeferredLighting Lighting = SubstrateDeferredLighting(
+				LightData,
+				ViewDirection,
+				ShadowRayDirection,
+				ToLight,
+				LightMask,
+				SubstrateShadowTermInputParameters,
+				Payload.SubstrateData,
+				SubstrateAddressing,
+				SubstratePixelHeader);
+			LightContribution = Lighting.SceneColor.xyz;
+		#endif // SUBSTRATE_MATERIALCONTAINER_IS_VIEWRESOURCE == 0
+		#else
+			// LWC_TODO - lighting wants translated world space
+			float SurfaceShadow = 1.0f;
+			FGBufferData GBufferData = GetGBufferDataFromPayload(Payload);
+			#if LUMEN_HARDWARE_RAYTRACING
+			if (Payload.IsIndirectLightingRay())
+			{
+				GBufferData.DiffuseColor = ApplyDiffuseColorBoost(GBufferData.DiffuseColor, LumenHardwareRayTracingUniformBuffer.DiffuseColorBoost);
+			}
+			#endif
+			float3 LightContribution = GetDynamicLighting(TranslatedWorldPosition, CameraVector, GBufferData, 1.0f, LightData, LightAttenuation, Dither, SVPos, SurfaceShadow).xyz;
+		#endif // SUBSTRATE_GBUFFER_FORMAT==1
+
+			DirectLighting = LightContribution * LightProfileMultiplier;
+			DirectLighting *= SmoothFalloffMask(Luminance(DirectLighting) * View.PreExposure, ForwardLightStruct.LightCullingMinSampleWeight);
+			DirectLighting *= TransmittancePreCoverage;
+		}
+	}
+
+	return DirectLighting;
+}
+
+void ComputeBottomLayerMaterialProperties(FRayDesc Ray, inout FMaterialClosestHitPayload Payload)
+{
+	// #dxr_todo: Remove me
+}
+
+void AccumulateResults(
+	inout FPackedMaterialClosestHitPayload Payload,
+	in float3 TranslatedWorldPosition,
+	in float3 ViewDirection,
+	in RaytracingAccelerationStructure TLAS,
+	in RaytracingAccelerationStructure FarFieldTLAS,
+	inout FRandomSequence RandSequence,
+	in uint2 PixelCoord,
+	in float ShadowMaxNormalBias,
+	float MaxTraceDistance,
+	in uint ShadowsType,
+	in uint ShadowsTranslucencyType,
+	in uint ShouldDoDirectLighting,
+	in uint ShouldDoEmissiveAndIndirectLighting,
+	in bool bRayTraceSkyLightContribution,
+	in bool bEnableSkyLightContribution,
+	in bool bDecoupleSampleGeneration,
+	inout FRayCone RayCone,
+	inout float3 Radiance)
+{
+	if (Payload.IsMiss())
+	{
+		return;
+	}
+
+	float3 DirectLighting = 0;
+
+	if (ShouldDoDirectLighting && Payload.IsValid())
+	{
+		FCulledWorldLightList CullData = GetCulledWorldLightList(TranslatedWorldPosition);
+
+		// Local lights
+		for (uint GridLightIndex = 0; GridLightIndex < CullData.NumLights; ++GridLightIndex)
+		{
+			const uint LightIndex = CullData.GetForwardLightIndex(GridLightIndex);
+			const FDeferredLightData LightData = GetRayTracedLightData(LightIndex, /*bApplyIndirectLightScale*/ Payload.IsIndirectLightingRay());
+
+			DirectLighting += ComputeDirectLighting(LightData, TranslatedWorldPosition, ViewDirection, RayCone, TLAS, FarFieldTLAS, Payload, RandSequence, ShadowsType, ShadowsTranslucencyType, ShadowMaxNormalBias, MaxTraceDistance);
+		}
+
+		// Directional lights
+		for (uint DirectionalLightIndex = 0; DirectionalLightIndex < ForwardLightStruct.NumDirectionalLights; ++DirectionalLightIndex)
+		{
+			const uint LightIndex = ForwardLightStruct.DirectionalLightIndices[DirectionalLightIndex];
+			const FDeferredLightData LightData = GetRayTracedDirectionalLightData(LightIndex, /*bApplyIndirectLightScale*/ Payload.IsIndirectLightingRay());
+
+			DirectLighting += ComputeDirectLighting(LightData, TranslatedWorldPosition, ViewDirection, RayCone, TLAS, FarFieldTLAS, Payload, RandSequence, ShadowsType, ShadowsTranslucencyType, ShadowMaxNormalBias, MaxTraceDistance);
+		}
+	}
+
+	// Transform NaNs to black, transform negative colors to black.
+	DirectLighting = -min(-DirectLighting, float3(0, 0, 0));
+	Radiance += DirectLighting;
+
+	if (ShouldDoEmissiveAndIndirectLighting)
+	{
+		// Emissive & indirect contribution
+		Radiance += Payload.GetRadiance() * Payload.GetOpacity();
+
+		// Indirect contribution
+		const float3 IndirectLighting = ComputeIndirectLighting(
+			TranslatedWorldPosition,
+			ViewDirection,
+			TLAS,
+			PixelCoord,
+			Payload,
+			bRayTraceSkyLightContribution,
+			bEnableSkyLightContribution,
+			bDecoupleSampleGeneration);
+
+		Radiance += IndirectLighting;
+	}
+}
+
+FMaterialClosestHitPayload TraceRayAndAccumulateResults(
+	in FRayDesc Ray,
+	in RaytracingAccelerationStructure TLAS,
+	in RaytracingAccelerationStructure FarFieldTLAS,
+	in uint RayFlags,
+	in uint InstanceInclusionMask,
+	inout FRandomSequence RandSequence,
+	in uint2 PixelCoord,
+	in float ShadowMaxNormalBias,
+	float MaxTraceDistance,
+	in uint ShadowsType,
+	in uint ShadowsTranslucencyType,
+	in uint ShouldDoDirectLighting,
+	in uint ShouldDoEmissiveAndIndirectLighting,
+	in bool bRayTraceSkyLightContribution,
+	in bool bDecoupleSampleGeneration,
+	in bool bIsCameraRay,
+	inout FRayCone RayCone,
+	in bool bEnableSkyLightContribution,
+	inout float3 Radiance)
+{
+	if (bRayTraceSkyLightContribution)
+	{
+		// Disable precomputed indirect lighting in hit shaders when ray tracing the sky light contribution, so the sky light is not counted twice
+		bEnableSkyLightContribution = false;
+	}
+
+	FPackedMaterialClosestHitPayload Payload = (FPackedMaterialClosestHitPayload)0;
+	TraceMaterialRayPacked(
+		Payload,
+		TLAS,
+		RayFlags,
+		InstanceInclusionMask,
+		Ray,
+		RayCone,
+		bEnableSkyLightContribution,
+		bIsCameraRay);
+
+	float3 TranslatedWorldPosition = Ray.Origin + Ray.Direction * Payload.HitT;
+	float3 ViewDirection = Ray.Direction;
+
+	AccumulateResults(
+		Payload,
+		TranslatedWorldPosition,
+		ViewDirection,
+		TLAS,
+		FarFieldTLAS,
+		RandSequence,
+		PixelCoord,
+		ShadowMaxNormalBias,
+		MaxTraceDistance,
+		ShadowsType,
+		ShadowsTranslucencyType,
+		ShouldDoDirectLighting,
+		ShouldDoEmissiveAndIndirectLighting,
+		bRayTraceSkyLightContribution,
+		bEnableSkyLightContribution,
+		bDecoupleSampleGeneration,
+		RayCone,
+		Radiance);
+
+	return UnpackRayTracingPayload(Payload, Ray);
+}
+
+#endif // !RT_SIMPLIFIED_MATERIAL_PAYLOAD

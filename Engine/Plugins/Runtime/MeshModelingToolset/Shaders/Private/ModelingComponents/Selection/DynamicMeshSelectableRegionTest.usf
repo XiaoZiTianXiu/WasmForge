@@ -1,0 +1,277 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef THREAD_GROUP_SIZE
+#define THREAD_GROUP_SIZE 1
+#endif
+
+#include "DynamicMeshSelectionTriangleVisibility.ush"
+#include "DynamicMeshSelectableOcclusion.ush"
+#include "DynamicMeshSelectableLine.ush"
+#include "DynamicMeshSelectionRegion.ush"
+
+uint NumPoints;
+uint NumSelectables;
+uint bIncludeOccluded;
+
+float LineWidthPixels;
+uint bSelectableIndexIsLineIndex;
+
+float4x4 LocalToClip;
+float2 ViewSize;
+uint bSelectableFaceIndexIsTriangleIndex;
+
+uint bUseFrontFacingPointMask;
+uint bUseFrontFacingLineMask;
+uint bUseFrontFacingFaceMask;
+
+Buffer<float> VertexPositionPerPoint;
+Buffer<uint> SelectableEdgePerLine;
+Buffer<uint> SelectableFacePerTriangle;
+
+StructuredBuffer<uint> FrontFacingPointMask;
+StructuredBuffer<uint> FrontFacingLineMask;
+StructuredBuffer<uint> FrontFacingFaceMask;
+
+Texture2D<uint> VisibilityTriangleIndex;
+
+static const int OccluderSearchRadius = 1;
+static const uint MaxOccluderCandidates = 9u;
+
+float3 LoadPointPosition(uint InPointIndex)
+{
+	const uint Offset = InPointIndex * 3u;
+	return float3(VertexPositionPerPoint[Offset], VertexPositionPerPoint[Offset + 1u], VertexPositionPerPoint[Offset + 2u]);
+}
+
+bool IsPointOccluded(float3 InPosition, float2 InPixelPosition, int2 InCenterPosition)
+{
+	uint TestedTriangles[MaxOccluderCandidates];
+	uint NumTestedTriangles = 0u;
+
+	for (int OffsetY = -OccluderSearchRadius; OffsetY <= OccluderSearchRadius; ++OffsetY)
+	{
+		for (int OffsetX = -OccluderSearchRadius; OffsetX <= OccluderSearchRadius; ++OffsetX)
+		{
+			const int2 SamplePosition = InCenterPosition + int2(OffsetX, OffsetY);
+			if (any(SamplePosition < 0) || any(SamplePosition >= int2(Occlusion_ViewSize)))
+			{
+				continue;
+			}
+
+			const uint TriangleIndex = UnpackTriangleIndex(VisibilityTriangleIndex.Load(int3(SamplePosition, 0)));
+			if (TriangleIndex == NoTriangle)
+			{
+				continue;
+			}
+
+			bool bTested = false;
+			for (uint TestedIndex = 0u; TestedIndex < NumTestedTriangles; ++TestedIndex)
+			{
+				bTested = bTested || TestedTriangles[TestedIndex] == TriangleIndex;
+			}
+			if (bTested)
+			{
+				continue;
+			}
+			TestedTriangles[NumTestedTriangles++] = TriangleIndex;
+
+			if (IsOccludedByTriangle(TriangleIndex, InPosition, InPixelPosition))
+			{
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SelectableVertexRegionTestCS(uint3 InDispatchThreadId : SV_DispatchThreadID)
+{
+	const uint PointIndex = InDispatchThreadId.x;
+	if (PointIndex >= NumPoints)
+	{
+		return;
+	}
+
+	const uint SelectableIndex = PointIndex;
+	if (SelectableIndex >= NumSelectables)
+	{
+		return;
+	}
+
+	if (!IsFrontFacing(bUseFrontFacingPointMask, FrontFacingPointMask, SelectableIndex))
+	{
+		return;
+	}
+
+	const float3 Position = LoadPointPosition(PointIndex);
+	float2 PixelPosition;
+	if (!TryProjectToViewPixelPosition(Position, PixelPosition))
+	{
+		return;
+	}
+
+	const int2 CenterPosition = int2(floor(PixelPosition));
+	if (!IsRegionCovered(CenterPosition))
+	{
+		return;
+	}
+
+	if (bIncludeOccluded != 0u || !IsPointOccluded(Position, PixelPosition, CenterPosition))
+	{
+		MarkSelectableHitAtPosition(SelectableIndex, PixelPosition);
+	}
+}
+
+struct FSelectableEdgeRegionTestVertexShaderInput
+{
+	uint InstancedQuadVertexIndex : SV_VertexID;
+	uint LineIndex : SV_InstanceID;
+	float3 LineStartPosition : ATTRIBUTE0;
+	float3 LineEndPosition : ATTRIBUTE1;
+};
+
+struct FSelectableEdgeRegionTestInterpolants
+{
+	float4 Position : SV_POSITION;
+	nointerpolation uint LineIndex : TEXCOORD0;
+	nointerpolation float4 LineStartAndEndPixels : TEXCOORD1;
+	nointerpolation float3 LineStartLocalPosition : TEXCOORD2;
+	nointerpolation float3 LineEndLocalPosition : TEXCOORD3;
+	nointerpolation float2 LineStartAndEndClipW : TEXCOORD4;
+};
+
+void SelectableEdgeRegionTestVS(FSelectableEdgeRegionTestVertexShaderInput In, out FSelectableEdgeRegionTestInterpolants Out)
+{
+	Out = (FSelectableEdgeRegionTestInterpolants)0;
+	Out.LineIndex = In.LineIndex;
+
+	FLineQuadVertex QuadVertex;
+	if (!TryExpandLineQuadVertex(
+		In.InstancedQuadVertexIndex, In.LineStartPosition, In.LineEndPosition, Occlusion_LocalToClip, Occlusion_ViewSize, LineWidthPixels,
+		QuadVertex))
+	{
+		Out.Position = CulledClipPosition;
+		return;
+	}
+
+	Out.Position = QuadVertex.Position;
+	Out.LineStartAndEndPixels = QuadVertex.LineStartAndEndPixels;
+	Out.LineStartLocalPosition = QuadVertex.LineStartLocalPosition;
+	Out.LineEndLocalPosition = QuadVertex.LineEndLocalPosition;
+	Out.LineStartAndEndClipW = QuadVertex.LineStartAndEndClipW;
+}
+
+void SelectableEdgeRegionTestPS(FSelectableEdgeRegionTestInterpolants In, out float4 OutColor : SV_Target0)
+{
+	OutColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+	if (!IsRegionCovered(int2(In.Position.xy)))
+	{
+		return;
+	}
+
+	if (!IsFrontFacing(bUseFrontFacingLineMask, FrontFacingLineMask, In.LineIndex))
+	{
+		return;
+	}
+
+	const FLineFragment Fragment = EvaluateLineFragment(
+		In.Position.xy, In.LineStartAndEndPixels, In.LineStartAndEndClipW, In.LineStartLocalPosition, In.LineEndLocalPosition,
+		LineWidthPixels);
+	if (Fragment.Coverage <= 0.0f)
+	{
+		return;
+	}
+
+	const float2 NoJitterPixels = float2(0.0f, 0.0f);
+	if (bIncludeOccluded == 0u
+		&& IsLineFragmentOccluded(
+			Fragment.LinePixelPosition, Fragment.LineLocalPosition, Occlusion_ViewSize, NoJitterPixels, VisibilityTriangleIndex))
+	{
+		return;
+	}
+
+	const uint SelectableIndex = bSelectableIndexIsLineIndex != 0u ? In.LineIndex : SelectableEdgePerLine[In.LineIndex];
+	if (SelectableIndex < NumSelectables)
+	{
+		MarkSelectableHitAtPosition(SelectableIndex, Fragment.LinePixelPosition);
+	}
+}
+
+static const float TriangleCenterHalfSizePixels = 0.5f;
+
+struct FSelectableFaceRegionTestTriangleVertexShaderInput
+{
+	uint TriangleCornerVertexIndex : SV_VertexID;
+	float3 TriangleCornerPosition : ATTRIBUTE0;
+};
+
+struct FSelectableFaceRegionTestTriangleCenterVertexShaderInput
+{
+	uint InstancedQuadVertexIndex : SV_VertexID;
+	uint TriangleIndex : SV_InstanceID;
+	float3 TriangleCornerPositionA : ATTRIBUTE0;
+	float3 TriangleCornerPositionB : ATTRIBUTE1;
+	float3 TriangleCornerPositionC : ATTRIBUTE2;
+};
+
+struct FSelectableFaceRegionTestInterpolants
+{
+	float4 Position : SV_POSITION;
+	nointerpolation uint TriangleIndex : TEXCOORD0;
+};
+
+void SelectableFaceRegionTestTriangleVS(FSelectableFaceRegionTestTriangleVertexShaderInput In, out FSelectableFaceRegionTestInterpolants Out)
+{
+	Out.TriangleIndex = In.TriangleCornerVertexIndex / 3u;
+	Out.Position = mul(float4(In.TriangleCornerPosition, 1.0f), LocalToClip);
+}
+
+void SelectableFaceRegionTestTriangleCenterVS(
+	FSelectableFaceRegionTestTriangleCenterVertexShaderInput In, out FSelectableFaceRegionTestInterpolants Out)
+{
+	Out = (FSelectableFaceRegionTestInterpolants)0;
+	Out.TriangleIndex = In.TriangleIndex;
+
+	const float3 CenterPosition = (In.TriangleCornerPositionA + In.TriangleCornerPositionB + In.TriangleCornerPositionC) / 3.0f;
+	const float4 CenterClip = mul(float4(CenterPosition, 1.0f), LocalToClip);
+	if (CenterClip.w - CenterClip.z < 0.0f)
+	{
+		Out.Position = CulledClipPosition;
+		return;
+	}
+
+	const float2 CornerSign = float2(
+		(In.InstancedQuadVertexIndex & 2u) != 0u ? 1.0f : -1.0f,
+		(In.InstancedQuadVertexIndex & 1u) != 0u ? 1.0f : -1.0f);
+	Out.Position = CenterClip;
+	Out.Position.xy += CornerSign * TriangleCenterHalfSizePixels * float2(2.0f, -2.0f) / ViewSize * CenterClip.w;
+}
+
+void SelectableFaceRegionTestPS(FSelectableFaceRegionTestInterpolants In, out float4 OutColor : SV_Target0)
+{
+	OutColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+	const int2 SamplePosition = int2(In.Position.xy);
+	if (!IsRegionCovered(SamplePosition))
+	{
+		return;
+	}
+
+	if (bIncludeOccluded == 0u
+		&& UnpackTriangleIndex(VisibilityTriangleIndex.Load(int3(SamplePosition, 0))) != In.TriangleIndex)
+	{
+		return;
+	}
+
+	const uint SelectableIndex = bSelectableFaceIndexIsTriangleIndex != 0u ? In.TriangleIndex : SelectableFacePerTriangle[In.TriangleIndex];
+	if (SelectableIndex < NumSelectables && IsFrontFacing(bUseFrontFacingFaceMask, FrontFacingFaceMask, SelectableIndex))
+	{
+		MarkSelectableHitAtPixel(SelectableIndex, SamplePosition);
+	}
+}

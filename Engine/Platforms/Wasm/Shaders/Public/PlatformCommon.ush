@@ -1,0 +1,34 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+// Common shader code for SF_WEBGPU_ES3_1 (HLSL -> DXC SPIR-V -> Tint WGSL).
+// Platform.ush includes this file through OVERRIDE_PLATFORMCOMMON_USH, which ShaderFormatWGSL defines.
+
+#pragma once
+
+// Update this GUID to invalidate shader recompilation for only WebGPU shaders
+#pragma message("UESHADERMETADATA_VERSION 5B7B8E0E-3A0C-4E43-9E39-7D4E2B1A61C1")
+
+// WGSL has no 64-bit integers, no wave intrinsics, no subpass inputs and no rasterizer-ordered views
+// COMPILER_SUPPORTS_ULONG_TYPES stays undefined: Platform.ush tests it with #ifndef and then emulates UlongType as uint2
+// (defined as 0 it skipped that fallback, and the 64-bit vis-buffer permutations of HZBBuildCS failed in DXC)
+#define COMPILER_SUPPORTS_UINT64_IMAGE_ATOMICS 0
+#define COMPILER_SUPPORTS_WAVE_SIZE 0
+
+// WGSL has no NaN or infinity tests and Tint rejects SPIR-V's OpIsNan/OpIsInf, so both tiers test the bits instead.
+// Neither tier enables 16-bit types (half is float), so every argument is a 32-bit float. Overloaded functions rather than
+// expressions on the argument: integer and min-precision arguments convert to float first, as they do for the intrinsics.
+bool  WebGPUIsNan(float X)  { return (asuint(X) & 0x7fffffffu) > 0x7f800000u; }
+bool2 WebGPUIsNan(float2 X) { return (asuint(X) & 0x7fffffffu) > 0x7f800000u; }
+bool3 WebGPUIsNan(float3 X) { return (asuint(X) & 0x7fffffffu) > 0x7f800000u; }
+bool4 WebGPUIsNan(float4 X) { return (asuint(X) & 0x7fffffffu) > 0x7f800000u; }
+bool  WebGPUIsInf(float X)  { return (asuint(X) & 0x7fffffffu) == 0x7f800000u; }
+bool2 WebGPUIsInf(float2 X) { return (asuint(X) & 0x7fffffffu) == 0x7f800000u; }
+bool3 WebGPUIsInf(float3 X) { return (asuint(X) & 0x7fffffffu) == 0x7f800000u; }
+bool4 WebGPUIsInf(float4 X) { return (asuint(X) & 0x7fffffffu) == 0x7f800000u; }
+bool  WebGPUIsFinite(float X)  { return (asuint(X) & 0x7f800000u) != 0x7f800000u; }
+bool2 WebGPUIsFinite(float2 X) { return (asuint(X) & 0x7f800000u) != 0x7f800000u; }
+bool3 WebGPUIsFinite(float3 X) { return (asuint(X) & 0x7f800000u) != 0x7f800000u; }
+bool4 WebGPUIsFinite(float4 X) { return (asuint(X) & 0x7f800000u) != 0x7f800000u; }
+#define isnan(x) WebGPUIsNan(x)
+#define isinf(x) WebGPUIsInf(x)
+#define isfinite(x) WebGPUIsFinite(x)

@@ -1,0 +1,363 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Output/VCamOutputRemoteSession.h"
+
+#include "Engine/GameInstance.h"
+#include "Engine/GameEngine.h"
+#include "Channels/RemoteSessionImageChannel.h"
+#include "Channels/RemoteSessionInputChannel.h"
+#include "GameFramework/PlayerController.h"
+#include "Modules/ModuleManager.h"
+#include "Slate/SceneViewport.h"
+#include "Widgets/SVirtualWindow.h"
+#include "UObject/SoftObjectPath.h"
+#include "ViewportWidgetOverlay.h"
+
+#if WITH_EDITOR
+#include "LevelEditor.h"
+#include "LevelEditorViewport.h"
+#include "SLevelViewport.h"
+#include "SceneView.h"
+#else
+#include "RemoteSession.h"
+#include "UObject/Package.h"
+#endif
+
+namespace UE::VCamOutputRemoteSession
+{
+	static const FSoftClassPath EmptyUMGSoftClassPath(TEXT("/VCamCore/Assets/VCam_EmptyVisibleUMG.VCam_EmptyVisibleUMG_C"));
+}
+
+UVCamOutputRemoteSession::UVCamOutputRemoteSession()
+{
+	DisplayType = EViewportWidgetOverlay_DisplayType::PostProcessSceneViewExtension;
+}
+
+void UVCamOutputRemoteSession::Initialize()
+{
+	if (!IsInitialized() && (MediaOutput == nullptr))
+	{
+		MediaOutput = NewObject<URemoteSessionMediaOutput>(GetTransientPackage(), URemoteSessionMediaOutput::StaticClass());
+	}
+
+	Super::Initialize();
+}
+
+void UVCamOutputRemoteSession::Deinitialize()
+{
+	MediaOutput = nullptr;
+
+	Super::Deinitialize();
+}
+
+void UVCamOutputRemoteSession::OnActivate()
+{
+	// If we don't have a UMG assigned, we still need to create an empty 'dummy' UMG in order to properly route the input back from the RemoteSession device
+	if (!GetUMGClass())
+	{
+		bUsingDummyUMG = true;
+		SetUMGClass(UE::VCamOutputRemoteSession::EmptyUMGSoftClassPath.TryLoadClass<UUserWidget>());
+	}
+
+	CreateRemoteSession();
+	Super::OnActivate();
+}
+
+void UVCamOutputRemoteSession::OnDeactivate()
+{
+	DestroyRemoteSession();
+
+	Super::OnDeactivate();
+
+	if (bUsingDummyUMG)
+	{
+		SetUMGClass(nullptr);
+		bUsingDummyUMG = false;
+	}
+}
+
+void UVCamOutputRemoteSession::Tick(const float DeltaTime)
+{
+	if (IsActive() && RemoteSessionHost.IsValid())
+	{
+		RemoteSessionHost->Tick(DeltaTime);
+	}
+
+	Super::Tick(DeltaTime);
+}
+
+void UVCamOutputRemoteSession::CreateRemoteSession()
+{
+	if (!IsInitialized())
+	{
+		UE_LOGF(LogVCamOutputProvider, Warning, "CreateRemoteSession has been called, but has not been initialized yet");
+		return;
+	}
+
+	if (!RemoteSessionHost.IsValid())
+	{
+		if (IRemoteSessionModule* RemoteSession = FModuleManager::LoadModulePtr<IRemoteSessionModule>("RemoteSession"))
+		{
+			TArray<FRemoteSessionChannelInfo> SupportedChannels;
+			SupportedChannels.Emplace(FRemoteSessionInputChannel::StaticType(), ERemoteSessionChannelMode::Read);
+			SupportedChannels.Emplace(FRemoteSessionImageChannel::StaticType(), ERemoteSessionChannelMode::Write);
+
+			RemoteSessionHost = RemoteSession->CreateHost(MoveTemp(SupportedChannels), PortNumber);
+
+			if (RemoteSessionHost.IsValid())
+			{
+				RemoteSessionHost->RegisterChannelChangeDelegate(FOnRemoteSessionChannelChange::FDelegate::CreateUObject(this, &UVCamOutputRemoteSession::OnRemoteSessionChannelChange));
+				RemoteSessionHost->Tick(0.0f);
+			}
+			else
+			{
+				UE_LOGF(LogVCamOutputProvider, Error, "Unable to create a RemoteSession host on port %d. Check the port is not in use.", PortNumber);
+			}			
+		}
+	}
+	else
+	{
+		UE_LOGF(LogVCamOutputProvider, Warning, "CreateRemoteSession has been called, but there is already a valid RemoteSessionHost!");
+	}
+}
+
+void UVCamOutputRemoteSession::DestroyRemoteSession()
+{
+	if (RemoteSessionHost.IsValid())
+	{
+		TSharedPtr<FRemoteSessionInputChannel> InputChannel = RemoteSessionHost->GetChannel<FRemoteSessionInputChannel>();
+		if (InputChannel)
+		{
+			InputChannel->GetOnRouteTouchDownToWidgetFailedDelegate()->RemoveAll(this);
+		}
+
+		RemoteSessionHost->Close(TEXT("Camera Shutdown"));
+		RemoteSessionHost.Reset();
+		if (MediaCapture)
+		{
+			MediaCapture->StopCapture(true);
+			MediaCapture = nullptr;
+		}
+
+		// If everything is being shut down somehow, get out now
+		if (GEngine == nullptr)
+		{
+			return;
+		}
+
+#if WITH_EDITOR
+		for (const FWorldContext& Context : GEngine->GetWorldContexts())
+		{
+			if (Context.WorldType == EWorldType::Editor)
+			{
+				if (FLevelEditorViewportClient* LevelViewportClient = GetTargetLevelViewportClient())
+				{
+					LevelViewportClient->ViewFOV = LevelViewportClient->FOVAngle;
+					GEditor->RemovePerspectiveViewRotation(true, true, false);
+				}
+			}
+		}
+#endif
+	}
+}
+
+void UVCamOutputRemoteSession::OnRemoteSessionChannelChange(IRemoteSessionRole* Role, TWeakPtr<IRemoteSessionChannel> Channel, ERemoteSessionChannelChange Change)
+{
+	TSharedPtr<IRemoteSessionChannel> PinnedChannel = Channel.Pin();
+	if (PinnedChannel && Change == ERemoteSessionChannelChange::Created)
+	{
+        const FString PinnedChannelTypeString(PinnedChannel->GetType());
+        
+		if (PinnedChannelTypeString.Compare(FRemoteSessionImageChannel::StaticType()) == 0)
+		{
+			OnImageChannelCreated(Channel);
+		}
+        else if (PinnedChannelTypeString.Compare(FRemoteSessionInputChannel::StaticType()) == 0)
+		{
+			OnInputChannelCreated(Channel);
+		}
+	}
+}
+
+void UVCamOutputRemoteSession::OnImageChannelCreated(TWeakPtr<IRemoteSessionChannel> Instance)
+{
+	TSharedPtr<FRemoteSessionImageChannel> ImageChannel = StaticCastSharedPtr<FRemoteSessionImageChannel>(Instance.Pin());
+	if (ImageChannel)
+	{
+		ImageChannel->SetImageProvider(nullptr);
+		MediaOutput->SetImageChannel(ImageChannel);
+		MediaCapture = Cast<URemoteSessionMediaCapture>(MediaOutput->CreateMediaCapture());
+
+		FMediaCaptureOptions Options;
+		Options.ResizeMethod = EMediaCaptureResizeMethod::ResizeSource;
+
+		if (FinalOutputRenderTarget)
+		{
+			MediaCapture->CaptureTextureRenderTarget2D(FinalOutputRenderTarget, Options);
+			UE_LOGF(LogVCamOutputProvider, Log, "ImageChannel callback - MediaCapture set with TextureRenderTarget2D");
+		}
+		else
+		{
+			TWeakPtr<FSceneViewport> SceneViewport = GetTargetSceneViewport();
+			if (TSharedPtr<FSceneViewport> PinnedSceneViewport = SceneViewport.Pin())
+			{
+				MediaCapture->CaptureSceneViewport(PinnedSceneViewport, Options);
+				UE_LOGF(LogVCamOutputProvider, Log, "ImageChannel callback - MediaCapture set with viewport");
+			}
+		}
+	}
+}
+
+void UVCamOutputRemoteSession::OnInputChannelCreated(TWeakPtr<IRemoteSessionChannel> Instance)
+{
+	TSharedPtr<FRemoteSessionInputChannel> InputChannel = StaticCastSharedPtr<FRemoteSessionInputChannel>(Instance.Pin());
+	if (InputChannel)
+	{
+		// If we have a UMG, then use it
+		if (GetUMGClass() && GetUMGWidget()) 
+		{
+			TSharedPtr<SVirtualWindow> InputWindow;
+			
+			checkf(UViewportWidgetOverlay::DoesDisplayTypeUsePostProcessSettings(DisplayType), TEXT("DisplayType not set up correctly in constructor!"));
+			InputWindow = GetUMGWidget()->GetPostProcessDisplayTypeSettingsFor(DisplayType)->GetSlateWindow();
+			UE_LOGF(LogVCamOutputProvider, Log, "InputChannel callback - Routing input to active viewport with UMG");
+
+			InputChannel->SetPlaybackWindow(InputWindow, nullptr);
+			InputChannel->TryRouteTouchMessageToWidget(true);
+			InputChannel->GetOnRouteTouchDownToWidgetFailedDelegate()->AddUObject(this, &UVCamOutputRemoteSession::OnTouchEventOutsideUMG);
+		}
+		else
+		{
+			InputChannel->SetPlaybackWindow(GetTargetInputWindow(), nullptr);
+			InputChannel->TryRouteTouchMessageToWidget(true);
+			InputChannel->GetOnRouteTouchDownToWidgetFailedDelegate()->AddUObject(this, &UVCamOutputRemoteSession::OnTouchEventOutsideUMG);
+
+			UE_LOGF(LogVCamOutputProvider, Log, "InputChannel callback - Routing input to active viewport");
+		}
+	}
+}
+
+void UVCamOutputRemoteSession::OnTouchEventOutsideUMG(const FVector2D& InViewportPosition)
+{
+	const float MaxFocusTraceDistance = 1000000.0f;
+	FVector TraceDirection;
+	FVector CameraWorldLocation;
+
+	if (!DeprojectScreenToWorld(InViewportPosition, CameraWorldLocation, TraceDirection))
+	{
+		return;
+	}
+
+	for (const FWorldContext& Context : GEngine->GetWorldContexts())
+	{
+		UWorld* World = Context.World();
+		if (World)
+		{
+			FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(UpdateAutoFocus), true);
+			const FVector TraceEnd = CameraWorldLocation + TraceDirection * MaxFocusTraceDistance;
+			const bool bHit = World->LineTraceSingleByChannel(LastViewportTouchResult, CameraWorldLocation, TraceEnd, ECC_Visibility, TraceParams);
+			if (bHit)
+			{
+#if WITH_EDITOR
+				// @todo: This doesn't seem like the most efficient way to pass click events to the editor viewport...
+				if (Context.WorldType == EWorldType::Editor)
+				{
+					if (FLevelEditorViewportClient* LevelViewportClient = GetTargetLevelViewportClient())
+					{
+						if (FViewport* ActiveViewport = LevelViewportClient->Viewport)
+						{
+							FSceneViewFamilyContext ViewFamily(FSceneViewFamily::ConstructionValues(
+								ActiveViewport,
+								LevelViewportClient->GetScene(),
+								LevelViewportClient->EngineShowFlags)
+								.SetRealtimeUpdate(true));
+							FSceneView* View = LevelViewportClient->CalcSceneView(&ViewFamily);
+
+							uint32 HitX = InViewportPosition.X;
+							uint32 HitY = InViewportPosition.Y;
+							HHitProxy* HitProxy = ActiveViewport->GetHitProxy(HitX, HitY);
+							LevelViewportClient->ProcessClick(*View, HitProxy, EKeys::LeftMouseButton, EInputEvent::IE_Pressed, HitX, HitY);
+						}
+					}
+				}
+				else
+#endif
+				{
+					LastViewportTouchResult.GetHitObjectHandle().FetchActor()->NotifyActorOnClicked();
+				}
+			}
+		}
+	}
+}
+
+bool UVCamOutputRemoteSession::DeprojectScreenToWorld(const FVector2D& InScreenPosition, FVector& OutWorldPosition, FVector& OutWorldDirection) const
+{
+	bool bSuccess = false;
+
+	for (const FWorldContext& Context : GEngine->GetWorldContexts())
+	{
+		if (Context.WorldType == EWorldType::PIE || Context.WorldType == EWorldType::Game)
+		{
+			APlayerController* PC = Context.OwningGameInstance->GetFirstLocalPlayerController(Context.World());
+			if (PC)
+			{
+				bSuccess |= PC->DeprojectScreenPositionToWorld(InScreenPosition.X, InScreenPosition.Y, OutWorldPosition, OutWorldDirection);
+				break;
+			}
+		}
+#if WITH_EDITOR
+		else if (Context.WorldType == EWorldType::Editor)
+		{
+			if (FLevelEditorViewportClient* LevelViewportClient = GetTargetLevelViewportClient())
+			{
+				if (FViewport* ActiveViewport = LevelViewportClient->Viewport)
+				{
+					FSceneViewFamilyContext ViewFamily(FSceneViewFamily::ConstructionValues(
+						ActiveViewport,
+						LevelViewportClient->GetScene(),
+						LevelViewportClient->EngineShowFlags)
+						.SetRealtimeUpdate(true));
+					FSceneView* View = LevelViewportClient->CalcSceneView(&ViewFamily);
+
+					const FIntPoint ViewportSize = ActiveViewport->GetSizeXY();
+					const FIntRect ViewRect = FIntRect(0, 0, ViewportSize.X, ViewportSize.Y);
+					const FMatrix InvViewProjectionMatrix = View->ViewMatrices.GetClipToWorld();
+					FSceneView::DeprojectScreenToWorld(InScreenPosition, ViewRect, InvViewProjectionMatrix, OutWorldPosition, OutWorldDirection);
+					bSuccess = true;
+				}
+			}
+		}
+#endif
+	}
+
+	if (!bSuccess)
+	{
+		OutWorldPosition = FVector::ZeroVector;
+		OutWorldDirection = FVector::ZeroVector;
+	}
+	return bSuccess;
+}
+
+#if WITH_EDITOR
+void UVCamOutputRemoteSession::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	FProperty* Property = PropertyChangedEvent.MemberProperty;
+
+	if (Property && PropertyChangedEvent.ChangeType != EPropertyChangeType::Interactive)
+	{
+		static FName NAME_PortNumber = GET_MEMBER_NAME_CHECKED(UVCamOutputRemoteSession, PortNumber);
+
+		if ((Property->GetFName() == NAME_PortNumber))
+		{
+			if (IsActive())
+			{
+				SetActive(false);
+				SetActive(true);
+			}
+		}
+	}
+
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+}
+#endif

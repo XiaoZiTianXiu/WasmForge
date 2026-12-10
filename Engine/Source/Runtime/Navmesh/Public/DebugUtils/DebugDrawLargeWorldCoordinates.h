@@ -1,0 +1,16 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#define DU_LARGE_WORLD_COORDINATES_DISABLED 0
+
+#if DU_LARGE_WORLD_COORDINATES_DISABLED
+
+typedef float duReal;
+
+#else // DU_LARGE_WORLD_COORDINATES_DISABLED
+
+typedef double duReal;
+
+#endif // DU_LARGE_WORLD_COORDINATES_DISABLED

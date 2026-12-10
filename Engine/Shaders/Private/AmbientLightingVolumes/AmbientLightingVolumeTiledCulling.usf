@@ -1,0 +1,77 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+#include "../Common.ush"
+
+#include "AmbientLightingVolumeCommon.ush"
+
+float4 LeftPlane;
+float4 RightPlane;
+float4 TopPlane;
+float4 BottomPlane;
+float4 NearPlane;
+float2 ViewToTileSpaceRatio;
+
+Buffer<float4> AmbientLightingVolumeCullingDataBuffer;
+
+RWTexture2DArray<uint> AmbientLightingVolumeTileDataTextureUAV;
+
+#ifndef THREADGROUP_SIZE
+#error THREADGROUP_SIZE must be defined
+#endif
+
+[numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, 1)]
+void AmbientLightingVolumeTiledCullingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	ResolvedView = ResolveView();
+
+	uint2 TileCoord = uint2(DispatchThreadId.xy);
+
+	if (any(TileCoord >= ALVTileDataResolution))
+	{
+		return; // Skip out of bound texture tile data
+	}
+
+	float2 MinTileLerp =  float2(TileCoord)       / float2(ALVTileDataResolution);
+	float2 MaxTileLerp = (float2(TileCoord)+1.0f) / float2(ALVTileDataResolution);
+
+	// Apply the view to tile space ratio to account for the fact that tiles can span outside the view pixel due to their discretised nature.
+	MinTileLerp *= ViewToTileSpaceRatio;
+	MaxTileLerp *= ViewToTileSpaceRatio;
+	// Still clamp MaxTileLerp to not include not visible volumes to the right and up part of the screen.
+	MaxTileLerp = min(MaxTileLerp, 1.0f.xx);
+
+	float4 TilePlanes[5];
+	TilePlanes[0] = lerp(LeftPlane,  RightPlane,    MinTileLerp.xxxx);	// Left tile plane
+	TilePlanes[1] = lerp(LeftPlane,  RightPlane,    MaxTileLerp.xxxx);	// Right tile plane
+	TilePlanes[2] = lerp(-TopPlane,  -BottomPlane,  MinTileLerp.yyyy);	// Bottom tile plane
+	TilePlanes[3] = lerp(-TopPlane,  -BottomPlane,  MaxTileLerp.yyyy);	// Top tile plane
+	TilePlanes[4] = NearPlane;											// Near plane
+	// Swap right and top plane to go from lerpable planes to planes we can use for culling
+	TilePlanes[1] *= -1.0f;
+	TilePlanes[3] *= -1.0f;
+
+	uint ALVCount = 0;
+	for (uint ALVIndex = 0; ALVIndex < ALVInstcount; ++ALVIndex)
+	{
+		float4 Sphere = AmbientLightingVolumeCullingDataBuffer[ALVIndex];
+
+		bool bCompletelyOutside = false;
+		UNROLL
+		for (uint i = 0; i < 5; ++i)
+		{
+			if (dot(TilePlanes[i].xyz, Sphere.xyz) - TilePlanes[i].w > Sphere.w)
+			{
+				bCompletelyOutside = true;
+				break;
+			}
+		}
+
+		if (!bCompletelyOutside)
+		{
+			AmbientLightingVolumeTileDataTextureUAV[uint3(TileCoord, 1 + ALVCount)] = ALVIndex;
+			ALVCount++;
+		}
+	}
+
+	AmbientLightingVolumeTileDataTextureUAV[uint3(TileCoord, 0)] = ALVCount;
+}

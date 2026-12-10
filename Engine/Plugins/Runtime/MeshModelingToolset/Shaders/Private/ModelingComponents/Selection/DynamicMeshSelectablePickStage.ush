@@ -1,0 +1,18 @@
+﻿// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+static const uint PickStageMinDistanceWord = PICK_STAGE_MIN_DISTANCE_WORD;
+static const uint PickStageNearestSelectableWord = PICK_STAGE_NEAREST_SELECTABLE_WORD;
+static const uint PickStageClearValue = PICK_STAGE_CLEAR_VALUE;
+static const uint PickStageWrappedFlag = PICK_STAGE_WRAPPED_FLAG;
+static const uint PickStageNotPreferredFlag = PICK_STAGE_NOT_PREFERRED_FLAG;
+static const uint PickStageSelectableIndexMask = PICK_STAGE_SELECTABLE_INDEX_MASK;
+static const uint NoPickCycleStartSelectableIndex = PICK_STAGE_NO_CYCLE_START_INDEX;
+static const uint NoPickedSelectable = 0xFFFFFFFFu;
+
+uint DecodeNearestSelectable(uint InNearestSelectableKey)
+{
+	return InNearestSelectableKey == PickStageClearValue ? NoPickedSelectable : (InNearestSelectableKey & PickStageSelectableIndexMask);
+}

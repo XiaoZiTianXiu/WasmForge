@@ -1,0 +1,286 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "NaniteDataDecode.ush"
+
+RWStructuredBuffer<FQueueState> QueueState;
+uint MaxCandidateClusters;
+
+// Allocators, headers, and resolution use physical buffer indices. Counts and stream ends remain logical stream positions.
+
+template<typename TCursor>
+uint GetCandidateClusterCountFromCursor(TCursor Cursor)
+{
+#if NANITE_CANDIDATE_RANGE_RECORDS
+	return uint(Cursor);
+#else
+	return Cursor.x;
+#endif
+}
+
+template<typename TCursor>
+uint GetCandidateRecordCountFromCursor(TCursor Cursor)
+{
+#if NANITE_CANDIDATE_RANGE_RECORDS
+	return uint(Cursor >> 32u);
+#else
+	return Cursor.x;
+#endif
+}
+
+template<uint PassIndex, uint ClassIndex>
+uint GetCandidateClusterCount()
+{
+	return GetCandidateClusterCountFromCursor(QueueState[0].CandidateRecordCursors[PassIndex][ClassIndex]);
+}
+
+template<uint PassIndex, uint ClassIndex>
+uint GetCandidateRecordCount()
+{
+	return GetCandidateRecordCountFromCursor(QueueState[0].CandidateRecordCursors[PassIndex][ClassIndex]);
+}
+
+template<uint ClassIndex>
+uint MapNodeStreamIndex(uint StreamIndex)
+{
+	return ClassIndex != 0u ? MaxNodes - 1u - StreamIndex : StreamIndex;
+}
+
+template<uint PassIndex, uint ClassIndex>
+uint MapRecordStreamIndex(uint StreamIndex)
+{
+	const uint CombinedStreamIndex = (PassIndex != 0u ? GetCandidateRecordCount<0u, ClassIndex>() : 0u) + StreamIndex;
+	return ClassIndex != 0u ? MaxCandidateClusters - 1u - CombinedStreamIndex : CombinedStreamIndex;
+}
+
+template<uint ClassIndex>
+uint AdvanceCandidateRecordIndex(uint RecordIndex, uint Offset)
+{
+	return ClassIndex != 0u ? RecordIndex - Offset : RecordIndex + Offset;
+}
+
+template<uint PassIndex, uint ClassIndex>
+bool AllocateCandidateNode(out uint OutNodeIndex, out uint OutNodeStreamEnd)
+{
+	const uint ActiveCount = WaveActiveCountBits(true);
+	const uint ActiveRank = WavePrefixCountBits(true);
+
+	uint BaseIndex = 0u;
+	uint StoredCount = 0u;
+	if (WaveIsFirstLane())
+	{
+		uint WaveBase = 0u;
+		InterlockedAdd(QueueState[0].NodeWriteTotal[PassIndex], ActiveCount, WaveBase);
+		StoredCount = min(ActiveCount, MaxNodes - min(WaveBase, MaxNodes));
+		InterlockedAdd(QueueState[0].NodeWriteOffset[PassIndex][ClassIndex], StoredCount, BaseIndex);
+	}
+	BaseIndex = WaveReadLaneFirst(BaseIndex);
+	StoredCount = WaveReadLaneFirst(StoredCount);
+
+	const bool bAllocated = ActiveRank < StoredCount;
+	OutNodeIndex = bAllocated ? MapNodeStreamIndex<ClassIndex>(BaseIndex + ActiveRank) : MaxNodes;
+	OutNodeStreamEnd = BaseIndex + StoredCount;
+	return bAllocated;
+}
+
+template<uint PassIndex, uint ClassIndex>
+bool AllocateCandidateNode(out uint OutNodeIndex)
+{
+	uint UnusedNodeStreamEnd;
+	return AllocateCandidateNode<PassIndex, ClassIndex>(OutNodeIndex, UnusedNodeStreamEnd);
+}
+
+#if NANITE_CANDIDATE_RANGE_RECORDS
+// One header per 32 clusters: {start bitmask, base record index, range progress}
+RWByteAddressBuffer CandidateRangeHeaders;
+
+// Non-empty bit interval [FirstBit, EndBit), with 0 <= FirstBit < EndBit <= 32.
+uint CandidateHeaderMask(uint FirstBit, uint EndBit)
+{
+	return (0xFFFFFFFFu << FirstBit) & (0xFFFFFFFFu >> (32u - EndBit));
+}
+
+// Physical header layout, from low to high addresses:
+// | main complex | post complex | free | post simple | main simple |
+template<uint PassIndex, uint ClassIndex>
+uint CandidateHeaderByteOffset(uint LogicalIndex)
+{
+	uint HeaderIndex = LogicalIndex >> 5u;
+
+	// Main counts are final before any post records are emitted
+	if (PassIndex != 0u)
+	{
+		const uint MainClusterCount = GetCandidateClusterCount<0u, ClassIndex>();
+		HeaderIndex += NANITE_CANDIDATE_HEADER_COUNT(MainClusterCount);
+	}
+
+	if (ClassIndex != 0u)
+	{
+		HeaderIndex = NANITE_CANDIDATE_HEADER_CAPACITY(MaxCandidateClusters) - 1u - HeaderIndex;
+	}
+
+	return (HeaderIndex * NANITE_CANDIDATE_HEADER_SIZE_DWORDS) << 2u;
+}
+
+template<uint PassIndex, uint ClassIndex>
+void WriteCandidateRangeHeaders(
+	uint WaveClusterBase, uint WaveClusterCount, uint WaveRecordCount, uint RecordBase,
+	uint ClusterLocalOffset, uint ClusterCount, uint RecordLocalRank)
+{
+	BRANCH
+	if (WaveClusterCount == WaveRecordCount)
+	{
+		// All ranges are singletons. Assign one lane per touched header instead of letting each singleton update the same mask.
+		const uint HeaderBase = (WaveClusterBase & ~31u) + RecordLocalRank * 32u;
+		const uint WaveClusterEnd = WaveClusterBase + WaveClusterCount;
+		BRANCH
+		if (HeaderBase < WaveClusterEnd)
+		{
+			const uint Address = CandidateHeaderByteOffset<PassIndex, ClassIndex>(HeaderBase);
+			const uint Lo = max(WaveClusterBase, HeaderBase) - HeaderBase;
+			const uint HiEx = min(WaveClusterEnd, HeaderBase + 32u) - HeaderBase;
+			const uint Bits = CandidateHeaderMask(Lo, HiEx);
+
+			CandidateRangeHeaders.InterlockedOr(Address, Bits);
+			if (HeaderBase >= WaveClusterBase)
+			{
+				const uint RecordIndex = AdvanceCandidateRecordIndex<ClassIndex>(RecordBase, HeaderBase - WaveClusterBase);
+				CandidateRangeHeaders.Store2(Address + 4u, uint2(RecordIndex, 0u));
+			}
+		}
+	}
+	else
+	{
+		const uint Start = WaveClusterBase + ClusterLocalOffset;
+		const uint End = Start + ClusterCount;
+		const uint RecordIndex = AdvanceCandidateRecordIndex<ClassIndex>(RecordBase, RecordLocalRank);
+		const uint FirstHeaderBase = Start & ~31u;
+		for (uint HeaderBase = FirstHeaderBase; HeaderBase < End; HeaderBase += 32u)
+		{
+			const uint Address = CandidateHeaderByteOffset<PassIndex, ClassIndex>(HeaderBase);
+			const uint ClearStart = max(Start + 1u, HeaderBase);
+			const uint ClearEnd = min(End, HeaderBase + 32u);
+			if (ClearStart < ClearEnd)
+			{
+				const uint Lo = ClearStart - HeaderBase;
+				const uint HiEx = ClearEnd - HeaderBase;
+				const uint OwnedMask = CandidateHeaderMask(Lo, HiEx);
+				CandidateRangeHeaders.InterlockedAnd(Address, ~OwnedMask);
+			}
+
+			if (HeaderBase == FirstHeaderBase && (Start & 31u) != 0u)
+			{
+				CandidateRangeHeaders.InterlockedOr(Address, 1u << (Start & 31u));
+			}
+
+			if (HeaderBase >= Start)
+			{
+				CandidateRangeHeaders.Store2(Address + 4u, uint2(RecordIndex, HeaderBase - Start));
+			}
+		}
+	}
+}
+#endif // NANITE_CANDIDATE_RANGE_RECORDS
+
+template<uint PassIndex, uint ClassIndex, bool bSingleton = false>
+bool AllocateCandidateClusterRange(
+	uint ClusterCount,
+	out uint OutRecordIndex,
+	out uint OutClusterStreamEnd,
+	out uint OutStoredClusterCount)
+{
+	if (bSingleton)
+	{
+		checkSlow(ClusterCount == 1u);
+	}
+
+	const uint ClusterLocalOffset = bSingleton ? WavePrefixCountBits(true) : WavePrefixSum(ClusterCount);
+	const uint WaveClusterCount = bSingleton ? WaveActiveCountBits(true) : WaveReadLaneLast(ClusterLocalOffset + ClusterCount);
+
+	// Claim shared capacity before stream records so a rejected range cannot consume a record.
+	uint WaveClusterBase = 0u;
+	if (WaveIsFirstLane())
+	{
+		InterlockedAdd(QueueState[0].TotalClusters, WaveClusterCount, WaveClusterBase);
+	}
+	WaveClusterBase = WaveReadLaneFirst(WaveClusterBase);
+
+	const uint WaveCapacity = MaxCandidateClusters - min(WaveClusterBase, MaxCandidateClusters);
+	const uint StoredWaveClusterCount = min(WaveClusterCount, WaveCapacity);
+	const uint AllocatedClusterCount = min(ClusterCount, WaveCapacity - min(ClusterLocalOffset, WaveCapacity));
+
+	OutRecordIndex = 0u;
+	OutClusterStreamEnd = 0u;
+	OutStoredClusterCount = AllocatedClusterCount;
+	if (AllocatedClusterCount == 0u)
+	{
+		return false;
+	}
+
+#if NANITE_CANDIDATE_RANGE_RECORDS
+	const uint WaveRecordCount = bSingleton ? StoredWaveClusterCount : WaveActiveCountBits(true);
+	const uint RecordLocalRank = bSingleton ? ClusterLocalOffset : WavePrefixCountBits(true);
+
+	uint CandidateClustersBase = 0u;
+	uint CandidateRecordsBase = 0u;
+	if (WaveIsFirstLane())
+	{
+		// Reserve cluster slots and their sparse records together so their index spaces cannot skew.
+		const uint64_t Contribution = (uint64_t(WaveRecordCount) << 32u) | uint64_t(StoredWaveClusterCount);
+		uint64_t Previous = 0uL;
+		InterlockedAdd(QueueState[0].CandidateRecordCursors[PassIndex][ClassIndex], Contribution, Previous);
+		CandidateClustersBase	= uint(Previous);
+		CandidateRecordsBase	= uint(Previous >> 32u);
+	}
+	CandidateClustersBase	= WaveReadLaneFirst(CandidateClustersBase);
+	CandidateRecordsBase	= WaveReadLaneFirst(CandidateRecordsBase);
+
+	const uint RecordBase	= MapRecordStreamIndex<PassIndex, ClassIndex>(CandidateRecordsBase);
+	OutRecordIndex			= AdvanceCandidateRecordIndex<ClassIndex>(RecordBase, RecordLocalRank);
+	OutClusterStreamEnd		= CandidateClustersBase + StoredWaveClusterCount;
+
+	WriteCandidateRangeHeaders<PassIndex, ClassIndex>(CandidateClustersBase, StoredWaveClusterCount, WaveRecordCount, RecordBase, ClusterLocalOffset, AllocatedClusterCount, RecordLocalRank);
+#else
+	uint CandidateClustersBase = 0u;
+	if (WaveIsFirstLane())
+	{
+		InterlockedAdd(QueueState[0].CandidateRecordCursors[PassIndex][ClassIndex].x, StoredWaveClusterCount, CandidateClustersBase);
+	}
+	CandidateClustersBase = WaveReadLaneFirst(CandidateClustersBase);
+
+	OutRecordIndex = MapRecordStreamIndex<PassIndex, ClassIndex>(CandidateClustersBase + ClusterLocalOffset);
+	OutClusterStreamEnd = CandidateClustersBase + StoredWaveClusterCount;
+#endif
+	return true;
+}
+
+struct FCandidateRecordRef
+{
+	uint RecordIndex;			// Physical index into the candidate record array
+	uint ClusterOffset;			// Offset to be applied to ClusterIndex
+};
+
+template<uint PassIndex, uint ClassIndex>
+FCandidateRecordRef ResolveCandidateRecord(uint LogicalIndex)
+{
+#if NANITE_CANDIDATE_RANGE_RECORDS
+	const uint3 Header = CandidateRangeHeaders.Load3(CandidateHeaderByteOffset<PassIndex, ClassIndex>(LogicalIndex));
+	const uint Local = LogicalIndex & 31u;
+	const uint Starts = Header.x | 1u;
+	const uint Preceding = Starts & (0xffffffffu >> (31u - Local));
+	const uint HeadLocal = firstbithigh(Preceding);
+
+	FCandidateRecordRef Ref;
+	const uint RecordDelta = countbits(Preceding) - 1u;
+	Ref.RecordIndex = AdvanceCandidateRecordIndex<ClassIndex>(Header.y, RecordDelta);
+	Ref.ClusterOffset = (HeadLocal == 0u) ? (Local + Header.z) : (Local - HeadLocal);
+#else
+	FCandidateRecordRef Ref;
+	Ref.RecordIndex = MapRecordStreamIndex<PassIndex, ClassIndex>(LogicalIndex);
+	Ref.ClusterOffset = 0u;
+#endif
+
+	return Ref;
+}

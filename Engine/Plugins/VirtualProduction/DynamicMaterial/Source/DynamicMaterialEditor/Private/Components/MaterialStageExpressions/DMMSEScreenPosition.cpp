@@ -1,0 +1,23 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Components/MaterialStageExpressions/DMMSEScreenPosition.h"
+#include "Materials/MaterialExpressionScreenPosition.h"
+
+#include UE_INLINE_GENERATED_CPP_BY_NAME(DMMSEScreenPosition)
+
+#define LOCTEXT_NAMESPACE "DMMaterialStageExpressionScreenPosition"
+
+UDMMaterialStageExpressionScreenPosition::UDMMaterialStageExpressionScreenPosition()
+	: UDMMaterialStageExpression(
+		LOCTEXT("ScreenPositionUV", "Screen Position UV"),
+		UDMMaterialStageExpression::FindClass(TEXT("MaterialExpressionScreenPosition"))
+	)
+{
+	Menus.Add(EDMExpressionMenu::Texture);
+
+	OutputConnectors.Add({0, LOCTEXT("UV", "UV"), EDMValueType::VT_Float2});
+	OutputConnectors.Add({0, LOCTEXT("Position", "Position"), EDMValueType::VT_Float2});
+}
+
+#undef LOCTEXT_NAMESPACE

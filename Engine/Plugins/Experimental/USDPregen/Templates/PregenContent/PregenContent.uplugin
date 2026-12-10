@@ -1,0 +1,26 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Pregen Content",
+	"Description": "Shared content assets for USD Pregen, usable across multiple projects",
+	"Category": "Content",
+	"CreatedBy": "Epic Games, Inc.",
+	"CreatedByURL": "https://epicgames.com",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": true,
+	"Installed": false,
+	"SupportedTargetPlatforms": [
+		"Win64"
+	],
+	"Modules": [],
+	"Plugins": [
+		{
+			"Name": "USDPregen",
+			"Enabled": true,
+			"PlatformAllowList": ["Win64"]
+		}
+	]
+}

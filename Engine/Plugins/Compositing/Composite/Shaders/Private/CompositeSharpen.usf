@@ -1,0 +1,135 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Public/Platform.ush"
+
+#include "CompositeCommon.ush"
+#include "/Plugin/CompositeCore/Public/CompositeTextureSampling.ush"
+
+// SHARPEN_METHOD values must match ECompositePassSharpenMethod; C++ static_asserts check the mapping.
+#define SHARPEN_METHOD_UNSHARP_MASK 0
+#define SHARPEN_METHOD_EDGES        1
+
+Texture2D Input_Texture;
+SamplerState Input_Sampler;
+FScreenTransform SvPositionToInputTextureUV;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+float Amount;
+float Threshold;
+float EdgeThreshold;
+int Radius;
+uint bInvertedAlpha;
+uint SourceEncoding;
+uint ReconstructionMask;
+float2 DisplayGamma;
+
+// Radius 10 requires 441 taps; the runtime loop only visits the requested radius.
+#define MAX_UNSHARP_RADIUS 10
+
+float4 SampleInputTexture(float2 UV)
+{
+	FCompositeTextureSampling Sampling = MakeCompositeTextureSampling(
+		Input_Extent, float4(Input_UVViewportBilinearMin, Input_UVViewportBilinearMax),
+		SourceEncoding, DisplayGamma.x, bInvertedAlpha);
+
+	return CompositeSampleTexture(Input_Texture, Input_Sampler, UV, Sampling, ReconstructionMask);
+}
+
+void MainPS(
+	float4 SvPosition : SV_POSITION,
+	out float4 OutColor : SV_Target0
+	)
+{
+	float2 InputUV = ApplyScreenTransform(SvPosition.xy, SvPositionToInputTextureUV);
+	float2 TexelSize = Input_ExtentInverse;
+
+	float4 Center = SampleInputTexture(InputUV);
+
+	float4 Sharpened = Center;
+
+#if SHARPEN_METHOD == SHARPEN_METHOD_UNSHARP_MASK
+
+	// A 2D kernel avoids an intermediate render target, at quadratic cost in Radius.
+	// Clamp before deriving Sigma so out-of-range values cannot change the kernel shape.
+	int ClampedRadius = clamp(Radius, 1, MAX_UNSHARP_RADIUS);
+
+	// Truncation at two sigma gives the halo a sharper cutoff than a three-sigma kernel.
+	float Sigma = max(float(ClampedRadius) * 0.5, 1e-4);
+	float InvTwoSigmaSq = 1.0 / (2.0 * Sigma * Sigma);
+
+	float4 Accum = (float4)0;
+	float TotalWeight = 0.0;
+
+	LOOP
+	for (int Y = -ClampedRadius; Y <= ClampedRadius; ++Y)
+	{
+		LOOP
+		for (int X = -ClampedRadius; X <= ClampedRadius; ++X)
+		{
+			float2 Offset = float2(X, Y);
+			float Weight = exp(-dot(Offset, Offset) * InvTwoSigmaSq);
+
+			float4 Tap = SampleInputTexture(InputUV + Offset * TexelSize);
+
+			Accum += Tap * Weight;
+			TotalWeight += Weight;
+		}
+	}
+
+	float4 Blurred = Accum / max(TotalWeight, 1e-6);
+	float4 Detail = Center - Blurred;
+
+	// A shared, soft color threshold avoids channel-dependent gating and abrupt grain transitions.
+	float DetailMagnitude = length(Detail.rgb);
+	float ThresholdScale = (Threshold > 0.0) ? saturate(DetailMagnitude / Threshold - 1.0) : 1.0;
+
+	Sharpened = Center + Detail * (Amount * ThresholdScale);
+
+#else // SHARPEN_METHOD_EDGES
+
+	float4 Up    = SampleInputTexture(InputUV + float2( 0.0, -1.0) * TexelSize);
+	float4 Down  = SampleInputTexture(InputUV + float2( 0.0,  1.0) * TexelSize);
+	float4 Left  = SampleInputTexture(InputUV + float2(-1.0,  0.0) * TexelSize);
+	float4 Right = SampleInputTexture(InputUV + float2( 1.0,  0.0) * TexelSize);
+
+	float4 Laplacian = (Up + Down + Left + Right) * 0.25 - Center;
+
+	// Luminance gating gives every channel the same strength. Central differences reject
+	// single-texel oscillations, suppressing grain at the cost of fine-detail sharpening.
+	float2 Gradient = float2(
+		Luminance(Right.rgb) - Luminance(Left.rgb),
+		Luminance(Down.rgb) - Luminance(Up.rgb)) * 0.5;
+
+	// Zero threshold intentionally disables gradient gating.
+	float EdgeStrength = (EdgeThreshold > 0.0)
+		? saturate(length(Gradient) / EdgeThreshold)
+		: 1.0;
+
+	Sharpened = Center - Laplacian * (Amount * EdgeStrength);
+
+#endif // SHARPEN_METHOD
+
+#if SHARPEN_ALPHA
+	// Preserve the foreground color when clamping coverage, without clipping HDR radiance.
+	if (Sharpened.a > 1.0)
+	{
+		Sharpened.rgb /= Sharpened.a;
+	}
+	// Zero opacity may still carry additive radiance.
+	else if (Sharpened.a < 0.0)
+	{
+		Sharpened.rgb = 0.0;
+	}
+#else
+	Sharpened.a = Center.a;
+#endif
+
+	// Preserve HDR highlights while excluding negative radiance and out-of-range alpha.
+	OutColor.rgb = max(Sharpened.rgb, 0.0);
+	OutColor.a = saturate(Sharpened.a);
+
+	// Restore the input conventions for downstream passes.
+	OutColor.a = InvertAlpha(OutColor.a, bInvertedAlpha);
+	OutColor.rgb = CompositeEncode(OutColor.rgb, SourceEncoding, DisplayGamma.y);
+}

@@ -1,0 +1,9 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\EpicGames.OpenTelemetry.Exporters\EpicGames.OpenTelemetry.Exporters.csproj" />
+  </ItemGroup>
+</Project>

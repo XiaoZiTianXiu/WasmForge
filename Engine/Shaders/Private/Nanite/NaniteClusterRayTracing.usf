@@ -1,0 +1,1368 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Shared/NaniteDefinitions.h"
+#include "/Engine/Shared/NaniteRayTracingDefinitions.h"
+
+#ifndef NANITE_HIERARCHY_TRAVERSAL
+#	define NANITE_HIERARCHY_TRAVERSAL 0
+#endif
+
+#if NANITE_HIERARCHY_TRAVERSAL
+
+#	include "NaniteHierarchyTraversal.ush"
+
+#endif
+
+#include "../Common.ush"
+#include "../ShaderPrint.ush"
+#include "../ColorMap.ush"
+#include "../WaveOpUtil.ush"
+#include "../ComputeShaderUtils.ush"
+
+#include "NaniteDataDecode.ush"
+#include "NaniteAttributeDecode.ush"
+#include "NaniteCulling.ush"
+#include "NaniteCullingQueue.ush"
+#include "NaniteCullingCommon.ush"
+#include "NaniteStreaming.ush"
+#include "NaniteClusterRayTracingStats.ush"
+
+// Reserved top values of BuildIndex used as AS state sentinels.
+#define NANITE_RAYTRACING_AS_UNUSED_INDEX        ((~0U))
+#define NANITE_RAYTRACING_AS_CACHE_HIT_INDEX     ((~0U)-1U)
+#define NANITE_RAYTRACING_AS_SKIP_INDEX          ((~0U)-2U)
+#define NANITE_RAYTRACING_AS_FIRST_SPECIAL_INDEX (NANITE_RAYTRACING_AS_SKIP_INDEX)
+
+StructuredBuffer<FClusterStreamOutRequest> StreamOutRequests;
+uint NumStreamOutRequests;
+
+StructuredBuffer<FGeometryClusterCutRequest> CutRequests;
+uint NumCutRequests;
+
+float MinCutError;
+
+// One cluster counter per cut request. CompactBLASBuildsCS turns the non-zero counts into compacted BLAS build descriptors.
+RWStructuredBuffer<uint> RWBLASClusterCounts;
+
+struct FCandidateCluster
+{
+	uint PageIndex;
+	uint ClusterIndex;
+	uint RequestIndex;
+	uint HierarchyAssemblyTransformIndex;
+};
+
+uint4 PackCandidateClusterRT(uint ClusterIdx, FCandidateCluster CandidateCluster)
+{
+	uint4 RawData = 0;
+	uint BitPos = 0;
+	WriteBits(RawData, BitPos, CandidateCluster.PageIndex, NANITE_MAX_GPU_PAGES_BITS);
+	WriteBits(RawData, BitPos, CandidateCluster.ClusterIndex, NANITE_MAX_CLUSTERS_PER_PAGE_BITS);
+	WriteBits(RawData, BitPos, CandidateCluster.RequestIndex, NANITE_RAYTRACING_CUT_REQUEST_INDEX_BITS);
+	WriteBits(RawData, BitPos, CandidateCluster.HierarchyAssemblyTransformIndex, NANITE_ASSEMBLY_TRANSFORM_INDEX_BITS);
+	return RawData;
+}
+
+FCandidateCluster UnpackCandidateClusterRT(uint4 RawData)
+{
+	uint BitPos = 0;
+
+	FCandidateCluster CandidateCluster;
+	CandidateCluster.PageIndex = ReadBits(RawData, BitPos, NANITE_MAX_GPU_PAGES_BITS);
+	CandidateCluster.ClusterIndex = ReadBits(RawData, BitPos, NANITE_MAX_CLUSTERS_PER_PAGE_BITS);
+	CandidateCluster.RequestIndex = ReadBits(RawData, BitPos, NANITE_RAYTRACING_CUT_REQUEST_INDEX_BITS);
+	CandidateCluster.HierarchyAssemblyTransformIndex = ReadBits(RawData, BitPos, NANITE_ASSEMBLY_TRANSFORM_INDEX_BITS);
+
+	return CandidateCluster;
+}
+
+struct FCandidateNodeRT
+{
+	uint NodeIndex;
+	uint RequestIndex;
+	uint HierarchyAssemblyTransformIndex;
+};
+
+uint4 PackCandidateNodeRT(FCandidateNodeRT Node)
+{
+	// Leave at least one bit unused in each of the fields, so 0xFFFFFFFFu is never a valid value.
+
+	uint4 RawData = 0;
+	RawData.x = Node.NodeIndex;
+	RawData.y = Node.RequestIndex;
+	RawData.z = Node.HierarchyAssemblyTransformIndex;
+	RawData.w = 0;
+
+	checkSlow(RawData.x != 0xFFFFFFFFu && RawData.y != 0xFFFFFFFFu && RawData.z != 0xFFFFFFFFu);
+
+	return RawData;
+}
+
+FCandidateNodeRT UnpackCandidateNodeRT(uint4 RawData)
+{
+	FCandidateNodeRT Node;
+	Node.NodeIndex = RawData.x;
+	Node.RequestIndex = RawData.y;
+	Node.HierarchyAssemblyTransformIndex = RawData.z;
+
+	return Node;
+}
+
+uint GetCandidateNodeSizeRT() { return 12u; }
+uint GetCandidateClusterSizeRT() { return 12u; }
+
+void StoreCandidateClusterNoCheckRT(RWByteAddressBuffer CandidateClusters, uint ClusterIndex, FCandidateCluster CandidateCluster)
+{
+	uint4 RawData = PackCandidateClusterRT(ClusterIndex, CandidateCluster);
+	CandidateClusters.Store3(ClusterIndex * GetCandidateClusterSizeRT(), RawData.xyz);
+}
+
+uint4 LoadCandidateNodeDataRT(RWByteAddressBuffer InNodes, uint NodeIndex)
+{
+	checkSlow(NodeIndex < MaxNodes);
+	return uint4(InNodes.Load3(NodeIndex * GetCandidateNodeSizeRT()), 0);
+}
+
+void StoreCandidateNodeDataRT(RWByteAddressBuffer InNodes, uint NodeIndex, uint4 RawData)
+{
+	checkSlow(NodeIndex < MaxNodes);
+	InNodes.Store3(NodeIndex * GetCandidateNodeSizeRT(), RawData.xyz);
+}
+
+void StoreCandidateNodeRT(RWByteAddressBuffer InNodes, uint NodeIndex, FCandidateNodeRT Node)
+{
+	checkSlow(NodeIndex < MaxNodes);
+	StoreCandidateNodeDataRT(InNodes, NodeIndex, PackCandidateNodeRT(Node));
+}
+
+bool IsAssemblyPartCluster(FCandidateCluster CandidateCluster)
+{
+	return IsValidHierarchyAssemblyTransformIndex(CandidateCluster.HierarchyAssemblyTransformIndex);
+}
+
+#if NANITE_HIERARCHY_TRAVERSAL
+
+RWByteAddressBuffer Nodes;
+RWByteAddressBuffer CandidateClusters;
+
+RWStructuredBuffer<GPU_VIRTUAL_ADDRESS> RWCLASAddresses;
+uint MaxCLASAddresses;
+
+ByteAddressBuffer PageDataBuffer;
+ByteAddressBuffer CLASDataBuffer;
+StructuredBuffer<uint> ReferenceErrors;
+uint UseReferenceErrors;
+
+struct FTraversalCallback
+{
+	FCandidateNodeRT CandidateNode;
+
+	FGeometryClusterCutRequest RequestData;
+
+	uint HierarchyAssemblyTransformIndex;
+
+	void Init(uint NodeIndex)
+	{
+		const uint4 NodeData = LoadCandidateNodeDataRT(Nodes, NodeIndex);
+		CandidateNode = UnpackCandidateNodeRT(NodeData);
+
+		RequestData = CutRequests[CandidateNode.RequestIndex];
+
+		HierarchyAssemblyTransformIndex = CandidateNode.HierarchyAssemblyTransformIndex;
+	}
+
+	uint GetHierarchyBaseOffset()
+	{
+		return RequestData.HierarchyOffset;
+	}
+
+	// Cut requests for a geometry are laid out contiguously starting at the base request seeded by InitQueueCS.
+	// Slot 0 is the base BLAS, followed by one request per part instance for assemblies.
+	uint GetEffectiveRequestIndex()
+	{
+		BRANCH
+		if (!IsValidHierarchyAssemblyTransformIndex(HierarchyAssemblyTransformIndex))
+		{
+			return CandidateNode.RequestIndex;
+		}
+
+		checkSlow(HierarchyAssemblyTransformIndex + 1 < RequestData.NumBLAS);
+		const uint PartRequestIndex = CandidateNode.RequestIndex + HierarchyAssemblyTransformIndex + 1u;
+		checkSlow(CutRequests[PartRequestIndex].BLASDataIndex == RequestData.BaseBLASDataIndex + HierarchyAssemblyTransformIndex + 1u);
+		return PartRequestIndex;
+	}
+
+	bool ShouldVisitChild(FHierarchyNodeSlice HierarchyNodeSlice, bool bInVisible)
+	{
+		if (HierarchyNodeSlice.bLeaf && !HierarchyNodeSlice.bRayTracingLoaded)
+		{
+			// This child references clusters whose CLAS aren't available yet so skip to prevent emitting clusters with no CLAS.
+			return false;
+		}
+
+		bool bShouldVisitChild = bInVisible;
+
+		BRANCH
+		if (bShouldVisitChild)
+		{
+			BRANCH
+			if (IsValidHierarchyAssemblyTransformIndex(HierarchyNodeSlice.AssemblyTransformIndex))
+			{
+				// TODO: Support Nanite Skinning
+				// TODO: Combine the matrices for recursive assemblies
+
+				HierarchyAssemblyTransformIndex = HierarchyNodeSlice.AssemblyTransformIndex;
+			}
+
+			float ErrorScale = 1.0f;
+			BRANCH
+			if (IsValidHierarchyAssemblyTransformIndex(HierarchyAssemblyTransformIndex))
+			{
+				// MaxParentLODError is stored in the part's local space. Lift it into primitive space so it is comparable to the primitive-space error.
+				ErrorScale = GetAssemblyLODErrorScale(RequestData.AssemblyTransformOffset, HierarchyAssemblyTransformIndex);
+			}
+
+			if (UseReferenceErrors)
+			{
+				const float ReferenceError = asfloat(ReferenceErrors[RequestData.RuntimeResourceID & NANITE_MAX_GPU_PAGES_MASK]);
+				bShouldVisitChild = ReferenceError < HierarchyNodeSlice.MaxParentLODError * ErrorScale;
+			}
+			else
+			{
+				bShouldVisitChild = MinCutError < HierarchyNodeSlice.MaxParentLODError * ErrorScale;
+			}
+		}
+
+		return bShouldVisitChild;
+	}
+
+	void RequestNodeStreaming(FHierarchyNodeSlice HierarchyNodeSlice)
+	{
+	}
+
+	void StoreChildNode(uint StoreIndex, FHierarchyNodeSlice HierarchyNodeSlice)
+	{
+		FCandidateNodeRT Node;
+		Node.NodeIndex = HierarchyNodeSlice.ChildStartReference;
+		Node.RequestIndex = CandidateNode.RequestIndex;
+		Node.HierarchyAssemblyTransformIndex = HierarchyAssemblyTransformIndex;
+
+		StoreCandidateNodeRT(Nodes, StoreIndex, Node);
+	}
+
+	void StoreCandidateRangeRecord(uint RecordIndex, FHierarchyNodeSlice HierarchyNodeSlice, uint ClusterIndex)
+	{
+		FCandidateCluster CandidateCluster;
+		CandidateCluster.RequestIndex = GetEffectiveRequestIndex();
+		CandidateCluster.PageIndex = HierarchyNodeSlice.ChildStartReference >> NANITE_MAX_CLUSTERS_PER_PAGE_BITS;
+		CandidateCluster.ClusterIndex = ClusterIndex;
+		CandidateCluster.HierarchyAssemblyTransformIndex = HierarchyAssemblyTransformIndex;
+
+		StoreCandidateClusterNoCheckRT(CandidateClusters, RecordIndex, CandidateCluster);	// TODO: NoCheck to fix issue compilation issue with FXC
+	}
+
+	void ProcessCandidate(uint RecordIndex, uint ClusterOffset)
+	{
+		checkSlow(RecordIndex < MaxCandidateClusters);
+		const uint4 PackedCluster = uint4(CandidateClusters.Load3(RecordIndex * GetCandidateClusterSizeRT()), 0u);
+		FCandidateCluster CandidateCluster = UnpackCandidateClusterRT(PackedCluster);
+		CandidateCluster.ClusterIndex += ClusterOffset;
+		const FCluster Cluster = GetCluster(CandidateCluster.PageIndex, CandidateCluster.ClusterIndex);
+		const FGeometryClusterCutRequest RequestData = CutRequests[CandidateCluster.RequestIndex];
+
+		float ErrorScale = 1.0f;
+		BRANCH
+		if (IsAssemblyPartCluster(CandidateCluster))
+		{
+			// Cluster.LODError is stored in the part's local space. Lift it into primitive space so it is comparable to the primitive-space error.
+			ErrorScale = GetAssemblyLODErrorScale(RequestData.AssemblyTransformOffset, CandidateCluster.HierarchyAssemblyTransformIndex);
+		}
+
+		bool bSmallEnoughToDraw;
+		if (UseReferenceErrors)
+		{
+			const float ReferenceError = asfloat(ReferenceErrors[RequestData.RuntimeResourceID & NANITE_MAX_GPU_PAGES_MASK]);
+			bSmallEnoughToDraw = ReferenceError > Cluster.LODError * ErrorScale;
+		}
+		else
+		{
+			bSmallEnoughToDraw = MinCutError > Cluster.LODError * ErrorScale;
+		}
+
+		bool bVisible = bSmallEnoughToDraw || (Cluster.Flags & NANITE_CLUSTER_FLAG_RAYTRACING_LEAF);
+
+		if (Cluster.bCurve)
+		{
+			// skip degenerate CLAS in the BLAS since it seems to cause issues in the builder
+			// currently curve clusters generate such CLAS (see StreamOutClusterCS)
+			bVisible = false;
+		}
+
+		BRANCH
+		if (bVisible)
+		{
+			const FNaniteRayTracingPageData PageData = PageDataBuffer.Load<FNaniteRayTracingPageData>(CandidateCluster.PageIndex * uint(sizeof(FNaniteRayTracingPageData)));
+			const uint CLASDataIndex = PageData.BaseCLASDataIndex + CandidateCluster.ClusterIndex;
+			FNaniteRayTracingASData CLASData = CLASDataBuffer.Load<FNaniteRayTracingASData>(CLASDataIndex * uint(sizeof(FNaniteRayTracingASData)));
+
+			check(CLASData.Address != 0);
+
+			if (CLASData.Address != 0)
+			{
+				// Count against the cut request.
+				// CompactBLASBuildsCS assigns the compacted build slot afterwards, so a request that ends up with no clusters never gets a BLAS build.
+				uint OutputAddressIndex;
+				InterlockedAdd(RWBLASClusterCounts[CandidateCluster.RequestIndex], 1, OutputAddressIndex);
+
+				if (OutputAddressIndex < RequestData.MaxClusters)
+				{
+					check(RequestData.BaseAddressIndex + OutputAddressIndex < MaxCLASAddresses);
+					RWCLASAddresses[RequestData.BaseAddressIndex + OutputAddressIndex] = CLASData.Address;
+				}
+			}
+		}
+	}
+};
+
+[numthreads(NANITE_CULLING_GROUP_SIZE, 1, 1)]
+void HierarchyTraversalCS(uint GroupID : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+#if CULLING_TYPE == NANITE_CULLING_TYPE_NODES
+	NodeCull<FTraversalCallback>(GroupID, GroupIndex);
+#elif CULLING_TYPE == NANITE_CULLING_TYPE_CLUSTERS
+	ClusterCull<FTraversalCallback>(GroupID, GroupIndex);
+#endif
+}
+
+#endif
+
+#ifdef MarkBLASCacheMissesCS
+
+StructuredBuffer<FNaniteRayTracingASCacheEntry> BLASCacheAllocationTable;
+StructuredBuffer<FNaniteRayTracingASCacheMetadata> BLASCacheMetadata;
+StructuredBuffer<uint> ReferenceErrors;
+uint BLASCacheEnabled;
+float CacheRelativeErrorTolerance;
+
+RWByteAddressBuffer RWBLASRebuildFlags;
+
+bool IsBLASCacheHit(
+	FNaniteRayTracingASCacheEntry CacheEntry,
+	FNaniteRayTracingASCacheMetadata Metadata,
+	float ReferenceError,
+	float RelativeErrorTolerance)
+{
+	if (Metadata.UpdateSequenceId != CacheEntry.UpdateSequenceId)
+		return false;
+
+	float CachedError = asfloat(Metadata.Key);
+	float ErrorDiff = abs(ReferenceError - CachedError);
+	float MaxError = max(ReferenceError, CachedError);
+	
+	bool Result = (MaxError < 1e-6f) ? true : (ErrorDiff / MaxError <= RelativeErrorTolerance);
+	return Result;
+}
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void MarkBLASCacheMissesCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (Index >= NumCutRequests)
+	{
+		return;
+	}
+
+	const FGeometryClusterCutRequest RequestData = CutRequests[Index];
+
+	const uint ReferenceErrorUint = ReferenceErrors[RequestData.RuntimeResourceID & NANITE_MAX_GPU_PAGES_MASK];
+	if (ReferenceErrorUint == (~0U))
+	{
+		// Clear value - no instances need this BLAS this frame
+		return;
+	}
+
+	bool bCacheHit = false;
+
+	BRANCH
+	if (BLASCacheEnabled)
+	{
+		bCacheHit = IsBLASCacheHit(
+			BLASCacheAllocationTable[RequestData.BLASDataIndex],
+			BLASCacheMetadata[RequestData.BLASDataIndex],
+			asfloat(ReferenceErrorUint),
+			CacheRelativeErrorTolerance);
+	}
+
+	if (!bCacheHit)
+	{
+		// Mark the base slot because the base request seeds the traversal in InitQueueCS.
+		RWBLASRebuildFlags.Store(RequestData.BaseBLASDataIndex * 4u, 1u);
+	}
+}
+
+#endif // MarkBLASCacheMissesCS
+
+#ifdef InitQueueCS
+
+RWByteAddressBuffer Nodes;
+
+StructuredBuffer<GPU_VIRTUAL_ADDRESS> ResourceAddressesBuffer;
+
+StructuredBuffer<FNaniteRayTracingASCacheEntry> BLASCacheAllocationTable;
+ByteAddressBuffer BLASRebuildFlags;
+StructuredBuffer<uint> ReferenceErrors;
+RWByteAddressBuffer RWBLASData;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void InitQueueCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (Index >= NumCutRequests)
+	{
+		return;
+	}
+
+	// One thread per cut request (assemblies generate one request per assembly part instance).
+	// A part instance reuses or rebuilds based on the cache state generated by MarkBLASCacheMissesCS so the whole geometry is a unit.
+	
+	const FGeometryClusterCutRequest RequestData = CutRequests[Index];
+	const bool bIsBaseBLAS = (RequestData.BLASDataIndex == RequestData.BaseBLASDataIndex);
+
+	const uint BLASDataByteOffset = RequestData.BLASDataIndex * uint(sizeof(FNaniteRayTracingASData));
+
+	FNaniteRayTracingASData BLASData = (FNaniteRayTracingASData)0;
+	BLASData.AllocationIndex = NANITE_RAYTRACING_AS_UNUSED_INDEX;
+
+	const uint ReferenceErrorUint = ReferenceErrors[RequestData.RuntimeResourceID & NANITE_MAX_GPU_PAGES_MASK];
+	if (ReferenceErrorUint == (~0U))
+	{
+		// Clear value - no instances need this BLAS this frame
+		// For now we'll deallocate any cached data. In the future we may want to lazily
+		// maintain it for a little while with some priority scheme.
+		RWBLASData.Store<FNaniteRayTracingASData>(BLASDataByteOffset, BLASData);
+		// The request is not seeded, so its counter never becomes a cluster measurement.
+		RWBLASClusterCounts[Index] = NANITE_RAYTRACING_CLUSTER_COUNT_NOT_EMITTED;
+		return;
+	}
+
+	// Always the base slot: every request of a geometry must reach the same verdict, 
+	// otherwise a part could reuse its cache entry while the base seeds a traversal that then emits clusters into it.
+	const bool bNeedsRebuild = BLASRebuildFlags.Load(RequestData.BaseBLASDataIndex * 4u) != 0u;
+
+	if (!bNeedsRebuild)
+	{
+		// Reuse: fill this BLAS from its OWN cache entry. No traversal or build needed.
+		const FNaniteRayTracingASCacheEntry CacheEntry = BLASCacheAllocationTable[RequestData.BLASDataIndex];
+
+		// A hit with no bytes is a cached-empty result: this part emitted nothing at a compatible error.
+		// It keeps the null address so the instance is skipped, but still counts as a hit so it does not
+		// drag the geometry into a rebuild every frame.
+		if (CacheEntry.ByteSize != 0)
+		{
+			const GPU_VIRTUAL_ADDRESS CacheBufferBase = ResourceAddressesBuffer[2];
+			BLASData.Address = CacheBufferBase + CacheEntry.ByteOffset;
+			BLASData.Size = CacheEntry.ByteSize;
+		}
+
+		BLASData.AllocationIndex = NANITE_RAYTRACING_AS_CACHE_HIT_INDEX;
+
+		RWBLASData.Store<FNaniteRayTracingASData>(BLASDataByteOffset, BLASData);
+		// Reused from the cache without a traversal, so its counter never becomes a cluster measurement.
+		RWBLASClusterCounts[Index] = NANITE_RAYTRACING_CLUSTER_COUNT_NOT_EMITTED;
+		return;
+	}
+
+	// Cache miss somewhere in this geometry, so every one of its BLASes is rebuilt this frame.
+	// Every request keeps the UNUSED sentinel until CompactBLASBuildsCS assigns a build slot to the ones that actually emitted clusters.
+	if (bIsBaseBLAS)
+	{
+		// Only the base part seeds the traversal.
+		uint NodeOffset;
+		if (AllocateCandidateNode<0u, 0u>(NodeOffset))
+		{
+			FCandidateNodeRT Node;
+			Node.NodeIndex = 0;
+			Node.RequestIndex = Index;
+			Node.HierarchyAssemblyTransformIndex = NANITE_HIERARCHY_MAX_ASSEMBLY_TRANSFORMS;
+			StoreCandidateNodeRT(Nodes, NodeOffset, Node);
+		}
+	}
+
+	RWBLASData.Store<FNaniteRayTracingASData>(BLASDataByteOffset, BLASData);
+}
+
+#endif // InitQueueCS
+
+#ifdef CompactBLASBuildsCS
+
+StructuredBuffer<GPU_VIRTUAL_ADDRESS> ResourceAddressesBuffer;
+StructuredBuffer<uint> BLASClusterCounts;
+
+RWByteAddressBuffer RWBLASData;
+RWStructuredBuffer<uint> RWBLASCountBuffer;
+RWStructuredBuffer<RAYTRACING_CLUSTER_OPS_BUILD_BLAS_DESC> RWBLASBuildBuffer;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void CompactBLASBuildsCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (Index >= NumCutRequests)
+	{
+		return;
+	}
+
+	const FGeometryClusterCutRequest RequestData = CutRequests[Index];
+	const uint AllocationIndexByteOffset = RequestData.BLASDataIndex * uint(sizeof(FNaniteRayTracingASData)) + NANITE_RAYTRACING_ASDATA_ALLOCATION_INDEX_OFFSET;
+
+	const uint ExistingAllocationIndex = RWBLASData.Load(AllocationIndexByteOffset);
+	const uint ClusterCount = BLASClusterCounts[Index];
+
+	// A cache hit is never seeded into the traversal, so it must not have emitted any clusters.
+	check(ExistingAllocationIndex != NANITE_RAYTRACING_AS_CACHE_HIT_INDEX || ClusterCount == NANITE_RAYTRACING_CLUSTER_COUNT_NOT_EMITTED);
+
+	BRANCH
+	if (ClusterCount == 0 
+		|| ClusterCount == NANITE_RAYTRACING_CLUSTER_COUNT_NOT_EMITTED
+		|| ExistingAllocationIndex == NANITE_RAYTRACING_AS_CACHE_HIT_INDEX)
+	{
+		// Nothing to build. The entry keeps the value InitQueueCS wrote and AllocateBLASCS takes it from there.
+		return;
+	}
+
+	BRANCH
+	if (ClusterCount > RequestData.MaxClusters)
+	{
+		// The base part reserves an upper bound of its cut (MaxRayTracingCutClusters, or the resident cluster count for assemblies). Only measured assembly part reservations can be exceeded.
+		check(RequestData.BLASDataIndex != RequestData.BaseBLASDataIndex);
+
+		// Over budget for this frame's reservation, so skip the part rather than overrun its address slice.
+		RWBLASData.Store(AllocationIndexByteOffset, NANITE_RAYTRACING_AS_SKIP_INDEX);
+		return;
+	}
+
+	uint BuildIndex;
+	WaveInterlockedAddScalar_(RWBLASCountBuffer[0], 1, BuildIndex);
+
+	const GPU_VIRTUAL_ADDRESS CLASAddressesBufferAddress = ResourceAddressesBuffer[1];
+	RAYTRACING_CLUSTER_OPS_BUILD_BLAS_DESC BuildBlasDesc = (RAYTRACING_CLUSTER_OPS_BUILD_BLAS_DESC)0;
+	BuildBlasDesc.ClusterCount = ClusterCount;
+	BuildBlasDesc.ClusterVAs = CLASAddressesBufferAddress + RequestData.BaseAddressIndex * uint(sizeof(GPU_VIRTUAL_ADDRESS));
+	RWBLASBuildBuffer[BuildIndex] = BuildBlasDesc;
+
+	// Only the allocation index changes here. Address and Size are filled in by AllocateBLASCS after the build.
+	RWBLASData.Store(AllocationIndexByteOffset, BuildIndex);
+
+	StatsBufferInterlockedInc(NANITERT_STAT_BLAS_BUILD_COUNT);
+}
+
+#endif // CompactBLASBuildsCS
+
+#ifdef StreamOutClusterCS
+
+StructuredBuffer<GPU_VIRTUAL_ADDRESS> ResourceAddresses;
+
+ByteAddressBuffer SegmentMappingBuffer;
+
+RWByteAddressBuffer RWVertexBuffer;
+RWByteAddressBuffer RWIndexBuffer;
+RWByteAddressBuffer RWGeometryIndexAndFlagsBuffer;
+
+RWStructuredBuffer<uint> RWClusterCount;
+RWStructuredBuffer<RAYTRACING_CLUSTER_OPS_BUILD_CLAS_DESC> RWCLASBuildDescs;
+
+uint MaxGeometryIndex;
+float VoxelBillboardCoverageScale;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void StreamOutClusterCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint RequestIndex = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (RequestIndex == 0)
+	{
+		RWClusterCount[0] = NumStreamOutRequests;
+	}
+
+	if (RequestIndex >= NumStreamOutRequests)
+	{
+		return;
+	}
+
+	StatsBufferInterlockedInc(NANITERT_STAT_CLAS_BUILD_COUNT);
+
+	GPU_VIRTUAL_ADDRESS VertexBufferAddress = ResourceAddresses[0];
+	GPU_VIRTUAL_ADDRESS IndexBufferAddress = ResourceAddresses[1];
+	GPU_VIRTUAL_ADDRESS GeometryIndexAndFlagsBufferAddress = ResourceAddresses[2];
+
+	//while (true)
+	{
+		/*uint RequestIndex;
+		WaveInterlockedAddScalar_(RWClusterCount[1], 1, RequestIndex);
+
+		if (RequestIndex >= NumRequests)
+		{
+			break;
+		}*/
+
+		const FClusterStreamOutRequest RequestData = StreamOutRequests[RequestIndex];
+		FCluster Cluster = GetCluster(RequestData.GPUPageIndex, RequestData.ClusterIndex);
+
+		FVoxelBillboard VoxelBillboard = (FVoxelBillboard)0;
+
+		if (Cluster.bVoxel)
+		{
+			// Before NumVerts is overwritten, since it holds the voxel count the coverage estimate is based on.
+			VoxelBillboard = GetVoxelBillboard(Cluster, VoxelBillboardCoverageScale);
+
+			Cluster.NumVerts = NANITE_VOXEL_BILLBOARD_NUM_VERTS;
+			Cluster.NumTris = NANITE_VOXEL_BILLBOARD_NUM_TRIS;
+		}
+		else if (Cluster.bCurve)
+		{
+			// TODO: Handle curves or skip building/allocating these CLAS since they won't contain any geometry
+			Cluster.NumVerts = 0;
+			Cluster.NumTris = 0;
+		}
+
+		for (uint VertexIndex = 0; VertexIndex < Cluster.NumVerts; ++VertexIndex)
+		{
+			const float3 Pos = Cluster.bVoxel ? DecodeVoxelBillboardPosition(Cluster, VoxelBillboard, VertexIndex) : DecodePosition(VertexIndex, Cluster);
+
+			RWVertexBuffer.Store3(RequestData.VertexBufferOffset + VertexIndex * 12, asuint(Pos));
+		}
+
+		for (uint TriangleIndex = 0; TriangleIndex < Cluster.NumTris; ++TriangleIndex)
+		{
+			const uint3 TriangleIndices = Cluster.bVoxel ? DecodeVoxelBillboardTriangleIndices(TriangleIndex) : DecodeTriangleIndices(Cluster, TriangleIndex);
+
+			RWIndexBuffer.Store3(RequestData.IndexBufferOffset + TriangleIndex * 12, TriangleIndices);
+
+			// Voxel material ranges are indexed by brick, so the billboards take the material of the first brick.
+			const uint RelativeMaterialIndex = GetRelativeMaterialIndex(Cluster, Cluster.bVoxel ? 0u : TriangleIndex);
+			const uint SegmentIndex = SegmentMappingBuffer.Load<uint>((RequestData.SegmentMappingOffset + RelativeMaterialIndex) * uint(sizeof(uint)));
+			check(SegmentIndex <= MaxGeometryIndex);
+
+			// Billboard winding has no relation to the voxels, so face culling would drop the quads facing away from the ray.
+			const uint GeometryFlags = Cluster.bVoxel ? RAYTRACING_CLUSTER_OPS_GEOMETRY_FLAG_CULL_DISABLE : 0u;
+
+			RWGeometryIndexAndFlagsBuffer.Store(RequestData.GeometryIndexAndFlagsBufferOffset + TriangleIndex * 4, SegmentIndex | GeometryFlags);
+		}
+
+		RAYTRACING_CLUSTER_OPS_BUILD_CLAS_DESC BuildDesc;
+		BuildDesc.ClusterId = 0;
+		BuildDesc.ClusterId |= RequestData.GPUPageIndex;
+		BuildDesc.ClusterId |= RequestData.ClusterIndex << NANITE_MAX_GPU_PAGES_BITS;
+		BuildDesc.ClusterFlags = 0;
+
+		BuildDesc.TriangleCount = Cluster.NumTris;
+		BuildDesc.VertexCount = Cluster.NumVerts;
+		BuildDesc.PositionTruncateBitCount = 0;
+		BuildDesc.IndexFormat = 4; // TODO
+
+		BuildDesc.IndexBuffer = IndexBufferAddress + RequestData.IndexBufferOffset;
+		BuildDesc.IndexBufferStride = 4; // TODO
+
+		BuildDesc.VertexBuffer = VertexBufferAddress + RequestData.VertexBufferOffset;
+		BuildDesc.VertexBufferStride = 12; // TODO
+
+		if (false)
+		{
+			// whole cluster uses the same material
+			BuildDesc.BaseGeometryIndexAndFlags = 0; // TODO
+
+			BuildDesc.GeometryIndexAndFlagsBuffer = 0; // nullptr
+			BuildDesc.GeometryIndexAndFlagsBufferStride = 0;
+		}
+		else
+		{
+			BuildDesc.BaseGeometryIndexAndFlags = 0;
+
+			BuildDesc.GeometryIndexAndFlagsBuffer = GeometryIndexAndFlagsBufferAddress + RequestData.GeometryIndexAndFlagsBufferOffset;
+			BuildDesc.GeometryIndexAndFlagsBufferStride = 4;
+		}
+
+		BuildDesc.OpacityMicromapIndexFormat = 4; // TODO
+		BuildDesc.OpacityMicromapArray = 0; // nullptr
+		BuildDesc.OpacityMicromapIndexBuffer = 0; // nullptr
+		BuildDesc.OpacityMicromapIndexBufferStride = 0;
+
+		RWCLASBuildDescs[RequestIndex] = BuildDesc;
+	}
+}
+
+#endif // NaniteStreamOutClusterCS
+
+#if defined(AllocateClusterCS) || defined(FreeClusterCS)
+
+StructuredBuffer<uint> CLASSizes;
+StructuredBuffer<GPU_VIRTUAL_ADDRESS> CLASAddresses;
+uint NumCLAS;
+
+RWStructuredBuffer<int> RWAllocator;
+uint BlockSize;
+uint PoolNumBlocks;
+uint CLASBufferSize;
+
+uint CLASAlignment;
+
+StructuredBuffer<GPU_VIRTUAL_ADDRESS> ResourceAddresses;
+
+RWStructuredBuffer<uint> RWMoveCount;
+RWStructuredBuffer<GPU_VIRTUAL_ADDRESS> RWSrcAddresses;
+RWStructuredBuffer<GPU_VIRTUAL_ADDRESS> RWDstAddresses;
+
+RWByteAddressBuffer RWPageDataBuffer;
+RWByteAddressBuffer RWCLASData;
+
+StructuredBuffer<FAllocateClustersRequest> AllocateClustersRequests;
+uint NumAllocateClustersRequests;
+
+RWStructuredBuffer<FNaniteRayTracingPageAllocationResult> RWPageAllocationResults;
+uint MaxPageAllocationResults;
+uint BaseResultIndex;
+
+void StorePageAllocationResult(FAllocateClustersRequest RequestData, uint ResultIndex, uint NumRequiredBlocks, uint Flags)
+{
+	check(ResultIndex < MaxPageAllocationResults);
+
+	if (ResultIndex < MaxPageAllocationResults)
+	{
+		FNaniteRayTracingPageAllocationResult Result;
+		Result.GPUPageIndex = RequestData.GPUPageIndex;
+		Result.Version = RequestData.Version;
+		Result.NumRequiredBlocks = NumRequiredBlocks;
+		Result.Flags = Flags;
+
+		RWPageAllocationResults[ResultIndex] = Result;
+	}
+}
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void AllocateClusterCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint RequestIndex = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (RequestIndex >= NumAllocateClustersRequests)
+	{
+		return;
+	}
+
+	const GPU_VIRTUAL_ADDRESS BaseAddress = ResourceAddresses[3];
+
+	const FAllocateClustersRequest RequestData = AllocateClustersRequests[RequestIndex];
+
+	// count number of allocations required
+	int NumRequiredBlocks = RequestData.NumClusters > 0 ? 1 : 0;
+	uint AllocationOffset = 0;
+
+	for (uint ClusterIndex = 0; ClusterIndex < RequestData.NumClusters; ++ClusterIndex)
+	{
+		const uint CLASIndex = RequestData.BaseCLASIndex + ClusterIndex;
+		check(CLASIndex < NumCLAS);
+
+		const uint CLASSize = max(1, CLASSizes[CLASIndex]);
+		check(CLASSize <= BlockSize);
+
+		if (AllocationOffset + CLASSize > BlockSize)
+		{
+			// need new allocation
+			++NumRequiredBlocks;
+			AllocationOffset = 0;
+		}
+
+		AllocationOffset += CLASSize;
+		AllocationOffset = ((AllocationOffset + CLASAlignment - 1) / CLASAlignment) * CLASAlignment;
+	}
+
+	checkSlow(NumRequiredBlocks >= 0);
+
+	FNaniteRayTracingPageData PageData = RWPageDataBuffer.Load<FNaniteRayTracingPageData>(RequestData.GPUPageIndex * uint(sizeof(FNaniteRayTracingPageData)));
+
+	// try to allocate enough blocks
+	int FreeAllocationIndex;
+	InterlockedAdd(RWAllocator[0], -NumRequiredBlocks, FreeAllocationIndex); // TODO: Use WaveInterlockedSubtract here?
+
+	if (FreeAllocationIndex < NumRequiredBlocks)
+	{
+		// unable to allocate enough free blocks
+		InterlockedAdd(RWAllocator[0], NumRequiredBlocks); // restore allocator state before early-out
+
+		// still need to clear RWCLASData entries because they might have uninitialized data when the buffer grows
+
+		for (uint ClusterIndex = 0; ClusterIndex < RequestData.NumClusters; ++ClusterIndex)
+		{
+			FNaniteRayTracingASData CLASData;
+			CLASData.Address = 0;
+			CLASData.Size = 0;
+			CLASData.AllocationIndex = uint(-1);
+
+			const uint CLASDataIndex = PageData.BaseCLASDataIndex + ClusterIndex;
+			RWCLASData.Store<FNaniteRayTracingASData>(CLASDataIndex * uint(sizeof(CLASData)), CLASData);
+		}
+
+		StorePageAllocationResult(RequestData, BaseResultIndex + RequestIndex, (uint)NumRequiredBlocks, NANITE_RAYTRACING_PAGE_ALLOC_FLAG_NONE);
+
+		return;
+	}
+	
+	PageData.NumAllocatedBlocks = NumRequiredBlocks;
+
+	RWPageDataBuffer.Store<FNaniteRayTracingPageData>(RequestData.GPUPageIndex * uint(sizeof(FNaniteRayTracingPageData)), PageData);
+
+	// Calculate destination address of each cluster
+
+	int AllocationIndex = -1;
+
+	for (uint ClusterIndex = 0; ClusterIndex < RequestData.NumClusters; ++ClusterIndex)
+	{
+		const uint CLASIndex = RequestData.BaseCLASIndex + ClusterIndex;
+		check(CLASIndex < NumCLAS);
+
+		const uint CLASSize = max(1, CLASSizes[CLASIndex]);
+		check(CLASSize <= BlockSize);
+
+		if (AllocationIndex == -1 || AllocationOffset + CLASSize > BlockSize)
+		{
+			check(FreeAllocationIndex > 0);
+			
+			// need new allocation
+			AllocationIndex = RWAllocator[FreeAllocationIndex];
+			AllocationOffset = 0;
+
+			--FreeAllocationIndex;
+		}
+
+		check(AllocationIndex >= 0);
+
+		const GPU_VIRTUAL_ADDRESS DstAddress = BaseAddress + AllocationIndex * BlockSize + AllocationOffset;
+		check(DstAddress != 0);
+
+		uint MoveIndex;
+		WaveInterlockedAddScalar_(RWMoveCount[0], 1, MoveIndex);
+
+		RWSrcAddresses[MoveIndex] = CLASAddresses[CLASIndex];
+		RWDstAddresses[MoveIndex] = DstAddress;
+
+		AllocationOffset += CLASSize;
+		AllocationOffset = ((AllocationOffset + CLASAlignment - 1) / CLASAlignment) * CLASAlignment;
+
+		FNaniteRayTracingASData CLASData;
+		CLASData.Address = DstAddress;
+		CLASData.Size = CLASSize;
+		CLASData.AllocationIndex = AllocationIndex;
+
+		const uint CLASDataIndex = PageData.BaseCLASDataIndex + ClusterIndex;
+		RWCLASData.Store<FNaniteRayTracingASData>(CLASDataIndex * uint(sizeof(CLASData)), CLASData);
+	}
+
+	StorePageAllocationResult(RequestData, BaseResultIndex + RequestIndex, (uint)NumRequiredBlocks, NANITE_RAYTRACING_PAGE_ALLOC_FLAG_ALLOCATED);
+}
+
+StructuredBuffer<FFreeClustersRequest> FreeClustersRequests;
+uint NumFreeClustersRequests;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void FreeClusterCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint RequestIndex = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (RequestIndex >= NumFreeClustersRequests)
+	{
+		return;
+	}
+
+	const FFreeClustersRequest RequestData = FreeClustersRequests[RequestIndex];
+
+	FNaniteRayTracingPageData PageData = RWPageDataBuffer.Load<FNaniteRayTracingPageData>(RequestData.GPUPageIndex * uint(sizeof(FNaniteRayTracingPageData)));
+	PageData.NumAllocatedBlocks = 0;
+
+	RWPageDataBuffer.Store<FNaniteRayTracingPageData>(RequestData.GPUPageIndex * uint(sizeof(FNaniteRayTracingPageData)), PageData);
+
+	uint PrevAllocationIndex = uint(-1);
+
+	for (uint ClusterIndex = 0; ClusterIndex < PageData.NumClusters; ++ClusterIndex)
+	{
+		const uint CLASDataIndex = PageData.BaseCLASDataIndex + ClusterIndex;
+
+		FNaniteRayTracingASData CLASData = RWCLASData.Load<FNaniteRayTracingASData>(CLASDataIndex * uint(sizeof(FNaniteRayTracingASData)));
+
+		if (CLASData.AllocationIndex != uint(-1) && CLASData.AllocationIndex != PrevAllocationIndex)
+		{
+			int FreeAllocationIndex;
+			WaveInterlockedAdd_(RWAllocator[0], 1, FreeAllocationIndex);
+			FreeAllocationIndex += 1;
+			check(FreeAllocationIndex > 0);
+			check(FreeAllocationIndex <= PoolNumBlocks);
+
+			RWAllocator[FreeAllocationIndex] = CLASData.AllocationIndex;
+		}
+
+		PrevAllocationIndex = CLASData.AllocationIndex;
+
+		CLASData.Address = 0;
+		CLASData.Size = 0;
+		CLASData.AllocationIndex = uint(-1);
+
+		RWCLASData.Store<FNaniteRayTracingASData>(CLASDataIndex * uint(sizeof(CLASData)), CLASData);
+	}
+}
+
+#endif // AllocateClusterCS || FreeClusterCS
+
+#ifdef AllocateBLASCS
+
+StructuredBuffer<uint> BLASSizes;
+StructuredBuffer<GPU_VIRTUAL_ADDRESS> BLASAddresses;
+uint NumBLAS;
+
+uint BLASAlignment;
+
+StructuredBuffer<GPU_VIRTUAL_ADDRESS> ResourceAddresses;
+
+RWStructuredBuffer<uint> RWMoveCount;
+RWStructuredBuffer<GPU_VIRTUAL_ADDRESS> RWSrcAddresses;
+RWStructuredBuffer<GPU_VIRTUAL_ADDRESS> RWDstAddresses;
+
+RWByteAddressBuffer RWBLASCacheRequest;
+RWByteAddressBuffer RWBLASData;
+RWByteAddressBuffer RWResourceData;
+
+StructuredBuffer<FNaniteRayTracingASCacheEntry> BLASCacheAllocationTable;
+RWStructuredBuffer<FNaniteRayTracingASCacheMetadata> RWBLASCacheMetadata;
+StructuredBuffer<uint> ReferenceErrors;
+uint BLASCacheEnabled;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void AllocateBLASCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint BLASIndex = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (BLASIndex >= NumBLAS)
+	{
+		return;
+	}
+
+	const FGeometryClusterCutRequest RequestData = CutRequests[BLASIndex];
+	const uint RootPageIndex = RequestData.RuntimeResourceID & NANITE_MAX_GPU_PAGES_MASK;
+	
+	// Both BLAS data and the BLAS cache are keyed by BLAS data index.
+	const uint CacheIndex = RequestData.BLASDataIndex;
+
+	const FNaniteRayTracingASData ExistingBLASData = RWBLASData.Load<FNaniteRayTracingASData>(CacheIndex * uint(sizeof(FNaniteRayTracingASData)));
+	const uint BuildIndex = ExistingBLASData.AllocationIndex;
+
+	const FNaniteRayTracingASCacheEntry CacheEntry = BLASCacheAllocationTable[CacheIndex];
+
+	BRANCH
+	if (BuildIndex < NANITE_RAYTRACING_AS_FIRST_SPECIAL_INDEX || BuildIndex == NANITE_RAYTRACING_AS_CACHE_HIT_INDEX)
+	{
+		const uint PartIndex = RequestData.BLASDataIndex - RequestData.BaseBLASDataIndex;
+		const uint NumBLASOffset = RootPageIndex * uint(sizeof(FNaniteRayTracingResourceData)) + NANITE_RAYTRACING_RESOURCE_NUM_BLAS_OFFSET;
+
+		// Currently we store the highest BLAS index active in the current cut for this resource.
+		// TODO: Maintain compacted list of active BLAS for this resource instead.
+		RWResourceData.InterlockedMax(NumBLASOffset, PartIndex + 1);
+	}
+
+	if (BuildIndex == NANITE_RAYTRACING_AS_UNUSED_INDEX)
+	{
+		if (BLASCacheEnabled)
+		{
+			// No build for this BLAS so just store an empty cache request to release any bytes the slot holds. 
+			// This covers both an unreferenced geometry and a part that was rebuilt and emitted nothing, and neither should keep an allocation.
+			FNaniteRayTracingASCacheRequest CacheRequest = (FNaniteRayTracingASCacheRequest)0;
+			RWBLASCacheRequest.Store<FNaniteRayTracingASCacheRequest>(CacheIndex * uint(sizeof(FNaniteRayTracingASCacheRequest)), CacheRequest);
+
+			// Reaching here with a referenced geometry means the cut ran and this part genuinely produced no clusters.
+			// Once we confirm that the entry was released (CacheEntry.ByteSize == 0) we update the metadata so this is considered a cache hit next frame
+			// (othewise it would be treated as a miss every frame and cause the whole geometry to rebuld).
+			if (ReferenceErrors[RootPageIndex] != (~0U) && CacheEntry.ByteSize == 0)
+			{
+				FNaniteRayTracingASCacheMetadata CacheMetadata = (FNaniteRayTracingASCacheMetadata)0;
+				CacheMetadata.Key = ReferenceErrors[RootPageIndex];
+				CacheMetadata.UpdateSequenceId = CacheEntry.UpdateSequenceId;
+
+				RWBLASCacheMetadata[CacheIndex] = CacheMetadata;
+			}
+		}
+		StatsBufferInterlockedInc(NANITERT_STAT_BLAS_UNUSED_COUNT);
+		return;
+	}
+	else if (BuildIndex == NANITE_RAYTRACING_AS_SKIP_INDEX)
+	{
+		if (BLASCacheEnabled)
+		{
+			// No build for this BLAS so just store an empty cache request to release any bytes the slot holds.
+			// TODO: Figure out some estimate size for when build is not skipped
+			FNaniteRayTracingASCacheRequest CacheRequest = (FNaniteRayTracingASCacheRequest)0;
+			RWBLASCacheRequest.Store<FNaniteRayTracingASCacheRequest>(CacheIndex * uint(sizeof(FNaniteRayTracingASCacheRequest)), CacheRequest);
+		}
+		StatsBufferInterlockedInc(NANITERT_STAT_BLAS_SKIPPED_COUNT);
+		return;
+	}
+	else if (BuildIndex == NANITE_RAYTRACING_AS_CACHE_HIT_INDEX)
+	{
+		// BLAS cache must be enabled if we hit this path
+		FNaniteRayTracingASCacheRequest CacheRequest;
+		CacheRequest.Size = CacheEntry.ByteSize;
+		RWBLASCacheRequest.Store<FNaniteRayTracingASCacheRequest>(CacheIndex * uint(sizeof(FNaniteRayTracingASCacheRequest)), CacheRequest);
+
+		StatsBufferInterlockedInc(NANITERT_STAT_BLAS_CACHED_COUNT);
+		StatsBufferInterlockedAdd(NANITERT_STAT_BLAS_CACHED_SIZE, CacheEntry.ByteSize);
+
+		return;
+	}
+
+	// Built BLAS: compute final address and add MoveOp
+	uint BLASSize = BLASSizes[BuildIndex];
+	BLASSize = ((BLASSize + BLASAlignment - 1) / BLASAlignment) * BLASAlignment;
+
+	// Since the cache hit check is on the GPU, we could accept any buffer
+	// that is *at least* large enough, and add some wiggle room in allocation but
+	// for now we'll only accept an exact match.
+	bool bNeedsMoveToCacheBuffer = (CacheEntry.ByteSize == BLASSize);
+
+	GPU_VIRTUAL_ADDRESS FinalAddress = BLASAddresses[BuildIndex];
+	if (bNeedsMoveToCacheBuffer)
+	{
+		// First frame of new cache slot: copy freshly-built staging BLAS into the cache buffer
+		GPU_VIRTUAL_ADDRESS CacheBufferBase = ResourceAddresses[2];
+		FinalAddress = CacheBufferBase + CacheEntry.ByteOffset;
+
+		uint MoveIndex;
+		WaveInterlockedAddScalar_(RWMoveCount[0], 1, MoveIndex);
+		RWSrcAddresses[MoveIndex] = BLASAddresses[BuildIndex];
+		RWDstAddresses[MoveIndex] = FinalAddress;
+
+		// Confirm this slot is now built in the cache buffer
+		if (BLASCacheEnabled)
+		{
+			FNaniteRayTracingASCacheMetadata CacheMetadata = (FNaniteRayTracingASCacheMetadata)0;
+			CacheMetadata.Key = ReferenceErrors[RootPageIndex];
+			CacheMetadata.UpdateSequenceId = CacheEntry.UpdateSequenceId;
+			
+			RWBLASCacheMetadata[CacheIndex] = CacheMetadata;
+		}
+
+		StatsBufferInterlockedAdd(NANITERT_STAT_BLAS_CACHED_SIZE, BLASSize);
+	}
+	else
+	{
+		// Transient BLAS stays in staging buffer at its build address
+		StatsBufferInterlockedAdd(NANITERT_STAT_BLAS_STAGING_SIZE, BLASSize);
+	}
+
+	// Overwrite the partial FNaniteRayTracingASData written by InitQueueCS with final values
+	FNaniteRayTracingASData BLASData;
+	BLASData.Address = FinalAddress;
+	BLASData.Size = BLASSize;
+	BLASData.AllocationIndex = BuildIndex;  // preserve: built this frame
+
+	RWBLASData.Store<FNaniteRayTracingASData>(CacheIndex * uint(sizeof(BLASData)), BLASData);
+
+	// Store final cache request size
+	if (BLASCacheEnabled)
+	{
+		FNaniteRayTracingASCacheRequest CacheRequest;
+		CacheRequest.Size = BLASSize;
+		RWBLASCacheRequest.Store<FNaniteRayTracingASCacheRequest>(CacheIndex * uint(sizeof(FNaniteRayTracingASCacheRequest)), CacheRequest);
+	}
+}
+
+#endif // AllocateBLASCS
+
+#ifdef ResetAllocatorCS
+
+RWStructuredBuffer<int> RWAllocator;
+uint NumBlocks;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void ResetAllocatorCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (Index == 0)
+	{
+		RWAllocator[0] = NumBlocks;
+	}
+
+	if (Index < NumBlocks)
+	{
+		RWAllocator[Index + 1] = Index;
+	}
+}
+
+#endif // ResetAllocatorCS
+
+#ifdef ClampAllocatorCS
+
+RWStructuredBuffer<int> RWAllocator;
+uint NumBlocks;
+
+[numthreads(1, 1, 1)]
+void ClampAllocatorCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID, uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	check(RWAllocator[0] <= int(NumBlocks + 1));
+	RWAllocator[0] = max(RWAllocator[0], 0);
+}
+
+#endif // ClampAllocatorCS
+
+#ifdef DebugHistogramCS
+
+ByteAddressBuffer ASDataBuffer;
+uint NumAS;
+
+RWStructuredBuffer<uint> RWHistogram;
+float2 HistogramScaleBias;
+uint HistogramSize;
+
+RWStructuredBuffer<uint> RWSizeSum;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void DebugHistogramCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUP_SIZE);
+
+	if (Index >= NumAS)
+	{
+		return;
+	}
+
+	FNaniteRayTracingASData ASData = ASDataBuffer.Load<FNaniteRayTracingASData>(Index * uint(sizeof(FNaniteRayTracingASData)));
+
+	if (ASData.Size == 0)
+	{
+		return;
+	}
+
+	//uint PositionInHistogram = ASData.Size * HistogramScaleBias.x + HistogramScaleBias.y;
+	//uint PositionInHistogram = ASData.Size > 1 ? (1u << (firstbithigh(ASData.Size - 1) + 1)) : 1; // next power of two
+	uint PositionInHistogram = ASData.Size > 1 ? (firstbithigh(ASData.Size - 1) + 1) : 0; // next power of two bit
+
+	if (PositionInHistogram >= HistogramSize)
+	{
+		return;
+	}
+
+	InterlockedAdd(RWHistogram[PositionInHistogram], 1);
+
+	WaveInterlockedAdd(RWSizeSum[0], ASData.Size);
+}
+
+#endif // DebugHistogramCS
+
+
+#ifdef DebugCS
+
+uint CLASBufferSize;
+uint NumCLAS;
+
+uint CLASPoolBlockSize;
+uint CLASPoolNumBlocks;
+uint CLASNumRequiredBlocks;
+
+StructuredBuffer<int> CLASAllocator;
+StructuredBuffer<uint> CLASHistogram;
+StructuredBuffer<uint> CLASSizeSum;
+
+uint BLASCacheBufferSize;
+uint BLASStagingBufferSize;
+uint NumBLAS;
+
+StructuredBuffer<uint> BLASHistogram;
+
+StructuredBuffer<uint> StatsBuffer;
+
+uint MaxAppendInstances;
+
+uint ShowHistograms;
+
+float QualityScale;
+float MinQualityScale;
+
+float3 ColorMapTurboRemapped(float t)
+{
+	return ColorMapTurbo(lerp(0.2, 0.9, t));
+}
+
+void PrintSizeMBAndPercent(inout FShaderPrintContext Context, float SizeBytes, float BufferSizeBytes)
+{
+	float Fraction = (BufferSizeBytes > 0.0f) ? max(SizeBytes / BufferSizeBytes, 0.0f) : 0.0f;
+	FFontColor Color = InitFontColor(ColorMapTurboRemapped(saturate(Fraction)));
+	Print(Context, SizeBytes / (1024.0f * 1024.0f), Color, 6, 2);
+	Print(Context, TEXT(" MB ("));
+	Print(Context, (int)(Fraction * 100.0f), Color, 3);
+	Print(Context, TEXT("%)"));
+}
+
+[numthreads(1, 1, 1)]
+void DebugCS(uint GroupIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID, uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	FShaderPrintContext Context = InitShaderPrintContext(true, float2(0.1, 0.1));
+
+	Print(Context, TEXT("Nanite Ray Tracing"));
+	Newline(Context);
+
+	Print(Context, TEXT("- Quality Scale: "));
+	Print(Context, QualityScale, InitFontColor(ColorMapTurboRemapped(1.0f - LinearStep(MinQualityScale, 1.0f, QualityScale))), 6, 2);
+	Newline(Context);
+
+	Print(Context, TEXT("- CLAS: "));
+	Newline(Context);
+
+	const float CLASPoolBlockSizeKB = CLASPoolBlockSize / 1024.0f;
+	const float CLASBufferSizeKB = CLASBufferSize / 1024.0f;
+
+	const int CLASNumFreeBlocks = max(CLASAllocator[0], 0);
+	const float CLASAllocatedSizeKB = (CLASPoolNumBlocks - CLASNumFreeBlocks) * CLASPoolBlockSizeKB;
+	const float CLASRequiredSizeKB = CLASNumRequiredBlocks * CLASPoolBlockSizeKB;
+	const float CLASActualSizeKB = CLASSizeSum[0] / 1024.0f;
+	const float CLASWasteKB = CLASAllocatedSizeKB - CLASActualSizeKB;
+	const float CLASWasteFactor = (CLASAllocatedSizeKB > 0.0f) ? (CLASWasteKB / CLASAllocatedSizeKB) : 0.0f;
+
+	Print(Context, TEXT("    - Allocated: "));
+	PrintSizeMBAndPercent(Context, CLASAllocatedSizeKB * 1024.0f, CLASBufferSize);
+	Newline(Context);
+	Print(Context, TEXT("      Required:  "));
+	PrintSizeMBAndPercent(Context, CLASRequiredSizeKB * 1024.0f, CLASBufferSize);
+	Newline(Context);
+	Print(Context, TEXT("      Buffer:    "));
+	Print(Context, CLASBufferSize / (1024.0f * 1024.0f), FontWhite, 6, 2);
+	Print(Context, TEXT(" MB"));
+	Newline(Context);
+
+	/*
+	Print(Context, TEXT("    - Actual: "));
+	Print(Context, CLASActualSizeKB / 1024.0f, InitFontColor(ColorMapTurboRemapped(CLASAllocatedSizeKB / CLASBufferSizeKB)), 6, 2);
+	Print(Context, TEXT(" MB"));
+	Newline(Context);
+	*/
+
+	if (ShowHistograms)
+	{
+		Print(Context, TEXT("    - Waste:     "));
+		Print(Context, CLASWasteFactor * 100.0f, InitFontColor(ColorMapTurboRemapped(CLASWasteFactor * 5.0f)), 6, 2);
+		Print(Context, TEXT(" %"));
+		Newline(Context);
+	}
+
+	Print(Context, TEXT("    - #: "));
+	Print(Context, NumCLAS);
+	Newline(Context);
+
+	Print(Context, TEXT("    - # Built: "));
+	Print(Context, StatsBuffer[NANITERT_STAT_CLAS_BUILD_COUNT]);
+	Newline(Context);
+
+	if (ShowHistograms)
+	{
+		Print(Context, TEXT("    - Size Distribution: "));
+		Newline(Context);
+
+		for (uint Index = 0; Index < 32; ++Index)
+		{
+			uint BinValue = 1U << Index;
+			uint BinCount = CLASHistogram[Index];
+			if (BinCount > 0)
+			{
+				Print(Context, TEXT("        - "));
+				Print(Context, BinValue);
+				Print(Context, TEXT(": "));
+				Print(Context, BinCount);
+				Newline(Context);
+			}
+		}
+	}
+
+	// ---------------------------------------
+	Newline(Context);
+	// ---------------------------------------
+
+	const uint BLASCachedSize = StatsBuffer[NANITERT_STAT_BLAS_CACHED_SIZE];
+
+	Print(Context, TEXT("- BLAS: "));
+	Newline(Context);
+
+	Print(Context, TEXT("    - Cached:    "));
+	PrintSizeMBAndPercent(Context, float(BLASCachedSize), float(BLASCacheBufferSize));
+	Newline(Context);
+	Print(Context, TEXT("      Buffer:    "));
+	Print(Context, BLASCacheBufferSize / (1024.0f * 1024.0f), FontWhite, 6, 2);
+	Print(Context, TEXT(" MB"));
+	Newline(Context);
+	const uint BLASStagingSize = StatsBuffer[NANITERT_STAT_BLAS_STAGING_SIZE];
+
+	Print(Context, TEXT("    - Staging:   "));
+	PrintSizeMBAndPercent(Context, float(BLASStagingSize), float(BLASStagingBufferSize));
+	Newline(Context);
+	Print(Context, TEXT("      Buffer:    "));
+	Print(Context, BLASStagingBufferSize / (1024.0f * 1024.0f), FontWhite, 6, 2);
+	Print(Context, TEXT(" MB"));
+	Newline(Context);
+
+	Print(Context, TEXT("    - #: "));
+	Print(Context, NumBLAS);
+	Newline(Context);
+
+	Print(Context, TEXT("    - # Cached:  "));
+	Print(Context, StatsBuffer[NANITERT_STAT_BLAS_CACHED_COUNT]);
+	Newline(Context);
+
+	Print(Context, TEXT("    - # Built:   "));
+	Print(Context, StatsBuffer[NANITERT_STAT_BLAS_BUILD_COUNT]);
+	Newline(Context);
+
+	Print(Context, TEXT("    - # Unused:  "));
+	Print(Context, StatsBuffer[NANITERT_STAT_BLAS_UNUSED_COUNT]);
+	Newline(Context);
+
+	Print(Context, TEXT("    - # Skipped: "));
+	Print(Context, StatsBuffer[NANITERT_STAT_BLAS_SKIPPED_COUNT]);
+	Newline(Context);
+
+	if (ShowHistograms)
+	{
+		Print(Context, TEXT("    - Size Distribution: "));
+		Newline(Context);
+
+		for (uint Index = 0; Index < 32; ++Index)
+		{
+			uint BinValue = 1U << Index;
+			uint BinCount = BLASHistogram[Index];
+			if (BinCount > 0)
+			{
+				Print(Context, TEXT("        - "));
+				Print(Context, BinValue);
+				Print(Context, TEXT(": "));
+				Print(Context, BinCount);
+				Newline(Context);
+			}
+		}
+	}
+
+	// ---------------------------------------
+	Newline(Context);
+	// ---------------------------------------
+
+	Print(Context, TEXT("- Instances: "));
+	Newline(Context);
+
+	// Worst case across every layer/view, accumulated by NaniteRayTracingAppendInstancesFeedbackCS.
+	// Counts requested slots, so it can exceed MaxAppendInstances when the budget is blown.
+	const uint NumAppendInstances = StatsBuffer[NANITERT_STAT_APPEND_INSTANCE_PEAK];
+
+	Print(Context, TEXT("    - # Append: "));
+	Print(Context, NumAppendInstances, FontWhite, 7);
+	Print(Context, TEXT(" / "));
+	Print(Context, MaxAppendInstances, FontWhite, 7);
+	Newline(Context);
+
+	AddTextBackground(Context, float4(0, 0, 0, 0.20f));
+}
+
+#endif // DebugCS

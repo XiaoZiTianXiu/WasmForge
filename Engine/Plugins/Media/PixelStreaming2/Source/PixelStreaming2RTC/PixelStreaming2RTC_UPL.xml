@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--PixelStreaming2RTC plugin additions-->
+<root xmlns:android="http://schemas.android.com/apk/res/android">
+	<!-- init section is always evaluated once per architecture -->
+	<init>
+		<log text="PixelStreaming2RTC init"/>
+		<setBool result="bSupported" value="true"/>
+	</init>
+
+	<!-- optional additions to proguard -->
+	<proguardAdditions>
+		<insert><![CDATA[
+# WebRTC class preservation - required for PixelStreaming2RTC
+-keep class org.webrtc.** {
+    *;
+}
+
+-keep class org.webrtc.WebRtcClassLoader {
+    public static *** getClassLoader(...);
+}
+
+-keepclassmembers class org.webrtc.** {
+    *** getClassLoader(...);
+    public <init>(...);
+    public <methods>;
+}
+
+-dontwarn org.webrtc.**
+		]]></insert>
+	</proguardAdditions>
+</root>

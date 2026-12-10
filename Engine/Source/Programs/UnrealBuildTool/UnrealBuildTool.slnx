@@ -1,0 +1,39 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Analyze" />
+    <BuildType Name="Debug" />
+    <BuildType Name="Development" />
+    <BuildType Name="Release" />
+  </Configurations>
+  <Folder Name="/Shared/">
+    <File Path="../Shared/.editorconfig" />
+    <File Path="../Shared/Directory.Build.props" />
+    <File Path="../Shared/UnrealEngine.CSharp.targets" />
+    <File Path="../Shared/UnrealEngine.csproj.props" />
+    <Project Path="../Shared/EpicGames.Analytics.Telemetry/EpicGames.Analytics.Telemetry.csproj" />
+    <Project Path="../Shared/EpicGames.Build/EpicGames.Build.csproj" />
+    <Project Path="../Shared/EpicGames.Core/EpicGames.Core.csproj" />
+    <Project Path="../Shared/EpicGames.Horde/EpicGames.Horde.csproj" />
+    <Project Path="../Shared/EpicGames.IoHash/EpicGames.IoHash.csproj" />
+    <Project Path="../Shared/EpicGames.LogMatchers/EpicGames.LogMatchers.csproj" />
+    <Project Path="../Shared/EpicGames.MsBuild/EpicGames.MsBuild.csproj" />
+    <Project Path="../Shared/EpicGames.OIDC/EpicGames.OIDC.csproj" />
+    <Project Path="../Shared/EpicGames.Oodle/EpicGames.Oodle.csproj" />
+    <Project Path="../Shared/EpicGames.OpenTelemetry.Exporters/EpicGames.OpenTelemetry.Exporters.csproj" />
+    <Project Path="../Shared/EpicGames.Perforce/EpicGames.Perforce.csproj" />
+    <Project Path="../Shared/EpicGames.Serialization/EpicGames.Serialization.csproj" />
+    <Project Path="../Shared/EpicGames.UBA/EpicGames.UBA.csproj" />
+    <Project Path="../Shared/EpicGames.UHT/EpicGames.UHT.csproj" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <Project Path="../Shared/EpicGames.Build.Tests/EpicGames.Build.Tests.csproj" />
+    <Project Path="../Shared/EpicGames.Core.Tests/EpicGames.Core.Tests.csproj" />
+    <Project Path="../Shared/EpicGames.Horde.Tests/EpicGames.Horde.Tests.csproj" />
+    <Project Path="../Shared/EpicGames.IoHash.Tests/EpicGames.IoHash.Tests.csproj" />
+    <Project Path="../Shared/EpicGames.LogMatchers.Tests/EpicGames.LogMatchers.Tests.csproj" />
+    <Project Path="../Shared/EpicGames.OpenTelemetry.Exporters.Tests/EpicGames.OpenTelemetry.Exporters.Tests.csproj" />
+    <Project Path="../Shared/EpicGames.Serialization.Tests/EpicGames.Serialization.Tests.csproj" />
+    <Project Path="../UnrealBuildTool.Tests/UnrealBuildTool.Tests.csproj" />
+  </Folder>
+  <Project Path="UnrealBuildTool.csproj" />
+</Solution>

@@ -1,0 +1,59 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	LumenTranslucencyVolumeShared.ush
+=============================================================================*/
+
+#include "LumenRadianceCacheInterpolation.ush"
+#include "../SHCommon.ush"
+#include "../TranslucencyVolumeEncoding.ush"
+
+// Temp version GUID to force rebuild of shaders using the FLumenTranslucencyLightingParameters
+// uniform buffer, until versioning of uniform buffer structs works properly.
+#pragma message("UESHADERMETADATA_VERSION F35DABF2-F5F7-4F7C-9056-AF53F2A1DB60")
+
+#if SUPPORTS_INDEPENDENT_SAMPLERS
+#define LumenTransLightVolumeSharedSampler View.SharedBilinearClampedSampler
+#else
+#define LumenTransLightVolumeSharedSampler LumenGIVolumeStruct.TranslucencyGIVolumeSampler
+#endif
+
+bool IsLumenTranslucencyGIEnabled()
+{
+	return LumenGIVolumeStruct.TranslucencyGIGridSize.z > 0;
+}
+
+float3 ComputeTranslucencyGIVolumeUV(FDFVector3 WorldPosition, FDFInverseMatrix WorldToClip)
+{
+	float4 NDCPosition = DFMultiplyDemote(MakeDFVector(WorldPosition, 1.0f), WorldToClip);
+	NDCPosition.xy /= NDCPosition.w;
+
+	float2 ScreenUV = NDCPosition.xy * float2(.5f, -.5f) + .5f;
+	float2 ResourceUV = min(ScreenUV * LumenGIVolumeStruct.TranslucencyGIScreenToResourceUV, LumenGIVolumeStruct.TranslucencyGIScreenToResourceMaxUV);
+	
+	float NormalizedZSlice = log2(NDCPosition.w * LumenGIVolumeStruct.TranslucencyGIGridZParams.x + LumenGIVolumeStruct.TranslucencyGIGridZParams.y) * LumenGIVolumeStruct.TranslucencyGIGridZParams.z / (float)LumenGIVolumeStruct.TranslucencyGIGridSize.z;
+	
+	return float3(ResourceUV, NormalizedZSlice);
+}
+
+FTwoBandSHVectorRGB GetTranslucencyGIVolumeLighting(FDFVector3 WorldPosition, FDFInverseMatrix WorldToClip, bool bTemporalFiltered)
+{
+	float3 VolumeUV = ComputeTranslucencyGIVolumeUV(WorldPosition, WorldToClip);
+
+	float3 AmbientLightingVector;
+	float3 DirectionalLightingVector;
+	
+	if (bTemporalFiltered)
+	{
+		AmbientLightingVector = Texture3DSampleLevel(LumenGIVolumeStruct.TranslucencyGIVolumeHistory0, LumenTransLightVolumeSharedSampler, VolumeUV, 0).xyz;
+		DirectionalLightingVector = Texture3DSampleLevel(LumenGIVolumeStruct.TranslucencyGIVolumeHistory1, LumenTransLightVolumeSharedSampler, VolumeUV, 0).xyz;
+	}
+	else
+	{
+		AmbientLightingVector = Texture3DSampleLevel(LumenGIVolumeStruct.TranslucencyGIVolume0, LumenTransLightVolumeSharedSampler, VolumeUV, 0).xyz;
+		DirectionalLightingVector = Texture3DSampleLevel(LumenGIVolumeStruct.TranslucencyGIVolume1, LumenTransLightVolumeSharedSampler, VolumeUV, 0).xyz;
+	}
+
+	return DecodeTranslucencyVolumeSH(AmbientLightingVector, DirectionalLightingVector);
+}

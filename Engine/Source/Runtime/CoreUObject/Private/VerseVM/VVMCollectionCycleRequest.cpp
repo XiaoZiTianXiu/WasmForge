@@ -1,0 +1,44 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#if WITH_VERSE_VM || defined(__INTELLISENSE__)
+#include "VerseVM/VVMCollectionCycleRequest.h"
+#include "Async/UniqueLock.h"
+#include "VerseVM/VVMContext.h"
+#include "VerseVM/VVMHeap.h"
+#include "VerseVM/VVMLog.h"
+
+namespace Verse
+{
+
+bool FCollectionCycleRequest::IsDone() const
+{
+	return FHeap::CompletedCycleVersion >= RequestedCycleVersion;
+}
+
+void FCollectionCycleRequest::Wait(FIOContext Context) const
+{
+	using namespace UE;
+
+	if (FHeap::NormalizeWithoutThreadingAtCollectionStart())
+	{
+		while (FHeap::CompletedCycleVersion < RequestedCycleVersion)
+		{
+			FHeap::RunCollectionCycle(Context);
+		}
+	}
+	else
+	{
+		TUniqueLock Lock(FHeap::Mutex);
+		UE_LOGF(LogVerseGC, Verbose, "Waiting for cycle %llu to finish", RequestedCycleVersion);
+		FHeap::CheckCycleTriggerInvariants();
+		while (FHeap::CompletedCycleVersion < RequestedCycleVersion)
+		{
+			FHeap::ConditionVariable.Wait(FHeap::Mutex);
+		}
+		FHeap::CheckCycleTriggerInvariants();
+	}
+}
+
+} // namespace Verse
+#endif // WITH_VERSE_VM || defined(__INTELLISENSE__)

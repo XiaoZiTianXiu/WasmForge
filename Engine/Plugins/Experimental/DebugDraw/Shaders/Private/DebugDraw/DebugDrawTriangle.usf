@@ -1,0 +1,100 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// DebugDraw triangle rendering shader.
+//
+// Reads filled triangles from a StructuredBuffer<FGpuTriangle>. Each instance emits three
+// vertices (V0, V1, V2) projected to clip space with a flat per-triangle color. Rendered
+// post-tonemap and post-TAA by FDebugDrawViewExtension, alpha-blended for translucent fills.
+//
+// Applies the same "fake light" shading as the engine's DebugMeshMaterialFakeLight asset
+// (the material the legacy AVLogRenderingActor uses for debug meshes). Formula matches
+// RayTracingDebug.usf:433-440: factor = dot(N, normalize(1,1,1)) * 0.3 + 0.7, range [0.4, 1.0].
+// Top-lit faces stay near full color, side/bottom faces darken slightly to give visual cues
+// about 3D shape orientation. Alpha is unaffected.
+//
+// No LWC handling: positions far from the view origin will lose float precision.
+//
+// Depth testing is performed by the hardware via a depth-stencil binding on the WorldDepth
+// pass; this shader has no depth-test logic.
+
+#include "/Engine/Private/Common.ush"
+
+struct FGpuTriangle
+{
+	float3 V0;
+	uint   PackedColor;
+	float3 V1;
+	uint   _Pad0;
+	float3 V2;
+	uint   _Pad1;
+};
+
+// Avoid 'TriangleBuffer': PSSL (PS5) reserves Triangle as a geometry-shader primitive-type keyword and the lexer rejects identifiers starting with 'Triangle'. See DebugDrawLine.usf for the parallel rename.
+StructuredBuffer<FGpuTriangle> TriangleDataBuffer;
+// LWC-aware projection: PreViewTranslation = -ViewOrigin (typically), TranslatedWorldToClip
+// operates on (WorldPos + PreViewTranslation). See DebugDrawLine.usf for the rationale.
+float4x4 TranslatedWorldToClip;
+float3   PreViewTranslation;
+uint     TriangleCount;
+// CVar-driven UE.DebugDraw.FakeLightingAmplitude. 0 = flat unlit (parity with legacy LineBatcher mesh). 0.3 = default readability bake. 1 = full Lambert-style face-normal attenuation.
+float    FakeLightingAmplitude;
+
+float4 UnpackColorR8G8B8A8(uint Packed)
+{
+	return float4(
+		float((Packed >>  0u) & 0xFFu) / 255.0,
+		float((Packed >>  8u) & 0xFFu) / 255.0,
+		float((Packed >> 16u) & 0xFFu) / 255.0,
+		float((Packed >> 24u) & 0xFFu) / 255.0);
+}
+
+void MainVS(
+	in uint VertexID   : SV_VertexID,    // 0..2: which corner of the triangle
+	in uint InstanceID : SV_InstanceID,  // 0..TriangleCount-1
+	out float4 OutPosition : SV_POSITION,
+	out nointerpolation float4 OutColor : COLOR0)
+{
+	const uint SafeIndex = min(InstanceID, TriangleCount - 1u);
+	FGpuTriangle Tri = TriangleDataBuffer[SafeIndex];
+
+	float3 WorldPos;
+	if (VertexID == 0u)      { WorldPos = Tri.V0; }
+	else if (VertexID == 1u) { WorldPos = Tri.V1; }
+	else                     { WorldPos = Tri.V2; }
+
+	const float3 TranslatedWorldPos = WorldPos + PreViewTranslation;
+	OutPosition = mul(float4(TranslatedWorldPos, 1.0), TranslatedWorldToClip);
+
+	// Face normal for fake-light shading. UE's CCW-front convention means correctly-wound
+	// triangles (front-facing under CM_CW) have their right-hand-rule cross of (V1-V0, V2-V0)
+	// pointing INWARD relative to the closed shape they belong to (cross-product handedness
+	// flips between left-handed world space and screen-space CCW). Negating the cross gives
+	// the geometric OUTWARD normal, which is what the lighting formula expects so the top of
+	// a shape (lit from +1,+1,+1) reads as brighter than the bottom. Reversed-winding back-face
+	// emissions (MeshDoubleSided, double-emit Solid* second copy) compute the opposite normal
+	// here and receive the flipped shading factor, which is desired - each visible side of a
+	// double-sided surface gets shaded as if it were the front face of the side facing the camera.
+	const float3 FaceNormal = -normalize(cross(Tri.V1 - Tri.V0, Tri.V2 - Tri.V0));
+
+	// Fake-light direction in UE world space (X-forward, Y-right, Z-up). Negative X aligns
+	// with a typical scene's directional light (sun behind/above the viewer when the camera
+	// looks down +X), so debug shapes shade in the same direction as scene meshes.
+	const float3 FakeLightDir = normalize(float3(-1.0, 1.0, 1.0));
+	const float FakeLighting = dot(FaceNormal, FakeLightDir);
+
+	// ShadingFactor = lerp(1.0, FakeLighting, FakeLightingAmplitude).
+	// Amplitude == 0 gives 1.0 (flat unlit, matches LineBatcher); 0.3 gives the readability default [0.4..1.0]; 1 gives full Lambert [-1..1] mapped through saturate by the rasterizer.
+	const float ShadingFactor = FakeLighting * FakeLightingAmplitude + (1.0 - FakeLightingAmplitude);
+
+	float4 BaseColor = UnpackColorR8G8B8A8(Tri.PackedColor);
+	OutColor = float4(BaseColor.rgb * ShadingFactor, BaseColor.a);
+}
+
+void MainPS(
+	in float4 InPosition : SV_POSITION,
+	in nointerpolation float4 InColor : COLOR0,
+	out float4 OutColor : SV_Target0)
+{
+	OutColor = InColor;
+}

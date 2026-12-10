@@ -1,0 +1,29 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "MassSettings.h"
+#include "MassReplicationSettings.generated.h"
+
+UCLASS(MinimalAPI, config = Mass, defaultconfig, meta = (DisplayName = "Mass Replication"))
+class UMassReplicationSettings : public UMassModuleSettings
+{
+	GENERATED_BODY()
+
+public:
+	static const UMassReplicationSettings* Get()
+	{
+		return GetDefault<UMassReplicationSettings>();
+	}
+
+	float GetReplicationGridCellSize() const
+	{ 
+		return ReplicationGridCellSize; 
+	}
+	
+private:
+
+	UPROPERTY(EditAnywhere, config, Category = Replication);
+	float ReplicationGridCellSize = 5000.0f; // 50 meters;
+};

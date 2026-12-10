@@ -1,0 +1,55 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Modular Test Runner Editor",
+	"Description": "Editor utilities for Modular Test Framework.",
+	"Category": "Epic Internal",
+	"CreatedBy": "Epic Games, Inc.",
+	"CanContainContent": false,
+	"EnabledByDefault": false,
+	"Modules": [
+		{
+			"Name": "ModularTestRunnerUI",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": ["Editor"],
+			"TargetConfigurationDenyList": [ "Shipping" ]
+		},
+		{
+			"Name": "ModularTestToolset",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": ["Editor"],
+			"TargetConfigurationDenyList": [ "Shipping" ]
+		},
+		{
+			"Name": "ModularTestTemplate",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": ["Editor"],
+			"TargetConfigurationDenyList": [ "Shipping" ]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ModularTestFramework",
+			"Enabled": true
+		},
+		{
+			"Name": "ToolsetRegistry",
+			"Enabled": true
+		},
+		{
+			"Name": "PluginUtils",
+			"Enabled": true
+		},
+		{
+			"Name": "AIAssistant",
+			"Enabled": true 
+		}
+	],
+	"TestConfig": {
+		"TestPlugin": "ModularTestRunnerUITests"
+	}
+}

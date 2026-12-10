@@ -1,0 +1,31 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "File System Toolset",
+	"Description": "Reads files, writes text, and downloads HTTPS resources through the AI Toolset Registry.",
+	"Category": "Other",
+	"EditorOnly": false,
+	"CanContainContent": false,
+	"IsExperimentalVersion": true,
+	"NoRedist": true,
+	"EnabledByDefault": false,
+	"Modules": [
+		{
+			"Name": "FileSystemToolset",
+			"Type": "EditorAndProgram",
+			"LoadingPhase": "PostEngineInit"
+		},
+		{
+			"Name": "FileSystemToolsetTests",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ToolsetRegistry",
+			"Enabled": true
+		}
+	]
+}

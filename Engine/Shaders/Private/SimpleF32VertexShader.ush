@@ -1,0 +1,17 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	DownsampleVertexShader_F32.usf: Filter vertex shader source.
+=============================================================================*/
+
+void main(
+	float4 Position : POSITION,
+	float2 UV : TEXCOORD0,
+	out float2 OutUV : TEXCOORD0,
+	out float4 OutPosition : POSITION
+	)
+{
+	OutPosition = Position;
+	OutUV = UV;
+}

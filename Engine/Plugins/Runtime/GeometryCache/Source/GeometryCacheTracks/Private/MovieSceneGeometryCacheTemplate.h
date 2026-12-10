@@ -1,0 +1,44 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Evaluation/MovieSceneEvalTemplate.h"
+#include "MovieSceneGeometryCacheSection.h"
+#include "MovieSceneGeometryCacheTemplate.generated.h"
+
+USTRUCT()
+struct FMovieSceneGeometryCacheSectionTemplateParameters : public FMovieSceneGeometryCacheParams
+{
+	GENERATED_BODY()
+
+		FMovieSceneGeometryCacheSectionTemplateParameters() {}
+	FMovieSceneGeometryCacheSectionTemplateParameters(const FMovieSceneGeometryCacheParams& BaseParams, FFrameNumber InSectionStartTime, FFrameNumber InSectionEndTime)
+		: FMovieSceneGeometryCacheParams(BaseParams)
+		, SectionStartTime(InSectionStartTime)
+		, SectionEndTime(InSectionEndTime)
+	{}
+
+	float MapTimeToAnimation(float ComponentDuration, FFrameTime InPosition, FFrameRate InTickResolution) const;
+
+	UPROPERTY()
+	FFrameNumber SectionStartTime;
+
+	UPROPERTY()
+	FFrameNumber SectionEndTime;
+};
+
+USTRUCT()
+struct FMovieSceneGeometryCacheSectionTemplate : public FMovieSceneEvalTemplate
+{
+	GENERATED_BODY()
+
+	FMovieSceneGeometryCacheSectionTemplate() {}
+	FMovieSceneGeometryCacheSectionTemplate(const UMovieSceneGeometryCacheSection& Section);
+
+	virtual UScriptStruct& GetScriptStructImpl() const override { return *StaticStruct(); }
+	virtual void Evaluate(const FMovieSceneEvaluationOperand& Operand, const FMovieSceneContext& Context, const FPersistentEvaluationData& PersistentData, FMovieSceneExecutionTokens& ExecutionTokens) const override;
+
+	UPROPERTY()
+	FMovieSceneGeometryCacheSectionTemplateParameters Params;
+};

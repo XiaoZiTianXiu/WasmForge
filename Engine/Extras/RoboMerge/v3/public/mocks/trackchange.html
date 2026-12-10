@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<html>
+<head>
+	<title>ROBOMERGE - trackchange (mock)</title>
+	<link rel="icon" href="/img/robo-r.png" type="image/png">
+
+	<script src="/js/dark-mode.js"></script>
+	<script src="/js/jquery-3.4.1.min.js"></script>
+	<script src="/js/bootstrap.bundle.min.js"></script>
+
+	<script>
+		// Canned /trackchange and /api/branches responses so the page renders
+		// without a live server. trackchange.js does $.get(query) where query
+		// is the server-rendered URL; intercept anything that looks like a
+		// trackchange fetch.
+		(function () {
+			const ORIGINAL_CL = 53193322;
+
+			const SWARM = 'https://swarm.example.com';
+			const mockTrackChangeData = {
+				data: {
+					originalCL: { cl: ORIGINAL_CL },
+					swarmURL: SWARM,
+					changes: {
+						'53193322': {
+							streamDisplayName: '//Test/Main',
+							swarmLink: `${SWARM}/changes/53193322`,
+							mergeMethod: 'automerge',
+							sourceCL: null,
+							reconsiderInfo: []
+						},
+						'53193335': {
+							streamDisplayName: '//Test/Dev-Main',
+							swarmLink: `${SWARM}/changes/53193335`,
+							mergeMethod: 'automerge',
+							sourceCL: 53193322,
+							reconsiderInfo: [],
+							// backout disabled for this node -- menu item shows greyed out with this tooltip
+							backoutDisabledReason: 'Backout is disabled for //Test/Dev-Main.'
+						},
+						'53193340': {
+							streamDisplayName: '//Test2/Main',
+							swarmLink: `${SWARM}/changes/53193340`,
+							mergeMethod: 'populate',
+							sourceCL: 53193322,
+							reconsiderInfo: []
+						},
+						'53193348': {
+							streamDisplayName: '//Test2/Dev-Staging',
+							swarmLink: `${SWARM}/changes/53193348`,
+							mergeMethod: 'merge_with_conflict',
+							sourceCL: 53193340,
+							reconsiderInfo: []
+						},
+						'53193355': {
+							streamDisplayName: '//Test2/Dev',
+							swarmLink: `${SWARM}/changes/53193355`,
+							mergeMethod: 'manual_merge',
+							sourceCL: 53193348,
+							reconsiderInfo: [{
+								bot: 'TEST',
+								node: 'Dev',
+								targets: [
+									{ edgeName: 'Dev-Beta-Staging', stream: '//Test2/Dev-Beta-Staging' },
+									{ edgeName: 'Partner-Staging',  stream: '//Test2/Partner-Staging' }
+								]
+							}]
+						},
+						'53193366': {
+							streamDisplayName: '//Test2/Dev-Beta-Staging',
+							swarmLink: `${SWARM}/changes/53193366`,
+							mergeMethod: 'transfer',
+							sourceCL: 53193355,
+							reconsiderInfo: []
+						}
+					}
+				}
+			};
+
+			const origAjax = $.ajax.bind($);
+			$.ajax = function (settings) {
+				if (typeof settings === 'string') settings = { url: settings };
+				const url = settings.url || '';
+				const reply = (data) => {
+					const success = settings.success;
+					if (typeof success === 'function') success(data);
+					else if (Array.isArray(success)) success.forEach(fn => fn && fn(data));
+					return $.Deferred().resolve(data).promise();
+				};
+				if (url === '/api/branches' && window.__mockBranchData) return reply(window.__mockBranchData);
+				if (url.startsWith('/trackchange')) return reply(mockTrackChangeData);
+				// External git-sync commit lookup the page tries — skip with a 3s
+				// timeout-style failure so the page doesn't hang on it.
+				if (typeof url === 'string' && url.includes('gitsync')) {
+					return $.Deferred().reject({status: 0, statusText: 'mock'}).promise();
+				}
+				return origAjax(settings);
+			};
+		})();
+	</script>
+
+	<script src="/mocks/mock-data.js"></script>
+	<script src="/js/ui-helpers.js"></script>
+	<script src="/js/boilerplate.js"></script>
+	<script src="/js/viz-global.js"></script>
+	<script src="/js/flow.graph.js"></script>
+	<script src="/js/flow.js"></script>
+	<script src="/js/trackchange.js"></script>
+
+	<link rel="stylesheet" href="/css/bootstrap.min.css">
+	<link rel="stylesheet" href="/css/main.css">
+	<link rel="stylesheet" href="/css/darkmode.css">
+	<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+
+	<script>
+		$(() => { doTrackChange('/trackchange?cl=53193322'); });
+	</script>
+</head>
+<body>
+
+<div class="mock-banner">
+	<strong>MOCK · /trackchange</strong>
+	<span>— preview of trackchange with a canned multi-bot fanout. Reconsider buttons are inert.</span>
+	<a href="/mocks/">dashboard</a>
+	<a href="/mocks/approve.html">approve</a>
+	<a href="/mocks/allbots.html">allbots</a>
+	<a href="/mocks/stomp.html">stomp</a>
+	<a href="/mocks/backout.html">backout</a>
+	<a href="/mocks/skip.html">skip</a>
+	<a href="/mocks/admin.html">admin</a>
+	<a href="/mocks/seasonal.html">seasonal</a>
+</div>
+
+<div class="container">
+
+	<div id="loadingDiv" class="card card-single border-dark loading-box">
+		<div class="text-center card-body">
+			<h1 id="loadingText" class="align-self-center">Tracking change...</h1>
+			<img id="loadingimg" class="mx-auto d-block" style="width:128px;" src="/img/robo-r-rotating.gif">
+		</div>
+	</div>
+
+	<div id="error-panel" style="display:none;">
+		<div class="alert alert-warning" role="alert">
+			Errors attempting to track change <span class="swarmURL">CL# 53193322</span>
+		</div>
+		<pre></pre>
+	</div>
+
+	<div id="success-panel" style="display:none;">
+		<div id="changes" style="display:none;"></div>
+		<div id="graph" style="display:none; margin: auto; text-align: center;"></div>
+
+		<div id="graph-key-template" class="graph-key initiallyHidden">Merge type
+			<table>
+				<tr title="Change was automatically merged"><td class="arrow auto-merge-arrow"></td><td class="arrow-label">Auto merge</td></tr>
+				<tr title="Change was manually merged to resolve a conflict"><td class="arrow red-arrow"></td><td class="arrow-label">Merge w/ conflict</td></tr>
+				<tr title="Change was manually merged, likely as part of a bulk merge"><td class="arrow on-request-arrow"></td><td class="arrow-label">Manual merge</td></tr>
+				<tr title="Change was part of a populate"><td class="arrow populate-arrow"></td><td class="arrow-label">Populate</td></tr>
+				<tr title="Change was transferred from one server to another"><td class="arrow gated-auto-merge-arrow"></td><td class="arrow-label">Transfer</td></tr>
+			</table>
+		</div>
+	</div>
+</div>
+
+<style>
+	.mock-banner {
+		position: sticky; top: 0; z-index: 1050;
+		padding: 0.4em 1em;
+		background: #ffeeba; color: #856404;
+		border-bottom: 2px solid #f0ad4e;
+		font-size: 0.9rem;
+	}
+	.mock-banner a { margin-left: 0.75em; color: inherit; text-decoration: underline; }
+	html.dark .mock-banner {
+		background: #4a3a1f; color: #ffeeba; border-bottom-color: #6a5a2f;
+	}
+</style>
+
+</body>
+</html>

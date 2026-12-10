@@ -1,0 +1,53 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+#include "../Common.ush"
+#include "../SceneTexturesCommon.ush"
+#include "../ColorMap.ush"
+
+#include "AmbientLightingVolumeCommon.ush"
+
+#ifndef ALV_TILED_PS
+#define ALV_TILED_PS 0
+#endif
+
+
+
+#if ALV_TILED_PS
+
+int AmbientLightingVolumeTileDebug;
+
+void AmbientLightingVolumeVisualisePS(
+	in float4 SVPos : SV_POSITION,
+	out float4 OutColor : SV_Target0)
+{
+	ResolvedView = ResolveView();
+
+	// Convert screen-space pixel coord to view-relative tile coord.
+	const float2 ViewRectSVPos = SVPos.xy - ResolvedView.ViewRectMin.xy;
+	const uint2 TilePos = uint2(ViewRectSVPos) / ALVTilePixelSize;
+
+	if (any(TilePos >= ALVTileDataResolution))
+	{
+		OutColor = float4(0.0, 0.0, 0.0, 1.0);
+		clip(-1.0f);
+		return;
+	}
+
+	// Per-tile sky light volume count is stored in slice 0 of the tile data texture.
+	const uint ALVCount = ALVTileDataTex[uint3(TilePos, 0)];
+
+	if (AmbientLightingVolumeTileDebug > 0 && ALVCount > 0)
+	{
+		const float Coverage = 0.5;
+		float3 DebugColor = GetHSVDebugColor(float(ALVCount) / 4.0f);
+		DebugColor = DebugColor * Coverage; // * PrimaryView.OneOverPreExposure * PrimaryView.PreExposure == 1
+		OutColor = float4(DebugColor, 1.0 - Coverage);
+	}
+	else
+	{
+		OutColor = float4(0.0, 0.0, 0.0, 1.0);
+		clip(-1.0f);
+	}
+}
+
+#endif // ALV_TILED_PS

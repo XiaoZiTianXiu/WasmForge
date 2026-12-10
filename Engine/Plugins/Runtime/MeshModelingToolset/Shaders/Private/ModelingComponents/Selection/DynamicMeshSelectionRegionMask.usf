@@ -1,0 +1,25 @@
+﻿// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+
+float2 RegionSize;
+
+void RegionFanVS(
+	in float2 InRegionPosition : ATTRIBUTE0,
+	out float4 OutPosition : SV_POSITION)
+{
+	const float2 NormalizedPosition = InRegionPosition / RegionSize;
+	OutPosition = float4(NormalizedPosition.x * 2.0f - 1.0f, 1.0f - NormalizedPosition.y * 2.0f, 0.0f, 1.0f);
+}
+
+void RegionFanPS()
+{
+}
+
+void RegionCoverPS(
+	in float4 InPosition : SV_POSITION,
+	out uint OutCovered : SV_Target0)
+{
+	OutCovered = 1u;
+}

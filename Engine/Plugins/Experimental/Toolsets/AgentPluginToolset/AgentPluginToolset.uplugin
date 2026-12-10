@@ -1,0 +1,42 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Agent Plugin Toolset",
+	"Description": "Reads Claude and Codex agent plugins, plus working-directory instruction files, through the AI Toolset Registry.",
+	"Category": "Other",
+	"EditorOnly": false,
+	"CanContainContent": false,
+	"IsExperimentalVersion": true,
+	"NoRedist": true,
+	"EnabledByDefault": false,
+	"Modules": [
+		{
+			"Name": "AgentPluginToolset",
+			"Type": "EditorAndProgram",
+			"LoadingPhase": "PostEngineInit"
+		},
+		{
+			"Name": "AgentPluginToolsetEditor",
+			"Type": "EditorNoCommandlet",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": ["Editor"]
+		},
+		{
+			"Name": "AgentPluginToolsetTests",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"TargetAllowList": ["Editor"]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ToolsetRegistry",
+			"Enabled": true
+		},
+		{
+			"Name": "AgentCapability",
+			"Enabled": true
+		}
+	]
+}

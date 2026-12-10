@@ -1,0 +1,20 @@
+{
+  "name": "robomerge-tests",
+  "version": "0.0.1",
+  "description": "RoboMerge functional test framework",
+  "repository": {},
+  "keywords": [
+    "robomerge"
+  ],
+  "author": "james.hopkin",
+  "license": "UNLICENSED",
+  "scripts": {},
+  "dependencies": {
+    "@types/bent": "^7.0.2",
+    "@types/mustache": "^4.2.6",
+    "@types/node": "^22.9.0",
+    "bent": "^7.1.2",
+    "colors": "^1.4.0",
+    "mustache": "^4.2.0"
+  }
+}

@@ -1,0 +1,18 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+uint3 GridSize;
+Buffer<int>		GridCurrentBuffer;
+RWBuffer<int>	GridDestinationBuffer;
+
+[numthreads(THREAD_COUNT, THREAD_COUNT, THREAD_COUNT)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (all(DispatchThreadId < GridSize))
+	{
+		const int GridIndex = DispatchThreadId.x * GridSize.y * GridSize.z + DispatchThreadId.y * GridSize.z + DispatchThreadId.z;
+		GridDestinationBuffer[GridIndex] = GridCurrentBuffer[GridIndex];
+	}
+}

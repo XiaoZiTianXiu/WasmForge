@@ -1,0 +1,134 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Shared/RayTracingTypes.h"
+#include "../Common.ush"
+#include "../SceneTextureParameters.ush"
+#include "../RayTracing/RayTracingCommon.ush"
+#include "../RayTracing/RayTracingDeferredShadingCommon.ush"
+#include "../Lumen/LumenHardwareRayTracingPayloadCommon.ush"
+#include "../Lumen/LumenHardwareRayTracingCommon.ush"
+#include "LumenPT.ush"
+#include "LumenPTWorldCache.ush"
+#include "LumenPTRayTracing.ush"
+
+RaytracingAccelerationStructure TLAS;
+RaytracingAccelerationStructure FarFieldTLAS;
+
+StructuredBuffer<FHitGroupRootConstants> HitGroupData;
+StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata;
+RWStructuredBuffer<uint> RWInstanceHitCountBuffer;
+
+StructuredBuffer<uint> WorldCacheCompactedEntryList;
+StructuredBuffer<uint> WorldCacheCompactedEntryCount;
+StructuredBuffer<uint> WorldCacheSelectedEntry;
+
+LUMEN_HARDWARE_RAY_TRACING_ENTRY(LumenPTWorldCacheSampleMaterial)
+{
+	// One thread per compacted hash table entry
+	const uint CompactedEntryIndex = DispatchThreadIndex.x;
+
+	if (CompactedEntryIndex >= WorldCacheCompactedEntryCount[0])
+	{
+		return;
+	}
+
+	const uint HashTableIndex = WorldCacheCompactedEntryList[CompactedEntryIndex];
+	const FWorldCacheEntry WorldCacheEntry = UnpackWorldCacheEntry(LumenPTWorldCacheData[HashTableIndex]);
+
+	// Only visualize the ray traced from the cell selected by the world cache visualization
+	FDebugContext DebugContext = InitDebugContext(HashTableIndex == WorldCacheSelectedEntry[0], float2(0.05, 0.5));
+
+	const float SurfaceBias = 5.0;
+
+	FRayDesc Ray;
+	Ray.Origin = WorldCacheEntry.TranslatedWorldPosition + WorldCacheEntry.WorldNormal * SurfaceBias;
+	Ray.Direction = -WorldCacheEntry.WorldNormal;
+	Ray.TMin = 0.0;
+	Ray.TMax = 2.0 * SurfaceBias;
+
+	FRayCone RayCone = (FRayCone)0;
+	FRayTracedLightingContext Context = CreateRayTracedLightingContext(
+		RayCone,
+		uint2(0, 0),
+		0,
+		RAY_FLAG_NONE,
+		LUMEN_PT_MAX_TRAVERSAL_ITERATIONS,
+		/*bMeshSectionVisibilityTest*/ true);
+
+	Context.bUseReflectionCaptures = false;
+	Context.bHitLightingSkylight = false;
+	Context.bHitLightingDirectLighting = false;
+	Context.HitLightingShadowMode = 0;
+	Context.bForceOpaque = true;
+
+	Context.HitGroupData = HitGroupData;
+	Context.RayTracingSceneMetadata = RayTracingSceneMetadata;
+	Context.RWInstanceHitCountBuffer = RWInstanceHitCountBuffer;
+
+	FPackedMaterialClosestHitPayload Payload = (FPackedMaterialClosestHitPayload)0;
+	Payload.SetLumenPayload();
+	Payload.SetIgnoreTranslucentMaterials();
+	Payload.SetIndirectLightingRay();
+	Payload.SetRandom(0.5f);
+
+	FHitObjectRayResult RayResult = TraceHitObject(TLAS, Ray, Context);
+	InvokeHitObject(TLAS, RayResult, Payload);
+
+	FWorldCacheMaterial Material;
+	Material.BaseColor = 0.0;
+	Material.Emissive = 0.0;
+
+	if (Payload.IsHit())
+	{
+		bool bValidRayHit = Payload.IsFrontFace() || Payload.IsTwoSided();
+
+		if (bValidRayHit)
+		{
+			FGBufferData GBufferData = GetGBufferDataFromPayload(Payload);
+
+			Material.BaseColor = GBufferData.DiffuseColor;
+			Material.Emissive = Payload.GetRadiance();
+
+			EnvBRDFApproxFullyRough(Material.BaseColor, GBufferData.SpecularColor);
+
+			// Match the logic in BasePassPixelShader.usf
+			// MATERIAL_SHADINGMODEL_SUBSURFACE_PROFILE and MATERIAL_SHADINGMODEL_EYE are ignored from the following logic as the subsurface color does not contribute to them
+			if (GBufferData.ShadingModelID == SHADINGMODELID_SUBSURFACE 
+				|| GBufferData.ShadingModelID == SHADINGMODELID_PREINTEGRATED_SKIN 
+				|| GBufferData.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE 
+				|| GBufferData.ShadingModelID == SHADINGMODELID_CLOTH)
+			{
+				Material.BaseColor += ExtractSubsurfaceColor(GBufferData);
+			}
+		}
+	}
+
+/*
+	#if DEBUG_MODE
+	{
+		float3 RayEnd = Ray.Origin + Ray.Direction * Ray.TMax;
+		float3 RayHit = Ray.Origin + Ray.Direction * (Payload.IsHit() ? Payload.HitT : Ray.TMax);
+		float4 RayColor = Payload.IsHit() ? float4(Material.BaseColor, 1.0) : ColorRed;
+
+		AddLineTWS(DebugContext, Ray.Origin, RayHit, RayColor);
+		AddCrossTWS(DebugContext, WorldCacheEntry.TranslatedWorldPosition, 2.0, ColorRed);
+
+		if (Payload.IsHit())
+		{
+			AddCrossTWS(DebugContext, RayHit, 5.0, RayColor);
+		}
+
+		Print(DebugContext, TEXT("Hit: "));
+		Print(DebugContext, Payload.IsHit(), FontValue);
+		Newline(DebugContext);
+		Print(DebugContext, TEXT("ValidHit: "));
+		Print(DebugContext, Payload.IsFrontFace() || Payload.IsTwoSided(), FontValue);
+		Newline(DebugContext);
+
+		AddTextBackground(DebugContext, FontBackground);
+	}
+	#endif*/
+
+	RWLumenPTWorldCacheMaterial[HashTableIndex] = PackWorldCacheMaterial(Material);
+}

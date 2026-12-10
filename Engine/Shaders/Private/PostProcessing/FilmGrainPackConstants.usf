@@ -1,0 +1,28 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "../Common.ush"
+
+
+//------------------------------------------------------- PARAMETERS
+
+uint2 OriginalFilmGrainTextureSize;
+Texture2D ReducedFilmGrainTexture;
+RWStructuredBuffer<float4> FilmGrainConstantsOutput;
+
+
+//------------------------------------------------------- ENTRY POINT
+
+[numthreads(1, 1, 1)]
+void MainCS(
+	uint2 GroupId : SV_GroupID,
+	uint GroupThreadIndex : SV_GroupIndex)
+{
+	float4 ReducedFilmGrainEnergy = ReducedFilmGrainTexture[uint2(0, 0)];
+
+	float FilmGrainPixelCount = float(OriginalFilmGrainTextureSize.x * OriginalFilmGrainTextureSize.y);
+
+	float4 FilmGrainDecodeMultiply = FilmGrainPixelCount.xxxx / ReducedFilmGrainEnergy;
+
+	FilmGrainConstantsOutput[0] = FilmGrainDecodeMultiply;
+}

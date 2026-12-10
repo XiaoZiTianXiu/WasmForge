@@ -1,0 +1,220 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "../Common.ush"
+#include "../ComputeShaderUtils.ush"
+#define LUMEN_WORLD_CACHE_RW 1
+#include "LumenWorldCache.ush"
+
+#if DEBUG_MODE
+	#include "../ShaderPrint.ush"
+#endif
+
+#ifndef THREADGROUP_SIZE
+	#define THREADGROUP_SIZE 1
+#endif
+
+#define LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_ENTRIES	0
+#define LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_USED		1
+#define LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_NEW		2
+#define LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_EVICTED	3
+#define LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_SAMPLES	4
+
+uint MaxFramesUnused;
+float LumenWorldCacheMaxFramesAccumulated;
+float3 LumenWorldCacheSnappedCameraRelativePosition;
+float3 LumenWorldCacheSnappedCameraRelativePrevPosition;
+
+// Clipmap index is relative to camera position and after camera movement history lookup may need to check a different clipmap level
+uint FindPrevFrameEntry(uint HashKey)
+{
+	const FWorldCacheHashKey Key = UnpackWorldCacheHashKey(HashKey);
+
+	const uint3 CacheCellCoord = GetWorldCacheCellCoord(LumenWorldCacheSnappedCameraRelativePosition, Key.ClipmapIndex);
+	int3 CellCoordOffset = int3((Key.CellCoordMod256 - CacheCellCoord) & 0xFF);
+	CellCoordOffset = select(CellCoordOffset >= 128, CellCoordOffset - 256, CellCoordOffset);
+	const uint3 CellCoord = CacheCellCoord + uint3(CellCoordOffset);
+
+	const float3 CellCenterSnappedCameraRelativePosition = GetWorldCacheCellSnappedCameraRelativePosition(CellCoord, Key.ClipmapIndex) + 0.5f * GetWorldCacheCellSize(Key.ClipmapIndex);
+
+	const uint PrevHashKey = GetWorldCacheCellHashKey(CellCenterSnappedCameraRelativePosition - LumenWorldCacheSnappedCameraRelativePrevPosition, CellCenterSnappedCameraRelativePosition, Key.FaceIndex);
+
+	uint PrevHashTableIndex = LUMEN_WORLD_CACHE_INVALID_ENTRY_INDEX;
+
+	if (PrevHashKey != HashKey)
+	{
+		bool bCollision;
+		PrevHashTableIndex = FindWorldCacheEntry(PrevHashKey, bCollision);
+	}
+
+	return PrevHashTableIndex;
+}
+
+#if DEBUG_MODE
+RWStructuredBuffer<uint> RWDebugStats;
+
+void AddDebugStat(uint StatIndex, uint Value)
+{
+	const uint WaveSum = WaveActiveSum(Value);
+
+	if (WaveIsFirstLane() && WaveSum > 0)
+	{
+		InterlockedAdd(RWDebugStats[StatIndex], WaveSum);
+	}
+}
+#endif
+
+/**
+ * Run one thread per hash table entry.
+ * Evict stale entries and updates cache based on the accumulated lighting buffer.
+ */
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void LumenWorldCacheUpdateCS(
+	uint3 GroupId : SV_GroupID,
+	uint GroupThreadIndex : SV_GroupIndex)
+{
+	const uint HashTableIndex = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE);
+	const uint HashKey = HashTableIndex < LumenWorldCacheMaxEntries ? RWLumenWorldCacheHashTable[HashTableIndex] : LUMEN_WORLD_CACHE_INVALID_HASH_KEY;
+
+	if (HashKey != LUMEN_WORLD_CACHE_INVALID_HASH_KEY)
+	{
+		FWorldCacheHeader Header = UnpackWorldCacheHeader(RWLumenWorldCacheHeader[HashTableIndex]);
+		const bool bNewEntry = Header.NumFramesAccumulated == 0;
+
+		float3 Lighting;
+		const bool bUsedThisFrame = GetWorldCacheAccumulatedLighting(HashTableIndex, Lighting);
+
+		if (bUsedThisFrame)
+		{
+			uint HistoryHashTableIndex = HashTableIndex;
+			uint HistoryNumFramesAccumulated = Header.NumFramesAccumulated;
+
+			const uint PrevHashTableIndex = FindPrevFrameEntry(HashKey);
+
+			if (PrevHashTableIndex != LUMEN_WORLD_CACHE_INVALID_ENTRY_INDEX)
+			{
+				const FWorldCacheHeader PrevHeader = UnpackWorldCacheHeader(RWLumenWorldCacheHeader[PrevHashTableIndex]);
+
+				if (PrevHeader.NumFramesAccumulated > 0)
+				{
+					HistoryHashTableIndex = PrevHashTableIndex;
+					HistoryNumFramesAccumulated = PrevHeader.NumFramesAccumulated;
+				}
+			}
+
+			const float NumFramesAccumulated = min(HistoryNumFramesAccumulated + 1.0, LumenWorldCacheMaxFramesAccumulated);
+
+			if (NumFramesAccumulated > 1.0)
+			{
+				const float HistoryWeight = 1.0 - 1.0 / NumFramesAccumulated;
+				Lighting = lerp(Lighting, UnpackWorldCacheLighting(RWLumenWorldCacheLighting[HistoryHashTableIndex]), HistoryWeight);
+			}
+
+			Header.NumFramesAccumulated = NumFramesAccumulated;
+
+			const float RandomScalar = Rand16ToFloat(Rand2DPCG16(uint2(HashTableIndex, LumenWorldCacheFrameIndex)).x);
+			RWLumenWorldCacheLighting[HashTableIndex] = PackWorldCacheLighting(Lighting, RandomScalar);
+		}
+
+		Header.LastUsed = bUsedThisFrame ? 0 : min(Header.LastUsed + 1, LUMEN_WORLD_CACHE_MAX_LAST_USED);
+
+		const bool bEvict = Header.LastUsed >= MaxFramesUnused;
+		if (bEvict)
+		{
+			RWLumenWorldCacheHashTable[HashTableIndex] = LUMEN_WORLD_CACHE_INVALID_HASH_KEY;
+			RWLumenWorldCacheHeader[HashTableIndex] = 0;
+		}
+		else
+		{
+			RWLumenWorldCacheHeader[HashTableIndex] = PackWorldCacheHeader(Header);
+		}
+
+		#if DEBUG_MODE
+		{
+			const uint NumSamples = RWLumenWorldCacheAccumulation[HashTableIndex].w;
+
+			AddDebugStat(LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_ENTRIES, bEvict ? 0 : 1);
+			AddDebugStat(LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_USED, bUsedThisFrame ? 1 : 0);
+			AddDebugStat(LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_NEW, bUsedThisFrame && bNewEntry ? 1 : 0);
+			AddDebugStat(LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_EVICTED, bEvict ? 1 : 0);
+			AddDebugStat(LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_SAMPLES, NumSamples);
+		}
+		#endif
+
+		// Accumulation buffer is persistent in order to avoid a per frame clear. Instead we clear only entries used this frame.
+		if (bUsedThisFrame)
+		{
+			RWLumenWorldCacheAccumulation[HashTableIndex] = 0;
+		}
+	}
+}
+
+#if DEBUG_MODE
+
+StructuredBuffer<uint> DebugStats;
+uint NumPaths;
+uint LumenWorldCacheMaxBounces;
+
+[numthreads(1, 1, 1)]
+void LumenWorldCacheDebugStatsCS()
+{
+	const uint NumEntries = DebugStats[LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_ENTRIES];
+	const uint NumUsed = DebugStats[LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_USED];
+	const uint NumSamples = DebugStats[LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_SAMPLES];
+	const float Utilization = LumenWorldCacheMaxEntries > 0 ? NumEntries * 100.0f / LumenWorldCacheMaxEntries : 0.0f;
+
+	FShaderPrintContext Context = InitShaderPrintContext(true, float2(0.7, 0.05));
+
+	if (Context.IsDrawLocked())
+	{
+		return;
+	}
+
+	Print(Context, TEXT("Lumen World Cache"), FontEmerald);
+	Newline(Context);
+
+	Print(Context, TEXT("Entries         : "));
+	Print(Context, NumEntries, FontWhite);
+	Newline(Context);
+
+	Print(Context, TEXT("MaxEntries      : "));
+	Print(Context, LumenWorldCacheMaxEntries, FontWhite);
+	Newline(Context);
+
+	Print(Context, TEXT("Utilization     : "));
+	Print(Context, Utilization, InitFontColor(Utilization > 50.0f ? FontRed.Color : FontWhite.Color), 6, 2);
+	Print(Context, TEXT("%"));
+	Newline(Context);
+
+	Print(Context, TEXT("UsedThisFrame   : "));
+	Print(Context, NumUsed, FontWhite);
+	Newline(Context);
+
+	Print(Context, TEXT("NewThisFrame    : "));
+	Print(Context, DebugStats[LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_NEW], FontWhite);
+	Newline(Context);
+
+	Print(Context, TEXT("EvictedThisFrame: "));
+	Print(Context, DebugStats[LUMEN_WORLD_CACHE_DEBUG_STAT_NUM_EVICTED], FontWhite);
+	Newline(Context);
+
+	Print(Context, TEXT("Paths           : "));
+	Print(Context, NumPaths, FontWhite);
+	Newline(Context);
+
+	Print(Context, TEXT("MaxBounces      : "));
+	Print(Context, LumenWorldCacheMaxBounces, FontWhite);
+	Newline(Context);
+
+	Print(Context, TEXT("Samples         : "));
+	Print(Context, NumSamples, FontWhite);
+	Newline(Context);
+
+	Print(Context, TEXT("SamplesPerEntry : "));
+	Print(Context, NumUsed > 0 ? float(NumSamples) / NumUsed : 0.0f, FontWhite, 6, 2);
+	Newline(Context);
+
+	AddTextBackground(Context, float4(0, 0, 0, 0.25f));
+}
+
+#endif // DEBUG_MODE

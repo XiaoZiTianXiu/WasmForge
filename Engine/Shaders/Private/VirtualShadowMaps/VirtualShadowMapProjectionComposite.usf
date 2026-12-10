@@ -1,0 +1,113 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "../Common.ush"
+#include "../SceneTexturesCommon.ush"
+#include "../LightShaderParameters.ush"
+#include "VirtualShadowMapMaskBitsCommon.ush"
+
+#ifndef WORK_TILE_SIZE
+#define WORK_TILE_SIZE 8
+#endif
+
+Buffer<uint> TileListData;
+
+void VirtualShadowMapCompositeTileVS(
+	in uint InstanceId : SV_InstanceID,
+	in uint VertexId : SV_VertexID,
+	out float4 Position : SV_POSITION)
+{
+	const uint TileData = TileListData[InstanceId.x];
+	const uint2 TileOrigin = WORK_TILE_SIZE * UnpackTileCoord12bits(TileData);
+
+	uint2 TileVertex = TileOrigin;
+	TileVertex.x += VertexId == 1 || VertexId == 2 || VertexId == 4 ? WORK_TILE_SIZE : 0;
+	TileVertex.y += VertexId == 2 || VertexId == 4 || VertexId == 5 ? WORK_TILE_SIZE : 0;
+
+	// Viewport is set on the view rect so no offset is needed.
+	Position = float4(float2(TileVertex) * View.ViewSizeAndInvSize.zw * float2(2.0f, -2.0f) + float2(-1.0, 1.0f), 0.5f, 1.0f);
+}
+
+Texture2D<float2> InputShadowFactor;
+Texture2D<float> InputDepthTexture;
+Texture2D<uint4> ShadowMaskBits;
+int CompositeVirtualShadowMapId;
+uint bModulateRGB;
+
+#if SCALED_RESOLUTION_UPSAMPLE
+SamplerState InputShadowFactorSampler;
+float2 InputShadowFactorInvSize;
+int4 ScaledProjectionRect;
+float ResolutionScale;
+float InvResolutionScale;
+
+// Full resolution pixel center that the projection pass sampled for a scaled texel. Must match the PixelPos remap in VirtualShadowMapProjection.usf.
+// The projection truncates to a whole pixel, so this is not (ScaledTexel + 0.5) / ResolutionScale, e.g. it is offset by half a pixel at scale 0.5.
+float2 GetProjectedPixelCenter(float2 ScaledTexel)
+{
+	return floor((ScaledTexel + 0.5f) * InvResolutionScale) + 0.5f;
+}
+
+// Depth-aware bilinear upsample of the scaled resolution projection output.
+// TODO: precision of the depth output from the projection pass is currently 16 bit, we may need to increase if there are artifacts visible
+float2 UpsampleScaledShadowFactor(int2 PixelPos)
+{
+	const float DeviceZ = InputDepthTexture.Load(int3(PixelPos, 0)).r;
+	const float2 PixelCenter = float2(PixelPos) + 0.5f;
+
+	// Last scaled texel projected at or before this pixel: floor((o + 0.5) / s) <= p  <=>  o < (p + 1) * s - 0.5
+	const int2 BaseTexelUnclamped = int2(ceil((float2(PixelPos) + 1.0f) * ResolutionScale - 0.5f)) - 1;
+	const int2 BaseTexel = clamp(BaseTexelUnclamped, ScaledProjectionRect.xy, ScaledProjectionRect.zw - 2);
+
+	// Interpolate between the actual projected positions. Saturate absorbs rounding at exact boundaries and the view rect clamp in the projection.
+	const float2 ProjectedCenter0 = GetProjectedPixelCenter(float2(BaseTexel));
+	const float2 ProjectedCenter1 = GetProjectedPixelCenter(float2(BaseTexel + 1));
+	const float2 BilinearFrac = saturate((PixelCenter - ProjectedCenter0) / max(ProjectedCenter1 - ProjectedCenter0, 1.0f));
+
+	// 2x2 footprint [BaseTexel, BaseTexel + 1], gather component order: x = (0,1), y = (1,1), z = (1,0), w = (0,0)
+	const float2 GatherUV = float2(BaseTexel + 1) * InputShadowFactorInvSize;
+	const float4 TapShadowFactors = InputShadowFactor.GatherRed(InputShadowFactorSampler, GatherUV);
+	const float4 TapDeviceZs = InputShadowFactor.GatherGreen(InputShadowFactorSampler, GatherUV);
+
+	const float4 BilinearWeightsX = float4(1.0f - BilinearFrac.x, BilinearFrac.x, BilinearFrac.x, 1.0f - BilinearFrac.x);
+	const float4 BilinearWeightsY = float4(BilinearFrac.y, BilinearFrac.y, 1.0f - BilinearFrac.y, 1.0f - BilinearFrac.y);
+	const float4 BilinearWeights = BilinearWeightsX * BilinearWeightsY;
+
+	// Weigh samples based on depth matching
+	const float4 RelativeDepthDeltas = abs(TapDeviceZs - DeviceZ) / max(max(TapDeviceZs, DeviceZ), 1e-8f);
+	const float4 Weights = (BilinearWeights + 0.05f) * rcp(1e-3f + RelativeDepthDeltas);
+	const float ShadowFactor = dot(Weights, TapShadowFactors) / dot(Weights, 1.0f.xxxx);
+
+	return ShadowFactor.xx;
+}
+#endif
+
+void VirtualShadowMapCompositePS(
+	in float4 SvPosition : SV_Position,
+	out float4 OutShadowMask : SV_Target)
+{
+#if SCALED_RESOLUTION_UPSAMPLE
+	float2 ShadowFactor = UpsampleScaledShadowFactor(int2(SvPosition.xy));
+#else
+	float2 ShadowFactor = InputShadowFactor.Load(int3(SvPosition.xy, 0));
+#endif
+	OutShadowMask = (bModulateRGB != 0) ? ShadowFactor.xxxx : EncodeLightAttenuation(float4(ShadowFactor.x, ShadowFactor.y, ShadowFactor.x, ShadowFactor.y));
+}
+
+void VirtualShadowMapCompositeFromMaskBitsPS(
+	in float4 SvPosition : SV_Position,
+	out float4 OutShadowMask : SV_Target)
+{
+	const uint2 PixelPos = uint2(SvPosition.xy);
+
+	const float DeviceZ = InputDepthTexture.Load(int3(PixelPos, 0)).r;
+	const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+
+	// Possibly needed to do fallback single sample VSM lookup
+	const float3 TranslatedWorldPosition = SvPositionToTranslatedWorld(SvPosition);
+
+	float ShadowMask = GetVirtualShadowMapMaskForLight(
+		ShadowMaskBits[PixelPos], PixelPos, SceneDepth, CompositeVirtualShadowMapId, TranslatedWorldPosition);
+			
+	OutShadowMask = EncodeLightAttenuation(ShadowMask.xxxx);
+}

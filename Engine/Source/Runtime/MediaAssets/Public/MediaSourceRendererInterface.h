@@ -1,0 +1,35 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "UObject/Interface.h"
+
+#include "MediaSourceRendererInterface.generated.h"
+
+class UMediaSource;
+class UMediaTexture;
+
+/**
+ * Interface for an object that can render a media source to a texture.
+ */
+UINTERFACE(MinimalAPI)
+class UMediaSourceRendererInterface : public UInterface
+{
+	GENERATED_BODY()
+};
+
+class IMediaSourceRendererInterface
+{
+	GENERATED_BODY()
+
+public:
+	
+	/**
+	 * Open the media source to render a texture for.
+	 *
+	 * @param	InMediaSource		Media source to play.
+	 * @return	Media texture that will hold the image.
+	 */
+	virtual UMediaTexture* Open(UMediaSource* InMediaSource) = 0;
+};

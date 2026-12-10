@@ -1,0 +1,41 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "../Common.ush"
+#include "../Hash.ush"
+
+#include "RayTracingCommon.ush"
+#include "RayTracingDebugUtils.ush"
+#include "RayTracingHitGroupCommon.ush"
+
+RAY_TRACING_ENTRY_CLOSEST_HIT(RayTracingDebugMainCHS,
+	FRayTracingDebugPayload, Payload,
+	FRayTracingIntersectionAttributes, Attributes)
+{
+	Payload.HitT = RayTCurrent();
+
+	const uint GPUSceneInstanceId = GetGPUSceneInstanceIdFromInstanceUserData();
+
+	Payload.GPUSceneInstanceId = GPUSceneInstanceId;
+
+	Payload.TriangleIndex = PrimitiveIndex();
+
+	Payload.WorldNormal = GetGeometryNormalFromTriangleBaseAttributes(PrimitiveIndex(), GetClusterID(), GPUSceneInstanceId);
+	Payload.InstanceIndex = InstanceIndex();
+	Payload.GeometryIndex = GeometryIndex();
+#if PLATFORM_SUPPORTS_RAYTRACING_CLUSTER_OPS
+	Payload.ClusterId = GetClusterID();
+#endif
+	
+	if (HitKind() == HIT_KIND_TRIANGLE_FRONT_FACE)
+	{
+		Payload.SetFrontFace();
+	}
+}
+
+RAY_TRACING_ENTRY_ANY_HIT(RayTracingDebugAHS,
+	FRayTracingDebugPayload, Payload,
+	FRayTracingIntersectionAttributes, Attributes)
+{
+	Payload.TriangleHitCountPerRay += 1;
+}

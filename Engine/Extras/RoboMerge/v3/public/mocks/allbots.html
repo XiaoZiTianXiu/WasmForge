@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<html>
+<head>
+	<title>ROBOMERGE all bots (mock)</title>
+	<link rel="icon" href="/img/robo-r.png" type="image/png">
+
+	<script>
+		// Visible error reporting so the page never silently goes blank.
+		window.__mockErrors = [];
+		function __mockReportError(msg, src) {
+			window.__mockErrors.push({ msg: String(msg), src: src || '' });
+			try {
+				let panel = document.getElementById('mock-error-panel');
+				if (!panel) {
+					panel = document.createElement('div');
+					panel.id = 'mock-error-panel';
+					panel.style.cssText = 'position:sticky;top:2em;z-index:1100;margin:0;padding:0.6em 1em;background:#5c2a2a;color:#ffd0d0;border-bottom:2px solid #ff6b6b;font-family:ui-monospace,monospace;font-size:0.85rem;white-space:pre-wrap;';
+					panel.innerHTML = '<strong>MOCK error:</strong> ';
+					(document.body || document.documentElement).insertBefore(panel, (document.body || document.documentElement).firstChild);
+				}
+				const line = document.createElement('div');
+				line.textContent = (src ? '[' + src + '] ' : '') + msg;
+				panel.appendChild(line);
+			} catch (_) {}
+			console.error('[mock]', src || '', msg);
+		}
+		window.onerror = function (msg, url, line, col, err) {
+			__mockReportError((err && err.stack) || (msg + ' at ' + url + ':' + line + ':' + col), 'onerror');
+		};
+	</script>
+
+	<script src="/js/dark-mode.js"></script>
+	<script src="/js/jquery-3.4.1.min.js"></script>
+	<script src="/js/bootstrap.bundle.min.js"></script>
+
+	<!-- Mock data must load before the AJAX shim, and both must be installed
+	     before allbots.js / the inline /api/branches call below run. -->
+	<script src="/mocks/mock-data.js"></script>
+	<script>
+		(function () {
+			const origAjax = $.ajax.bind($);
+			$.ajax = function (settings) {
+				if (typeof settings === 'string') settings = { url: settings };
+				const url = settings.url || '';
+				const reply = (data) => {
+					const success = settings.success;
+					try {
+						if (typeof success === 'function') success(data);
+						else if (Array.isArray(success)) success.forEach(fn => { if (fn) fn(data); });
+					} catch (err) {
+						__mockReportError((err && err.stack) || err, 'success-callback ' + url);
+						throw err;
+					}
+					return $.Deferred().resolve(data).promise();
+				};
+				if (url === '/api/branches') {
+					console.log('[mock] /api/branches → returning fixture');
+					return reply(window.__mockBranchData);
+				}
+				return origAjax(settings);
+			};
+		})();
+	</script>
+
+	<script src="/js/ui-helpers.js"></script>
+	<script src="/js/boilerplate.js"></script>
+	<script src="/js/viz-global.js"></script>
+	<script src="/js/flow.graph.js"></script>
+	<script src="/js/flow.js"></script>
+	<script src="/js/botselect.js"></script>
+	<script src="/js/allbots.js"></script>
+
+	<link rel="stylesheet" href="/css/bootstrap.min.css">
+	<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+	<link rel="stylesheet" href="/css/main.css">
+	<link rel="stylesheet" href="/css/darkmode.css">
+	<link rel="stylesheet" href="/css/botselect.css">
+	<link rel="stylesheet" href="/css/graphcontrolpanel.css">
+
+	<script>
+		// Mirrors the production allbots.html bootstrap, except $.ajax is
+		// intercepted above to serve the canned fixture.
+		//
+		// In production this $.ajax call is asynchronous, so the success
+		// callback runs AFTER <body> has been parsed and the control-panel
+		// checkboxes (#hideDisconnected, #showFiltered, …) exist. The mock
+		// shim resolves synchronously during <head> parsing, which means
+		// populateControlPanel() can't find those elements yet. Wrap the
+		// whole success body in $(() => …) so it defers to DOM-ready and
+		// matches the real timing.
+		try {
+			$.ajax({
+				url: '/api/branches',
+				type: 'get',
+				dataType: 'json',
+				success: requestData => $(() => {
+					data = requestData;
+
+					const bots = location.search.match(/bots=([^&]*)/);
+					const allBots = getAllBots(data.branches);
+
+					populateControlPanel(bots ? bots[1].split(',') : [],
+										 allBots ? Array.from(allBots) : []);
+
+					const reload = !!location.search.match(/reload/i);
+					if (reload) {
+						document.getElementById('controlpanel').open = true;
+					}
+
+					$('#graph').append(showFlowGraph(data.branches, {
+						aliases: new Map([...data.botStates].map(([botName, botState]) => [botName, botState.aliases || []])),
+						botNames: bots ? bots[1].split(',') : [],
+						...parseOptions(location.search)
+					}));
+				}),
+				error: function(xhr, error, status) {
+					__mockReportError('mock /api/branches failed unexpectedly', 'inline-ajax');
+				}
+			});
+		} catch (err) {
+			__mockReportError((err && err.stack) || err, 'inline-bootstrap');
+		}
+	</script>
+</head>
+<body>
+	<div class="mock-banner">
+		<strong>MOCK · /allbots</strong>
+		<span>— combined flow graph for every bot in the fixture.</span>
+	<a href="/mocks/">dashboard</a>
+	<a href="/mocks/approve.html">approve</a>
+	<a href="/mocks/stomp.html">stomp</a>
+	<a href="/mocks/backout.html">backout</a>
+	<a href="/mocks/skip.html">skip</a>
+	<a href="/mocks/trackchange.html">trackchange</a>
+	<a href="/mocks/admin.html">admin</a>
+	<a href="/mocks/seasonal.html">seasonal</a>
+</div>
+
+	<!-- header is generated by boilerplate.js / generateRobomergeHeader -->
+	<div class="container-fluid no-gutters">
+		<details id="controlpanel" class="graphcontrolpanel">
+			<summary>Graph Control Panel</summary>
+			<div class="row p-1">
+				<div class="col-4">
+					<div class="row align-items-center justify-content-start">
+						<div class="col-2">
+							<button type="button" class="btn btn-light p-1" onclick="reloadData()" title="Reload branches data from the server.">Reload data</button>
+						</div>
+						<div class="col-10">
+							<div class="align-middle d-inline">
+								<button type="button" class="btn btn-light p-1" onclick="copyURL()" title="Copy parameters to clipboard.">
+									<img src="/img/clipboard.png" alt="Copy to clipboard" width="12">
+								</button>
+							</div>
+							<div class="align-middle d-inline">
+								<a id="share-url" href="url" target="_blank">placeholder</a>
+							</div>
+						</div>
+					</div>
+				</div>
+			</div>
+			<div class="row m-1">
+				<div class="col-2 border rounded">
+					<div class="row">
+						<div class="col">
+							<p class="font-weight-bold">General Parameters</p>
+						</div>
+					</div>
+					<div class="row form-check">
+						<div class="col">
+							<input class="form-check-input" type="checkbox" id="hideDisconnected" name="hideDisconnected" value="hideDisconnected">
+							<label for="hideDisconnected" title="Hide nodes with no edges">Hide Disconnected</label>
+						</div>
+					</div>
+					<div class="row form-check">
+						<div class="col">
+							<input class="form-check-input" type="checkbox" id="showFiltered" name="showFiltered" value="showFiltered">
+							<label for="showFiltered" title="Show edges that have been flagged as filtered">Show Filtered</label>
+						</div>
+					</div>
+					<div class="row form-check">
+						<div class="col">
+							<input class="form-check-input" type="checkbox" id="showGroups" name="showGroups" value="showGroups">
+							<label for="showGroups" title="Relevant if showing multiple bots: show boxes grouping each bot">Show Groups</label>
+						</div>
+					</div>
+					<div class="row form-check">
+						<div class="col">
+							<input class="form-check-input" type="checkbox" id="showOnlyForced" name="showOnlyForced" value="showOnlyForced">
+							<label for="showOnlyForced" title="Omit any 'on demand' (dotted gray) edges">Show Only Forced</label>
+						</div>
+					</div>
+				</div>
+				<div class="col-4 border rounded">
+					<div class="row">
+						<div class="col">
+							<p class="font-weight-bold">Bots Selection</p>
+						</div>
+					</div>
+					<div class="row">
+						<div id="allBotsBotselect"></div>
+					</div>
+					<div class="row">
+						<div class="col">
+							<button type="button" class="btn btn-light p-1" onclick="clearBotsSelection()" title="Clear current selection, default to all bots.">Clear</button>
+						</div>
+					</div>
+				</div>
+				<div class="col-2 border rounded">
+					<div class="row">
+						<div class="col">
+							<p class="font-weight-bold">Graph Legend</p>
+						</div>
+					</div>
+					<div class="row">
+						<div class="col">
+							<div id="graph-key-template" class="graph-key">
+								<span>Branch paths</span>
+								<table>
+									<tr title="Changes are automatically merged">
+										<td class="arrow auto-merge-arrow"></td>
+										<td class="arrow-label">Auto merge</td>
+									</tr>
+									<tr title="Changes are automatically merged but only up to the point specified by a gate file">
+										<td class="arrow gated-auto-merge-arrow"></td>
+										<td class="arrow-label">Gated auto merge</td>
+									</tr>
+									<tr title="Only changes with relevant #robomerge tags are merged">
+										<td class="arrow on-request-arrow"></td>
+										<td class="arrow-label">Merge on request</td>
+									</tr>
+									<tr title="Like merge on request, but will refuse to integrate .uasset or .umap files">
+										<td class="arrow block-assets-arrow"></td>
+										<td class="arrow-label">Block assets</td>
+									</tr>
+									<tr title="Branches to merge by default, ignored if any branches or other tags specified">
+										<td class="arrow default-flow-arrow"></td>
+										<td class="arrow-label">Default flow</td>
+									</tr>
+								</table>
+							</div>
+						</div>
+					</div>
+				</div>
+			</div>
+		</details>
+
+		<div class="row m-1 flex-row flex-nowrap">
+			<div class="col">
+				<div class="row" id="graph">
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<style>
+		.mock-banner {
+			position: sticky; top: 0; z-index: 1050;
+			padding: 0.4em 1em;
+			background: #ffeeba; color: #856404;
+			border-bottom: 2px solid #f0ad4e;
+			font-size: 0.9rem;
+		}
+		.mock-banner a { margin-left: 0.75em; color: inherit; text-decoration: underline; }
+		html.dark .mock-banner {
+			background: #4a3a1f; color: #ffeeba; border-bottom-color: #6a5a2f;
+		}
+	</style>
+</body>
+</html>

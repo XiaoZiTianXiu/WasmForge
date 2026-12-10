@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ROBOMERGE - stomp (mock)</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+<link rel="stylesheet" href="/css/table.css">
+
+<script src="/js/dark-mode.js"></script>
+<script src="/js/jquery-3.4.1.min.js"></script>
+<script src="/js/bootstrap.bundle.min.js"></script>
+
+<script src="/mocks/mock-data.js"></script>
+<script>
+	// Pre-set query params + shim AJAX to serve canned data including a full
+	// verifystomp response.
+	(function () {
+		const params = new URLSearchParams({
+			bot: 'TEST',
+			branch: 'Dev-Beta-Staging',
+			cl: '53193322',
+			target: 'Dev-Beta'
+		});
+		history.replaceState(null, '', '/mocks/stomp.html?' + params.toString());
+
+		// A complete verifystomp payload. stomp.js bins each file by
+		// stompedRevision.changelist, then renders one card per CL.
+		const mockVerifyStompResult = {
+			requestResult: 'Valid',
+			message: 'CL 53193322 can be stomped onto Dev-Beta.',
+			swarmURL: 'https://swarm.example.com',
+			remainingAllBinary: true,
+			nonBinaryFilesResolved: true,    // triggers the "text files will be merged alongside" warning
+			files: [
+				{
+					targetFileName: 'Source/Module/Sample.cpp',
+					filetype: 'text',
+					resolved: true,
+					stompedRevisions: [],
+					stompedRevisionsSkipped: false,
+					stompedRevisionsCalculationIssues: false
+				},
+				{
+					targetFileName: 'Content/Hero/MainCharacter.uasset',
+					filetype: 'binary+l',
+					resolved: false,
+					stompedRevisions: [
+						{ changelist: 53180001, author: 'user.two',   description: 'Initial main character mesh import.' },
+						{ changelist: 53185500, author: 'user.three', description: 'Bake new normal map for main character.' }
+					],
+					stompedRevisionsSkipped: false,
+					stompedRevisionsCalculationIssues: false
+				},
+				{
+					targetFileName: 'Content/Hero/Sidekick.uasset',
+					filetype: 'binary+l',
+					resolved: false,
+					stompedRevisions: [
+						{ changelist: 53185500, author: 'user.three', description: 'Bake new normal map for main character.' }
+					],
+					stompedRevisionsSkipped: false,
+					stompedRevisionsCalculationIssues: false
+				},
+				{
+					targetFileName: 'Content/Levels/Sandbox.umap',
+					filetype: 'binary+l',
+					resolved: false,
+					stompedRevisions: [],
+					stompedRevisionsSkipped: true,                 // triggers the "skipped" warning
+					stompedRevisionsCalculationIssues: false
+				}
+			]
+		};
+
+		const origAjax = $.ajax.bind($);
+		$.ajax = function (settings) {
+			if (typeof settings === 'string') settings = { url: settings };
+			const url = settings.url || '';
+			const reply = (data) => {
+				const success = settings.success;
+				if (typeof success === 'function') success(data);
+				else if (Array.isArray(success)) success.forEach(fn => fn && fn(data));
+				return $.Deferred().resolve(data).promise();
+			};
+
+			if (url === '/api/branches') return reply(window.__mockBranchData);
+			if (url.startsWith('/api/bot/TEST/branch/Dev-Beta-Staging')) {
+				const branch = window.__mockBranchData.branches.find(b =>
+					b.bot === 'TEST' && b.def.name === 'Dev-Beta-Staging');
+				return reply({ user: window.__mockBranchData.user, branch });
+			}
+			if (url.includes('/op/verifystomp')) {
+				// stomp.js parses the response body as JSON via JSON.parse(success).
+				return reply(JSON.stringify(mockVerifyStompResult));
+			}
+			return origAjax(settings);
+		};
+	})();
+</script>
+
+<script src="/js/ui-helpers.js"></script>
+<script src="/js/boilerplate.js"></script>
+<script src="/js/stomp.js"></script>
+<script>
+	$(function() { stompVerify() });
+</script>
+</head>
+<body>
+
+<div class="mock-banner">
+	<strong>MOCK · /stomp</strong>
+	<span>— preview of the stomp verification flow. The "Perform Stomp" button does nothing.</span>
+	<a href="/mocks/">dashboard</a>
+	<a href="/mocks/approve.html">approve</a>
+	<a href="/mocks/allbots.html">allbots</a>
+	<a href="/mocks/backout.html">backout</a>
+	<a href="/mocks/skip.html">skip</a>
+	<a href="/mocks/trackchange.html">trackchange</a>
+	<a href="/mocks/admin.html">admin</a>
+	<a href="/mocks/seasonal.html">seasonal</a>
+</div>
+
+<div style="margin-bottom: 1em;">
+	<h2 class="centered-text" style="text-align:center; margin-bottom: .5em;">
+		Stomping Changes <a title="What is a stomp?" data-toggle="collapse" href="#whatsthis" aria-expanded="false" style="font-size: 0.8em;"><i class="fas fa-info-circle"></i></a>
+	</h2>
+	<div id="whatsthis" class="collapse">
+		<div class="card card-single border-info centered-text" style="margin:auto">
+			<div class="card-header">What's a Stomp?</div>
+			<div class="card-body centered-text">
+				<p>When a conflict consists of only binary files, Robomerge will offer to 'stomp' those binary files in the target path (<strong class="targetName"></strong>) with the revisions in the source path (<strong class="sourceName"></strong>).</p>
+			</div>
+		</div>
+	</div>
+</div>
+
+<div id="beforeVerification" class="text">
+	<div id="branchPreviewBeforeVerify"></div>
+</div>
+
+<div id="loadingDiv" class="card card-single border-dark loading-box">
+	<div class="text-center card-body">
+		<h1 id="loadingText" class="align-self-center">Verifying Stomp Request...</h1>
+		<img id="loadingimg" class="mx-auto d-block" style="width:128px;" src="/img/robo-r-rotating.gif">
+	</div>
+</div>
+
+<div class="text" id="afterVerification" style="display:none;">
+	<div id="verificationComplete">
+		<h2 class="centered-text" id="afterVerificationResultText" style="text-align:center; margin-bottom: .5em;">Stomp Verification May Have Encountered Issues.</h2>
+
+		<div id="verificationNotAllBinary" class="card card-single border-danger centered-text initiallyHidden">
+			<div class="card-header bg-danger text-white">
+				<span><i class="fas fa-exclamation-circle"></i></span>
+				Conflicts found in text files
+			</div>
+			<div class="card-body centered-text">
+				<p>Robomerge found conflicts in text files from changelist <strong class="changelist"></strong> integrating into <strong class="targetName"></strong>.</p>
+				<p>Since there are outstanding conflicts to text files, we cannot move forward with stomp. Here are the unresolved text files:</p>
+				<ul id="unresolvedTextFilesList"></ul>
+			</div>
+		</div>
+
+		<div id="stompedRevisionsIssuesDiv" class="card card-single border-warning centered-text initiallyHidden">
+			<div class="card-header bg-warning text-white">
+				<span><i class="fas fa-exclamation-circle"></i></span>
+				Stomp Could Not Calculate Stomped Revisions For Some/All Files
+			</div>
+			<div class="card-body centered-text">
+				<p>Robomerge could not calculate stomped revisions for some files while merging <strong class="changelist"></strong> to <strong class="targetName"></strong>:</p>
+				<ul id="stompedRevisionsIssuesList"></ul>
+			</div>
+		</div>
+
+		<div id="stompedRevisionsTimedOutDiv" class="card card-single border-warning centered-text initiallyHidden">
+			<div class="card-header bg-warning text-white">
+				<span><i class="fas fa-exclamation-triangle"></i></span>
+				Stomp Verify Hit Time Budget For Some Files
+			</div>
+			<div class="card-body centered-text">
+				<p>Robomerge ran out of time looking up stomped-revision history for some files while merging <strong class="changelist"></strong> to <strong class="targetName"></strong>:</p>
+				<ul id="stompedRevisionsTimedOutList"></ul>
+			</div>
+		</div>
+
+		<div id="limitedInfoModeWarning" class="card card-single border-warning centered-text initiallyHidden">
+			<div class="card-header bg-warning text-white">
+				<span><i class="fas fa-exclamation-triangle"></i></span>
+				Large Changelist - Limited Information Available
+			</div>
+			<div class="card-body">
+				<p id="limitedInfoClMessage" class="text-center"></p>
+			</div>
+		</div>
+
+		<div id="resultVisualization"></div>
+	</div>
+
+	<div id="mixedMergeWarning" class="card card-single border-warning centered-text initiallyHidden">
+		<div class="card-header bg-warning text-white">
+			<span><i class="fas fa-exclamation-triangle"></i></span>
+			Text files will be integrated alongside binary files.
+		</div>
+		<div class="card-body centered-text">
+			<p>Robomerge has detected changes to text files that were automatically resolved during the integration into <strong class="targetName"></strong>.</p>
+			<ul id="mixedMergeWarningList"></ul>
+		</div>
+	</div>
+
+	<div id="stompedRevisionsSkippedDiv" class="card card-single border-warning centered-text initiallyHidden">
+		<div class="card-header bg-warning text-white">
+			<span><i class="fas fa-exclamation-triangle"></i></span>
+			Stomp Did Not Calculate Stomped Revisions For Some/All Files
+		</div>
+		<div class="card-body centered-text">
+			<p>Robomerge skipped calculating stomped revisions for some files while merging <strong class="changelist"></strong> to <strong class="targetName"></strong>:</p>
+			<ul id="stompedRevisionsSkippedList"></ul>
+		</div>
+	</div>
+
+	<div id="formButtons" style="text-align:center;"></div>
+</div>
+
+<div class="centered-text" id="afterStomp" style="display:none;">
+	<h2 style="text-align:center; margin-bottom: .5em;">Stomp Request Processed.</h2>
+</div>
+
+<div id="singleBranchDisplay" style="display:none;"></div>
+
+<button id="returnbutton" class="centered-text initiallyHidden btn btn-lg btn-block btn-info" onclick="goHome()" style="margin-top: 2em;">Return to RoboMerge homepage</button>
+
+<style>
+	.mock-banner {
+		position: sticky; top: 0; z-index: 1050;
+		padding: 0.4em 1em;
+		background: #ffeeba; color: #856404;
+		border-bottom: 2px solid #f0ad4e;
+		font-size: 0.9rem;
+	}
+	.mock-banner a { margin-left: 0.75em; color: inherit; text-decoration: underline; }
+	html.dark .mock-banner {
+		background: #4a3a1f; color: #ffeeba; border-bottom-color: #6a5a2f;
+	}
+</style>
+
+</body>
+</html>

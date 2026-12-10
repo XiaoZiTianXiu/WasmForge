@@ -1,0 +1,38 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "IUriManager.h"
+
+#include "Modules/ModuleInterface.h"
+#include "Modules/ModuleManager.h"
+
+#define EXTERNALSOURCE_MODULE_NAME TEXT("ExternalSource")
+
+namespace UE::DatasmithImporter
+{
+	class FExternalSource;
+	class FSourceUri;
+}
+
+class IExternalSourceModule : public IModuleInterface
+{
+public:
+	static inline IExternalSourceModule& Get()
+	{
+		return FModuleManager::LoadModuleChecked<IExternalSourceModule>(EXTERNALSOURCE_MODULE_NAME);
+	}
+
+	static inline bool IsAvailable()
+	{
+		return FModuleManager::Get().IsModuleLoaded(EXTERNALSOURCE_MODULE_NAME);
+	}
+
+	virtual UE::DatasmithImporter::IUriManager& GetManager() const = 0;
+
+	static TSharedPtr<UE::DatasmithImporter::FExternalSource> GetOrCreateExternalSource(const UE::DatasmithImporter::FSourceUri& Uri)
+	{
+		return Get().GetManager().GetOrCreateExternalSource(Uri);
+	}
+};

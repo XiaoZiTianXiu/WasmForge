@@ -1,0 +1,17 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+
+Buffer<uint> ClusterCountBuffer;
+uint2 DimensionLimit;
+
+RWBuffer<uint> RWShadeIndirectArgs;
+
+[numthreads(1, 1, 1)]
+void MainCS()
+{
+	const uint ClusterCount = ClusterCountBuffer[0];
+	WriteDispatchIndirectArgs(RWShadeIndirectArgs, 0, GetGroupCountWrapped(ClusterCount, DimensionLimit));
+}

@@ -1,0 +1,31 @@
+﻿// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Graph/MovieEdGraphNode.h"
+
+#include "MovieEdGraphVariableNode.generated.h"
+
+/** An editor node which represents an accessor for a variable defined on the graph. */
+UCLASS()
+class UMoviePipelineEdGraphVariableNode : public UMoviePipelineEdGraphNodeBase
+{
+	GENERATED_BODY()
+
+public:
+	// ~Begin UEdGraphNode interface
+	virtual FText GetNodeTitle(ENodeTitleType::Type TitleType) const override;
+	virtual void AllocateDefaultPins() override;
+	virtual FText GetTooltipText() const override;
+	// ~End UEdGraphNode interface
+
+protected:
+	// ~Begin UMoviePipelineEdGraphNodeBase interface
+	virtual FString GetPinTooltip(const UMovieGraphPin* InPin) const override;
+	// ~End UMoviePipelineEdGraphNodeBase interface
+
+private:
+	/** Get the description (if any) for the variable this node represents. */
+	FString GetVariableDescription() const;
+};

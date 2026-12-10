@@ -1,0 +1,14 @@
+1. Make your changes
+2. Bump the version number in all of the following:
+	* UnrealVS\Properties\AssemblyInfo.cs - both AssemblyVersion and AssemblyFileVersion
+	* UnrealVS\source.extension.vsixmanifest - <Identity Version="..."> attribute
+	* UnrealVS\UnrealVSPackage.cs - VersionString const (major/minor only, e.g. "v1.89"; this shows up in the Visual Studio version info)
+3. Add an entry at the top of ReleaseNotes.txt describing the changes
+4. Rebuild the UnrealVS project in Release configuration. The post-build step copies the produced .vsix to Engine\Extras\UnrealVS\UnrealVS.vsix - check that file out for edit first so the copy succeeds.
+5. Update Engine\Extras\UnrealVS\AtomFeed.xml:
+	* <Version> with the new version number
+	* Both <updated> elements (feed-level and entry-level) with a current timestamp
+6. Check in everything above in a single CL
+
+Development Tips:
+	* In Visual Studio: Tools -> Options. Then Environment/Extensions. Add your path to AtomFeed.xml as an additional extension gallery.

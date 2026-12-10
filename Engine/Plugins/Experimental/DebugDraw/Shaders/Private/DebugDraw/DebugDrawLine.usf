@@ -1,0 +1,177 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// DebugDraw line rendering shader.
+//
+// Reads lines from a StructuredBuffer<FGpuLine>, projects endpoints to clip space, expands
+// each line to a screen-aligned quad billboarded around the line direction, and rasterizes as
+// a triangle strip.
+// Rendered post-tonemap and post-TAA by an FSceneViewExtension so the lines are not affected
+// by image-space post effects.
+//
+// Thickness semantics match ULineBatchComponent::DrawLine / DrawDebugLine:
+// Thickness > 0 = world units (UE cm); the line gets thinner on screen as the camera pulls back.
+// Thickness == 0 = hairline (1-pixel screen-space line, perspective-independent).
+//
+// No LWC handling: positions far from the view origin will lose float precision.
+// Depth testing is performed by the hardware via a depth-stencil binding on the WorldDepth pass; this shader has no depth-test logic.
+
+#include "/Engine/Private/Common.ush"
+
+struct FGpuLine
+{
+	float3 Start;
+	float  Thickness;
+	float3 End;
+	uint   PackedColor;
+};
+
+// Buffer / local-variable names avoid the bare 'Line' identifier: PSSL (PS5) reserves Line, Triangle, Point, LineAdj, TriangleAdj as geometry-shader primitive-type keywords, and rejects user identifiers like 'Line' or - via the same lexer rule - 'LineBuffer'. DXC and SPIRV accept them, so the conflict is platform-specific.
+StructuredBuffer<FGpuLine> LineDataBuffer;
+// LWC-aware projection: PreViewTranslation = -ViewOrigin (typically), TranslatedWorldToClip
+// operates on (WorldPos + PreViewTranslation). Per-vertex catastrophic cancellation in single
+// precision keeps the projected-z precision tied to the camera-relative offset rather than
+// absolute world coordinates - matches scene rendering's vertex shader convention and prevents
+// ground-flush debug shapes from clipping when the camera is far from world origin.
+float4x4 TranslatedWorldToClip;
+float3   PreViewTranslation;
+float2   ViewportSizePx;
+float    NearClippingDistance;
+uint     LineCount;
+uint     bIsPerspectiveProjection;    // 0 for orthographic views, where the near-plane W clip in MainVS must be skipped.
+float3   ViewForward;    // World-space view axis, the view direction at every point under orthographic projection.
+
+float4 UnpackColorR8G8B8A8(uint Packed)
+{
+	return float4(
+		float((Packed >>  0u) & 0xFFu) / 255.0,
+		float((Packed >>  8u) & 0xFFu) / 255.0,
+		float((Packed >> 16u) & 0xFFu) / 255.0,
+		float((Packed >> 24u) & 0xFFu) / 255.0);
+}
+
+void MainVS(
+	in uint VertexID   : SV_VertexID,    // 0..3: quad corner within the strip
+	in uint InstanceID : SV_InstanceID,  // 0..LineCount-1: which line
+	out float4 OutPosition : SV_POSITION,
+	out nointerpolation float4 OutColor : COLOR0)
+{
+	// TriangleStrip quad layout (4 vertices per instance):
+	//   V0 = Start + Perp      V2 = End + Perp
+	//   V1 = Start - Perp      V3 = End - Perp
+	const uint SafeIndex = min(InstanceID, LineCount - 1u);
+
+	FGpuLine LineData = LineDataBuffer[SafeIndex];
+
+	const float3 TranslatedStart = LineData.Start + PreViewTranslation;
+	const float3 TranslatedEnd   = LineData.End   + PreViewTranslation;
+	float4 StartClip = mul(float4(TranslatedStart, 1.0), TranslatedWorldToClip);
+	float4 EndClip   = mul(float4(TranslatedEnd,   1.0), TranslatedWorldToClip);
+
+	// Clip line endpoints to the camera's near plane in clip space. Without this, an endpoint
+	// at or behind the near plane has clip.w near zero or negative, and the perspective divide
+	// for screen-space direction below produces garbage NDC. The garbage propagates into the
+	// perpendicular quad expansion - lines intersecting the near plane render at wrong screen
+	// positions or vanish entirely (the user-visible "circle clips when camera approaches the
+	// ground plane" symptom). Match FBatchedElements::Draw at BatchedElements.cpp:1047-1066:
+	// both endpoints behind = skip the line; one behind = lerp it to the near plane along the
+	// segment.
+	//
+	// The W clip exists only to protect the perspective divide, so it is skipped for orthographic views: there clip.w == 1.0
+	// for every vertex regardless of depth, and any NearClippingDistance above 1 would otherwise cull every line.
+	// Orthographic depth is carried by clip.z and the hardware clips it against the near plane as usual.
+	if (bIsPerspectiveProjection != 0u)
+	{
+		const float NearClipW = max(NearClippingDistance, 0.001);
+		if (StartClip.w < NearClipW && EndClip.w < NearClipW)
+		{
+			// Off-screen NDC; rasterizer trivially rejects.
+			OutPosition = float4(2.0, 2.0, 2.0, 1.0);
+			OutColor    = float4(0.0, 0.0, 0.0, 0.0);
+			return;
+		}
+		if (StartClip.w < NearClipW)
+		{
+			const float Along = (NearClipW - StartClip.w) / (EndClip.w - StartClip.w);
+			StartClip = lerp(StartClip, EndClip, Along);
+		}
+		if (EndClip.w < NearClipW)
+		{
+			const float Along = (NearClipW - EndClip.w) / (StartClip.w - EndClip.w);
+			EndClip = lerp(EndClip, StartClip, Along);
+		}
+	}
+
+	const bool bIsEnd   = (VertexID & 2u) != 0u;
+	const bool bIsMinus = (VertexID & 1u) != 0u;
+
+	const float3 BasePosTranslated = bIsEnd ? TranslatedEnd : TranslatedStart;
+	float4 BaseClip = bIsEnd ? EndClip : StartClip;
+
+	if (LineData.Thickness > 0.0)
+	{
+		// World-space billboard. Cross-section faces the camera at each endpoint, so the line projects to a thinner quad as the camera pulls back (matches DrawDebugLine cylinder behavior).
+		// Perpendicular = cross(line direction, view direction at this endpoint), scaled to half the world-space thickness.
+		float3 LineDirWorld = LineData.End - LineData.Start;
+		const float LineLenWorld = length(LineDirWorld);
+		LineDirWorld = (LineLenWorld > 1e-4) ? LineDirWorld / LineLenWorld : float3(1, 0, 0);
+
+		// Under orthographic projection every point is viewed along the same axis, so the camera position says nothing about the view direction.
+		float3 ViewDirAtBase = ViewForward;
+		if (bIsPerspectiveProjection != 0u)
+		{
+			// Camera at origin in translated space, so the view direction at the endpoint is just the normalized translated position.
+			ViewDirAtBase = BasePosTranslated;
+			const float ViewLen = length(ViewDirAtBase);
+			ViewDirAtBase = (ViewLen > 1e-4) ? ViewDirAtBase / ViewLen : float3(0, 0, 1);
+		}
+
+		float3 PerpWorld = cross(LineDirWorld, ViewDirAtBase);
+		const float PerpLen = length(PerpWorld);
+		if (PerpLen > 1e-4)
+		{
+			PerpWorld /= PerpLen;
+		}
+		else
+		{
+			// Line is parallel to the view direction at this endpoint; pick any axis perpendicular to LineDir as a stable fallback so the quad stays consistent across both endpoints.
+			const float3 Up = abs(LineDirWorld.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+			PerpWorld = normalize(cross(LineDirWorld, Up));
+		}
+		const float HalfThickness = LineData.Thickness * 0.5;
+		PerpWorld *= HalfThickness;
+
+		// End-cap: push each endpoint outward along the line direction by HalfThickness so the quad extends by ThicknessWorld/2 past Start and End (matches DrawDebugLine's behavior of drawing visible caps at each endpoint).
+		// The visible bonus: a degenerate Line with Start == End still renders as a small ThicknessWorld x ThicknessWorld square (LineDirWorld falls back to (1, 0, 0) above when length is < 1e-4, so the cap orientation is stable).
+		const float3 CapOffset = (bIsEnd ? LineDirWorld : -LineDirWorld) * HalfThickness;
+
+		const float3 OffsetPos = BasePosTranslated + CapOffset + (bIsMinus ? -PerpWorld : PerpWorld);
+		BaseClip = mul(float4(OffsetPos, 1.0), TranslatedWorldToClip);
+	}
+	else
+	{
+		// Hairline (Thickness == 0): 1-pixel screen-space line, perspective-independent.
+		// Matches ULineBatchComponent's hairline fallback for thin debug wireframes.
+		float2 StartNdc = StartClip.xy / max(StartClip.w, 1e-6);
+		float2 EndNdc   = EndClip.xy   / max(EndClip.w,   1e-6);
+		float2 ScreenDelta = (EndNdc - StartNdc) * ViewportSizePx * 0.5;
+		float  ScreenLen = length(ScreenDelta);
+		float2 DirPx = (ScreenLen > 1e-4) ? ScreenDelta / ScreenLen : float2(1, 0);
+		float2 PerpPx = float2(-DirPx.y, DirPx.x);
+		const float HalfThicknessPx = 0.5; // 1-pixel total
+		const float2 OffsetNdcPerPx = float2(2.0, 2.0) / ViewportSizePx;
+		const float2 OffsetPx = (bIsMinus ? -PerpPx : PerpPx) * HalfThicknessPx;
+		BaseClip.xy += OffsetPx * OffsetNdcPerPx * BaseClip.w;
+	}
+
+	OutPosition = BaseClip;
+	OutColor    = UnpackColorR8G8B8A8(LineData.PackedColor);
+}
+
+void MainPS(
+	in float4 InPosition : SV_POSITION,
+	in nointerpolation float4 InColor : COLOR0,
+	out float4 OutColor : SV_Target0)
+{
+	OutColor = InColor;
+}

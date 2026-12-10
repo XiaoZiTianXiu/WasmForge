@@ -1,0 +1,43 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+//
+// GPU Scene payload writes for DynamicWind slot promotion/demotion (Reconcile, Sweep).
+
+#pragma once
+
+#include "/Engine/Private/GPUScene/GPUSceneWriter.ush"
+#include "/Plugin/DynamicWind/DynamicWindUtils.ush"
+
+// Writes the slot's AnimationIndex into the instance's GPU Scene payload via
+// the offset Reconcile stashed at promotion time. No instance/primitive load.
+void DynamicWindWriteAnimationIndex(uint SkinningDataOffset, uint AnimationIndex)
+{
+	if (SkinningDataOffset != INVALID_INSTANCE_PAYLOAD_OFFSET)
+	{
+		StoreInstancePayloadDataElementY(SkinningDataOffset, 0u, asfloat(AnimationIndex));
+	}
+}
+
+// Demote a fading slot: swap its AnimationIndex to cardinal, free its bitmap bit,
+// and zero all TrackSlots fields (prevents stale hash lookups and seed reads).
+void DynamicWindDemoteSlot(
+	uint SlotIndex,
+	RWStructuredBuffer<FDynamicWindTrackSlot> TrackSlots,
+	RWStructuredBuffer<uint> SlotBitmap,
+	FDynamicWindAssetInfo Asset,
+	uint RelativeSlot)
+{
+	DYNAMIC_WIND_DEBUG_COUNT(DYNAMIC_WIND_DEBUG_SWEEP_DEMOTED);
+
+	const uint Flags          = TrackSlots[SlotIndex].Flags;
+	const uint SkinningOffset = TrackSlots[SlotIndex].SkinningDataOffset;
+	const uint CardinalIndex  = GetSlotDirectionality(Flags);
+	DynamicWindWriteAnimationIndex(SkinningOffset, CardinalIndex * 2u);
+	DynamicWindSlotFree(SlotBitmap, Asset.SlotBitmapBaseOffset, RelativeSlot);
+	TrackSlots[SlotIndex].InstanceKey          = 0u;
+	TrackSlots[SlotIndex].BoneStateOffset      = 0u;
+	TrackSlots[SlotIndex].SecondsSinceLastSeen = 0.0f;
+	TrackSlots[SlotIndex].Flags                = 0u;
+	TrackSlots[SlotIndex].SkinningDataOffset   = INVALID_INSTANCE_PAYLOAD_OFFSET;
+	TrackSlots[SlotIndex].PackedRanges         = 0u;
+}

@@ -1,0 +1,122 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#define GPU_SIMULATION 1
+#include "/Plugin/GaussianSplat/Shared/GaussianSplatShared.h"
+#include "GaussianSplatCommon.ush"
+
+uint NumSplats;
+uint BufferFormat;
+uint BufferStride;
+float BoundsScale;
+float3 ScaleScale;
+float3 ScaleBias;
+
+ByteAddressBuffer PositionBuffer;
+RWByteAddressBuffer RWSplatBuffer;
+RWStructuredBuffer<FGaussianSplatCluster> RWClusterBuffer;
+
+groupshared float3 ClusterBoundsMin[SPLATS_PER_CLUSTER];
+groupshared float3 ClusterBoundsMax[SPLATS_PER_CLUSTER];
+
+[numthreads(SPLATS_PER_CLUSTER, 1, 1)]
+void MainCS(
+	uint3 GroupId : SV_GroupID,
+	uint GroupThreadIndex : SV_GroupIndex
+)
+{
+	const uint ClusterIndex = GetUnWrappedDispatchGroupId(GroupId);
+	const uint SplatOffset = ClusterIndex * SPLATS_PER_CLUSTER;
+	if (SplatOffset >= NumSplats)
+	{
+		return;
+	}
+
+	// Load position and scale
+	const uint SplatIndex = SplatOffset + GroupThreadIndex;
+	const bool bInBounds = SplatIndex < NumSplats;
+	const uint ReadOffset = SplatIndex * BufferStride;
+	float3 Position = 0.0f;
+	float3 Scale = 0.0f;
+	if (bInBounds)
+	{
+		if (BufferFormat == 0u)
+		{
+			Position = asfloat(RWSplatBuffer.Load3(ReadOffset + FGaussianSplatShared::EFloat_PositionOffset));
+			Scale = asfloat(RWSplatBuffer.Load3(ReadOffset + FGaussianSplatShared::EFloat_ScaleOffset));
+		}
+		else
+		{
+			Position = asfloat(PositionBuffer.Load3(SplatIndex * 12u));
+			Scale = FGaussianSplatShared::Unpack_11_11_10_Exp(
+				RWSplatBuffer.Load(ReadOffset + FGaussianSplatShared::EQuantized_ScaleOffset), ScaleScale, ScaleBias
+			);
+		}
+	}
+
+	// Incorporate extent
+	const float Extent = BoundsScale * max3(abs(Scale.x), abs(Scale.y), abs(Scale.z));
+	float3 BoundsMin = Position - Extent;
+	float3 BoundsMax = Position + Extent;
+	FGaussianSplatShared::ExpandBounds(BoundsMin, BoundsMax);
+	const bool bValid = bInBounds && all(IsFinite(Position)) && all(IsFinite(Scale)) && any(Scale != 0.0f)
+		&& all(IsFinite(BoundsMin)) && all(IsFinite(BoundsMax));
+	ClusterBoundsMin[GroupThreadIndex] = bValid ? BoundsMin : FLOAT_MAX;
+	ClusterBoundsMax[GroupThreadIndex] = bValid ? BoundsMax : -FLOAT_MAX;
+	GroupMemoryBarrierWithGroupSync();
+
+	// Reduction operation to compute cluster bounds
+	for (uint Offset = SPLATS_PER_CLUSTER / 2u; Offset > 0u; Offset >>= 1u)
+	{
+		if (GroupThreadIndex < Offset)
+		{
+			ClusterBoundsMin[GroupThreadIndex] = min(ClusterBoundsMin[GroupThreadIndex], ClusterBoundsMin[GroupThreadIndex + Offset]);
+			ClusterBoundsMax[GroupThreadIndex] = max(ClusterBoundsMax[GroupThreadIndex], ClusterBoundsMax[GroupThreadIndex + Offset]);
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	// Pad bounds by rounding error
+	FGaussianSplatCluster Cluster = (FGaussianSplatCluster)0;
+	const float3 BoundsRange = ClusterBoundsMax[0] - ClusterBoundsMin[0];
+	const float3 BoundsPadding = BufferFormat != 0u ? BoundsRange * (2.0f / float(FGaussianSplatShared::EQuantized_PositionMax)) : 0.0f;
+	const float3 PaddedBoundsMin = ClusterBoundsMin[0] - BoundsPadding;
+	const float3 PaddedBoundsMax = ClusterBoundsMax[0] + BoundsPadding;
+	const bool bValidCluster = all(ClusterBoundsMin[0] <= ClusterBoundsMax[0]) && all(IsFinite(BoundsRange))
+		&& all(IsFinite(PaddedBoundsMin)) && all(IsFinite(PaddedBoundsMax)) && all(IsFinite(PaddedBoundsMax - PaddedBoundsMin));
+	if (bValidCluster)
+	{
+		Cluster.BoundsMin = PaddedBoundsMin;
+		Cluster.BoundsMax = PaddedBoundsMax;
+	}
+	
+	Cluster.SplatOffset = SplatOffset;
+	Cluster.SplatCount = min(SPLATS_PER_CLUSTER, NumSplats - SplatOffset);
+	Cluster.ParentIndex = ~0u;
+	if (GroupThreadIndex == 0u)
+	{
+		RWClusterBuffer[ClusterIndex] = Cluster;
+	}
+
+	if (bInBounds)
+	{
+		if (BufferFormat != 0u)
+		{
+			// Compress position against cluster bounds
+			uint2 PackedPosition = uint2(0u, FGaussianSplatShared::EQuantized_InvalidPositionMask);
+			if (bValid && bValidCluster)
+			{
+				const float3 PositionScale = FGaussianSplatShared::GetQuantizedPositionScale(Cluster.BoundsMin, Cluster.BoundsMax);
+				PackedPosition = FGaussianSplatShared::Pack_21_21_21(Position, PositionScale, Cluster.BoundsMin);
+			}
+			RWSplatBuffer.Store2(ReadOffset + FGaussianSplatShared::EQuantized_PositionOffset, PackedPosition);
+		}
+		else if (!bValid || !bValidCluster)
+		{
+			RWSplatBuffer.Store3(ReadOffset + FGaussianSplatShared::EFloat_PositionOffset, 0u);
+			RWSplatBuffer.Store3(ReadOffset + FGaussianSplatShared::EFloat_ScaleOffset, 0u);
+		}
+	}
+}

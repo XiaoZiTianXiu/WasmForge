@@ -1,0 +1,12 @@
+<?xml version='1.0' ?>
+<BuildGraph xmlns="http://www.epicgames.com/BuildGraph" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.epicgames.com/BuildGraph ../../../Build/Graph/Schema.xsd" >
+
+	<Property Name="ToolboxTestsDir" Value="$(RootDir)/Engine/Source/Programs/UnrealToolbox.Tests"/>
+
+	<Agent Name="UnrealToolbox Tests" Type="Win64">
+		<Node Name="Test UnrealToolbox">
+			<DotNet Arguments="test &quot;$(ToolboxTestsDir)/UnrealToolbox.Tests.csproj&quot; -c Release --nologo --logger:trx --logger:&quot;console;verbosity=normal&quot;"/>
+		</Node>
+	</Agent>
+
+</BuildGraph>

@@ -1,0 +1,33 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Json/GLTFJsonCore.h"
+
+#define UE_API GLTFEXPORTER_API
+
+struct FGLTFJsonImage : IGLTFJsonIndexedObject
+{
+	FString Name;
+	FString URI;
+
+	EGLTFJsonMimeType MimeType;
+
+	FGLTFJsonBufferView* BufferView;
+
+	UE_API virtual void WriteObject(IGLTFJsonWriter& Writer) const override;
+
+protected:
+
+	friend TGLTFJsonIndexedObjectArray<FGLTFJsonImage, void>;
+
+	FGLTFJsonImage(int32 Index)
+		: IGLTFJsonIndexedObject(Index)
+		, MimeType(EGLTFJsonMimeType::None)
+		, BufferView(nullptr)
+	{
+	}
+};
+
+#undef UE_API

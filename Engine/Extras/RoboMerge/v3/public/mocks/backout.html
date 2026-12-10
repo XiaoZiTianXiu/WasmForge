@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ROBOMERGE - backout (mock)</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+<link rel="stylesheet" href="/css/table.css">
+
+<script src="/js/dark-mode.js"></script>
+<script src="/js/jquery-3.4.1.min.js"></script>
+<script src="/js/bootstrap.bundle.min.js"></script>
+
+<script>
+	// Shim AJAX to serve a canned backout verify (and execute) response so the
+	// page renders without a live backend. The response mirrors what the server
+	// actually sends: no changelist contents, only a file count and path-free,
+	// aggregated warnings.
+	(function () {
+		const mockVerification = {
+			success: true,
+			cl: 53193322,
+			stream: '//Project/Main',
+			author: 'jane.doe',
+			totalFileCount: 42,
+			files: [],
+			warnings: [
+				{ kind: 'version-file', severity: 'warning',
+				  message: 'This changelist edits 1 asset-versioning file; a backout can have wide-reaching effects.' },
+				{ kind: 'opened-elsewhere', severity: 'info',
+				  message: '1 file currently open in another workspace.' }
+			],
+			original: { originalCl: 53180001, isOriginal: false, chain: [53193322, 53187000, 53180001] },
+			openedElsewhere: [],
+			swarmURL: 'https://swarm.example.com'
+		};
+
+		const mockExecute = {
+			statusCode: 200,
+			message: 'Backout of CL 53193322 submitted as CL 53193325.',
+			data: { success: true, message: 'Backout of CL 53193322 submitted as CL 53193325.', backoutCl: 53193325 }
+		};
+
+		const origAjax = $.ajax.bind($);
+		$.ajax = function (settings) {
+			if (typeof settings === 'string') settings = { url: settings };
+			const url = settings.url || '';
+			const reply = (data) => {
+				const success = settings.success;
+				if (typeof success === 'function') success(data);
+				else if (Array.isArray(success)) success.forEach(fn => fn && fn(data));
+				return $.Deferred().resolve(data).promise();
+			};
+
+			if (url.indexOf('/api/backout/verify') === 0) {
+				return reply({ statusCode: 200, message: 'OK', data: mockVerification });
+			}
+			if (url.indexOf('/api/backout/execute') === 0) {
+				return reply(mockExecute);
+			}
+			return origAjax(settings);
+		};
+	})();
+</script>
+
+<script src="/js/ui-helpers.js"></script>
+<script src="/js/boilerplate.js"></script>
+<script src="/js/backout.js"></script>
+<script>
+	$(function() { backoutVerify() });
+</script>
+</head>
+<body data-backout-cl="53193322" data-backout-server="">
+
+<div class="mock-banner">
+	<strong>MOCK &middot; /backout</strong>
+	<span>&mdash; preview of the backout confirmation flow. The buttons use canned data; the redirect link is preview-only.</span>
+	<a href="/mocks/">dashboard</a>
+	<a href="/mocks/approve.html">approve</a>
+	<a href="/mocks/allbots.html">allbots</a>
+	<a href="/mocks/stomp.html">stomp</a>
+	<a href="/mocks/skip.html">skip</a>
+	<a href="/mocks/trackchange.html">trackchange</a>
+	<a href="/mocks/admin.html">admin</a>
+	<a href="/mocks/seasonal.html">seasonal</a>
+</div>
+
+<div style="margin-bottom: 1.5em;">
+	<h2 class="centered-text" style="text-align:center; margin-bottom: .25em;">
+		Backout Changelist <span id="headerCl"></span>
+		<a href="#whatsthis" data-toggle="collapse" title="What is a backout?" style="font-size: 0.8em;"><i class="fas fa-info-circle"></i></a>
+	</h2>
+	<p class="centered-text" style="text-align:center; color:#888; margin-bottom:0;"><span id="summaryLine"></span></p>
+	<div id="whatsthis" class="collapse">
+		<div class="card card-single border-info centered-text" style="margin: .75em auto 0 auto;">
+			<div class="card-header">What's a Backout?</div>
+			<div class="card-body centered-text">
+				<p>Robomerge creates a new changelist that reverses the selected changelist and submits it on the same stream, attributed to the original author. The backout then merges forward like any other change.</p>
+				<p style="margin-bottom:0;">If the selected changelist is not where the change was originally submitted, Robomerge finds the original and recommends you backout that one instead.</p>
+			</div>
+		</div>
+	</div>
+</div>
+
+<div id="loadingDiv" class="card card-single border-dark loading-box">
+	<div class="text-center card-body">
+		<h1 id="loadingText" class="align-self-center">Verifying backout request...</h1>
+		<img id="loadingimg" class="mx-auto d-block" style="width:128px;" src="/img/robo-r-rotating.gif">
+	</div>
+</div>
+
+<div class="text" id="afterVerification" style="display:none;">
+
+	<div id="redirectCard" class="card card-single border-warning centered-text initiallyHidden" style="margin-bottom: 1em;">
+		<div class="card-header bg-warning text-white">
+			<span><i class="fas fa-exclamation-triangle"></i></span>
+			Not the original submit
+		</div>
+		<div class="card-body centered-text">
+			<p id="redirectMessage"></p>
+			<div style="text-align:center;">
+				<button id="redirectButton" class="btn btn-lg btn-warning">Backout the original instead</button>
+			</div>
+		</div>
+	</div>
+
+	<div id="blockCard" class="card card-single border-danger centered-text initiallyHidden" style="margin-bottom: 1em;">
+		<div class="card-header bg-danger text-white">
+			<span><i class="fas fa-exclamation-circle"></i></span>
+			This changelist is not eligible for backout
+		</div>
+		<div class="card-body centered-text">
+			<ul id="blockList" class="text-left" style="margin-bottom:0;"></ul>
+		</div>
+	</div>
+
+	<div id="warnCard" class="card card-single border-warning centered-text initiallyHidden" style="margin-bottom: 1em;">
+		<div class="card-header bg-warning text-white">
+			<span><i class="fas fa-exclamation-triangle"></i></span>
+			Please review before proceeding
+		</div>
+		<div class="card-body centered-text">
+			<ul id="warnList" class="text-left" style="margin-bottom:0;"></ul>
+		</div>
+	</div>
+
+	<div id="infoCard" class="card card-single border-info centered-text initiallyHidden" style="margin-bottom: 1em;">
+		<div class="card-header bg-info text-white">
+			<span><i class="fas fa-info-circle"></i></span>
+			For your information
+		</div>
+		<div class="card-body centered-text">
+			<ul id="infoList" class="text-left" style="margin-bottom:0;"></ul>
+		</div>
+	</div>
+
+	<div id="formButtons" style="text-align:center; margin-top: 1.5em;">
+		<p id="confirmPrompt" class="centered-text" style="margin-bottom: 1em;"></p>
+		<button id="confirmButton" class="btn btn-lg btn-danger">Confirm backout</button>
+	</div>
+</div>
+
+<div class="centered-text" id="afterBackout" style="display:none; margin-top: 1.5em;">
+	<h2 id="afterBackoutText" style="text-align:center; margin-bottom: .5em;"></h2>
+	<p id="afterBackoutDetail" class="text-center"></p>
+</div>
+
+<button id="returnbutton" class="centered-text initiallyHidden btn btn-lg btn-block btn-info" onclick="goHome()" style="margin-top: 2em;">Return to RoboMerge homepage</button>
+
+<style>
+	.mock-banner {
+		position: sticky; top: 0; z-index: 1050;
+		padding: 0.4em 1em;
+		background: #ffeeba; color: #856404;
+		border-bottom: 2px solid #f0ad4e;
+		font-size: 0.9rem;
+	}
+	.mock-banner a { margin-left: 0.75em; color: inherit; text-decoration: underline; }
+	html.dark .mock-banner {
+		background: #4a3a1f; color: #ffeeba; border-bottom-color: #6a5a2f;
+	}
+</style>
+
+</body>
+</html>

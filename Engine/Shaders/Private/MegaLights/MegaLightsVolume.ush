@@ -1,0 +1,162 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "../MonteCarlo.ush"
+#include "../Froxel/FroxelGridCull.ush"
+#include "../Lumen/LumenPosition.ush"
+#include "../TranslucencyVolumeInjectionCommon.ush"
+
+uint VolumeDownsampleFactorMultShift;
+
+/** 
+ * Returns sample jitter offset in the range [0, VOLUME_DOWNSAMPLE_FACTOR - 1]
+ */
+uint3 GetSampleVoxelCoordJitter(uint3 DownsampledVolumeCoord)
+{
+	uint3 Jitter = 0;
+
+	if (VolumeDownsampleFactorMultShift > 0)
+	{
+ 		uint3 CellIndex = DownsampledVolumeCoord % 2;
+ 		uint LinearIndex = CellIndex.x + CellIndex.y * 2 + CellIndex.z * 4;
+ 		LinearIndex = (LinearIndex + MegaLightsStateFrameIndex) % 8;
+ 
+ 		// #ml_todo: investigate whether this produces a good pattern
+ 		// 4-rooks sampling pattern
+ 		Jitter.x = LinearIndex & 0x04 ? 0 : 1;
+ 		Jitter.y = LinearIndex & 0x02 ? 1 : 0;
+ 		Jitter.z = LinearIndex & 0x01 ? 0 : 1;
+	}
+
+	return Jitter;
+}
+
+uint3 DownsampledVolumeCoordToVolumeCoord(uint3 DownsampledVolumeCoord)
+{
+	return (DownsampledVolumeCoord << VolumeDownsampleFactorMultShift) + GetSampleVoxelCoordJitter(DownsampledVolumeCoord);
+}
+
+uint3 VolumeCoordToDownsampledVolumeCoord(uint3 VolumeCoord)
+{
+	return VolumeCoord >> VolumeDownsampleFactorMultShift;
+}
+
+uint2 VolumeCoordToNoiseCoord(uint3 VolumeCoord)
+{
+	// #ml_todo: hard coded for BlueNoise 128x128, but is used for other things too
+	// https://github.com/electronicarts/fastnoise/blob/main/FastNoiseDesign.md
+	return VolumeCoord.xy + R2Sequence(VolumeCoord.z) * 128;
+}
+
+uint3 VolumeViewSize;
+float3 MegaLightsVolumeZParams;
+
+float LightSoftFading;
+float4x4 UnjitteredTranslatedWorldToClip;
+uint UseHZBOcclusionTest;
+
+#if RESAMPLE_VOLUME
+uint3 ResampleVolumeViewSize;
+float3 ResampleVolumeZParams;
+#endif
+
+#if TRANSLUCENCY_LIGHTING_VOLUME
+
+uint TranslucencyVolumeCascadeIndex;
+float TranslucencyVolumeInvResolution;
+
+float3 ComputeCellTranslatedWorldPosition(uint3 GridCoordinate, float3 CellOffset, out float SceneDepth)
+{
+	SceneDepth = 0.0f;
+	return GetTranslatedWorldPositionFromVolumeCoord(GridCoordinate, TranslucencyVolumeCascadeIndex);
+}
+
+float3 ComputeTranslatedWorldPointCellCoord(float3 TranslatedWorldPosition)
+{
+	float3 VolumeMin = View.TranslucencyLightingVolumeMin[TranslucencyVolumeCascadeIndex].xyz;
+	float VoxelSize = View.TranslucencyLightingVolumeInvSize[TranslucencyVolumeCascadeIndex].w;
+	return (TranslatedWorldPosition - VolumeMin) / VoxelSize;
+}
+
+#else // !TRANSLUCENCY_LIGHTING_VOLUME
+
+float4x4 UnjitteredClipToTranslatedWorld;
+float4x4 UnjitteredPrevTranslatedWorldToClip;
+uint MegaLightsVolumePixelSize;
+
+float3 ComputeCellTranslatedWorldPosition(uint3 GridCoordinate, float3 CellOffset, out float SceneDepth)
+{
+	return ComputeFroxelGridCellTranslatedWorldPosition(VolumeViewSize.xy, MegaLightsVolumeZParams, UnjitteredClipToTranslatedWorld, GridCoordinate, CellOffset, SceneDepth);
+}
+
+float3 ComputeTranslatedWorldPointCellCoord(float3 TranslatedWorldPosition)
+{
+	const float4 ClipPos = mul(float4(TranslatedWorldPosition, 1), UnjitteredTranslatedWorldToClip);
+	return ComputeFroxelGridCoordFromClipPos(VolumeViewSize.xy, MegaLightsVolumeZParams, ClipPos);
+}
+
+bool IsVolumeCellVisible(uint3 GridCoordinate, float FootprintMargin)
+{
+	if (UseHZBOcclusionTest != 0)
+	{
+		return IsFroxelGridCellVisible(VolumeViewSize.z, MegaLightsVolumeZParams, MegaLightsVolumePixelSize, GridCoordinate, FootprintMargin);
+	}
+
+	return true;
+}
+
+#endif // !TRANSLUCENCY_LIGHTING_VOLUME
+
+void GetVolumeDistanceBiasSqrAndSoftFadeDistance(
+	float3 TranslatedWorldPosition,
+	uint3 CellCoord,
+	float3 OffsetInCell,
+	float DistanceBiasScale,
+	float SoftFadeDistanceScale,
+	out float OutDistanceBiasSqr,
+	out float OutLightVolumetricSoftFadeDistance)
+{
+#if TRANSLUCENCY_LIGHTING_VOLUME
+	OutDistanceBiasSqr = 0.0f;
+	OutLightVolumetricSoftFadeDistance = 0.0f;
+#else
+	GetFroxelGridDistanceBiasSqrAndSoftFadeDistance(VolumeViewSize.xy, MegaLightsVolumeZParams, UnjitteredClipToTranslatedWorld, TranslatedWorldPosition, CellCoord, OffsetInCell, DistanceBiasScale, SoftFadeDistanceScale, OutDistanceBiasSqr, OutLightVolumetricSoftFadeDistance);
+#endif
+}
+
+int VolumeDebugSliceIndex;
+
+FDebugContext InitVolumeDebugContext(uint3 VolumeCoord, bool bDownsampled, float2 StartPos)
+{
+	FDebugContext DebugContext;
+
+	#if DEBUG_MODE
+	{
+		const uint2 DebugScreenCoord = GetDebugScreenCoord();
+		const float2 DebugScreenUV = (DebugScreenCoord + 0.5f) * View.BufferSizeAndInvSize.zw;
+		const float SceneDepth = CalcSceneDepth(DebugScreenUV);
+
+	#if TRANSLUCENCY_LIGHTING_VOLUME
+		float3 TranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(DebugScreenUV, SceneDepth);
+		int3 DebugVoxelCoord = (TranslatedWorldPosition - View.TranslucencyLightingVolumeMin[TranslucencyVolumeCascadeIndex].xyz) / View.TranslucencyLightingVolumeInvSize[TranslucencyVolumeCascadeIndex].w;
+		DebugVoxelCoord = DebugVoxelCoord >> (bDownsampled ? VolumeDownsampleFactorMultShift : 0);
+		DebugVoxelCoord.z += 1; // offset coord to avoid selecting occluded voxels
+		if (TranslucencyVolumeCascadeIndex != 0)
+		{
+			DebugVoxelCoord = -1;
+		}
+	#else // !TRANSLUCENCY_LIGHTING_VOLUME
+		int SliceIndex = VolumeDebugSliceIndex >= 0 ? VolumeDebugSliceIndex : ComputeZSliceFromDepth(MegaLightsVolumeZParams, SceneDepth);
+		int3 DebugVoxelCoord = int3(DebugScreenCoord / MegaLightsVolumePixelSize, SliceIndex);
+		DebugVoxelCoord = DebugVoxelCoord >> (bDownsampled ? VolumeDownsampleFactorMultShift : 0);
+		DebugVoxelCoord.z -= 1; // offset coord one slice towards camera to avoid selecting occluded voxels
+	#endif // !TRANSLUCENCY_LIGHTING_VOLUME
+
+		DebugContext = InitShaderPrintContext(all(VolumeCoord == DebugVoxelCoord), StartPos);
+	}
+	#endif
+
+	return DebugContext;
+}

@@ -1,0 +1,119 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "DynamicMeshSelectionTriangleVisibility.ush"
+
+float4x4 Occlusion_LocalToClip;
+float2 Occlusion_ViewSize;
+uint Occlusion_bPerspective;
+float3 Occlusion_LocalViewOrigin;
+float3 Occlusion_LocalViewDirection;
+float Occlusion_RelativeCoplanarTolerance;
+float Occlusion_ProjectedTriangleTolerancePixels;
+Buffer<float> Occlusion_VertexPositionsPerTriangleCorner;
+
+float3 LoadTrianglePosition(uint InTriangleCorner)
+{
+	const uint Offset = InTriangleCorner * 3u;
+	return float3(Occlusion_VertexPositionsPerTriangleCorner[Offset], Occlusion_VertexPositionsPerTriangleCorner[Offset + 1u], Occlusion_VertexPositionsPerTriangleCorner[Offset + 2u]);
+}
+
+bool IsTriangleFrontFacing(float3 InA, float3 InB, float3 InC)
+{
+	const float3 ToView = Occlusion_bPerspective != 0u ? Occlusion_LocalViewOrigin - InA : -Occlusion_LocalViewDirection;
+	return dot(cross(InC - InA, InB - InA), ToView) > 0.0f;
+}
+
+bool IsTriangleFrontFacing(uint InTriangleIndex)
+{
+	const uint TriangleCorner = InTriangleIndex * 3u;
+	return IsTriangleFrontFacing(
+		LoadTrianglePosition(TriangleCorner), LoadTrianglePosition(TriangleCorner + 1u), LoadTrianglePosition(TriangleCorner + 2u));
+}
+
+bool TryProjectToViewPixelPosition(float3 InPosition, out float2 OutPixelPosition)
+{
+	const float4 Clip = mul(float4(InPosition, 1.0f), Occlusion_LocalToClip);
+	const bool bInFront = Clip.w > 1e-6f;
+	OutPixelPosition = bInFront ? ClipToViewPixelPosition(Clip, Occlusion_ViewSize) : float2(0.0f, 0.0f);
+	return bInFront;
+}
+
+float DistanceToSegment(float2 InPoint, float2 InStart, float2 InEnd)
+{
+	const float2 Segment = InEnd - InStart;
+	const float LengthSquared = dot(Segment, Segment);
+	const float Parameter = LengthSquared > 0.0f ? saturate(dot(InPoint - InStart, Segment) / LengthSquared) : 0.0f;
+	return length(InPoint - (InStart + Parameter * Segment));
+}
+
+float EdgeSide(float2 InPoint, float2 InStart, float2 InEnd)
+{
+	return (InEnd.x - InStart.x) * (InPoint.y - InStart.y) - (InEnd.y - InStart.y) * (InPoint.x - InStart.x);
+}
+
+bool IsInsideProjectedTriangle(float2 InPoint, float2 InA, float2 InB, float2 InC, float InTolerancePixels)
+{
+	const float SideAB = EdgeSide(InPoint, InA, InB);
+	const float SideBC = EdgeSide(InPoint, InB, InC);
+	const float SideCA = EdgeSide(InPoint, InC, InA);
+	if ((SideAB >= 0.0f && SideBC >= 0.0f && SideCA >= 0.0f) || (SideAB <= 0.0f && SideBC <= 0.0f && SideCA <= 0.0f))
+	{
+		return true;
+	}
+
+	const float Distance = min(min(DistanceToSegment(InPoint, InA, InB), DistanceToSegment(InPoint, InB, InC)), DistanceToSegment(InPoint, InC, InA));
+	return Distance <= InTolerancePixels;
+}
+
+bool IsOccludedByTriangle(uint InTriangleIndex, float3 InPosition, float2 InPixelPosition)
+{
+	const uint TriangleCorner = InTriangleIndex * 3u;
+	const float3 A = LoadTrianglePosition(TriangleCorner);
+	const float3 B = LoadTrianglePosition(TriangleCorner + 1u);
+	const float3 C = LoadTrianglePosition(TriangleCorner + 2u);
+	const float3 EdgeAB = B - A;
+	const float3 EdgeAC = C - A;
+	const float3 Normal = cross(EdgeAB, EdgeAC);
+	const float NormalLength = length(Normal);
+	if (NormalLength <= 0.0f)
+	{
+		return false;
+	}
+
+	const float3 UnitNormal = Normal / NormalLength;
+	const float MaxEdgeLength = max(max(length(EdgeAB), length(EdgeAC)), length(C - B));
+	const float SignedPlaneDistance = dot(UnitNormal, InPosition - A);
+	if (abs(SignedPlaneDistance) <= Occlusion_RelativeCoplanarTolerance * MaxEdgeLength)
+	{
+		return false;
+	}
+
+	const float3 ToView = Occlusion_bPerspective != 0u ? Occlusion_LocalViewOrigin - InPosition : -Occlusion_LocalViewDirection;
+	const float NormalDotToView = dot(UnitNormal, ToView);
+	if (NormalDotToView == 0.0f)
+	{
+		return false;
+	}
+
+	const float RayParameter = -SignedPlaneDistance / NormalDotToView;
+	const bool bBeforeView = Occlusion_bPerspective == 0u || RayParameter < 1.0f;
+	if (RayParameter <= 0.0f || !bBeforeView)
+	{
+		return false;
+	}
+
+	float2 PixelA;
+	float2 PixelB;
+	float2 PixelC;
+	if (!TryProjectToViewPixelPosition(A, PixelA)
+		|| !TryProjectToViewPixelPosition(B, PixelB)
+		|| !TryProjectToViewPixelPosition(C, PixelC))
+	{
+		return true;
+	}
+
+	return IsInsideProjectedTriangle(InPixelPosition, PixelA, PixelB, PixelC, Occlusion_ProjectedTriangleTolerancePixels);
+}

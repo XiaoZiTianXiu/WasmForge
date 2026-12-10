@@ -1,0 +1,123 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "MegaLightsShading.ush"
+#include "../LightFunctionAtlas/LightFunctionAtlasCommon.usf"
+#include "../TranslucencyVolumeInjectionCommon.ush"
+
+float VolumePhaseG;
+uint UseLightFunctionAtlas;
+uint UseIESProfiles;
+
+float3 GetMegaLightsVolumeLighting(
+	float3 TranslatedWorldPosition,
+	float3 CameraVector,
+	float DistanceBiasSqr,
+	float LightVolumetricSoftFadeDistance,
+	int ForwardLightIndex,
+	FDeferredLightData LightData,
+	float VolumetricScatteringIntensity,
+	bool bUnifiedVolumeSampling,
+	out float3 OutL)
+{
+	float3 Lighting = 0.0f;
+
+	OutL = 0.0f;
+
+#if !TRANSLUCENCY_LIGHTING_VOLUME
+	if (VolumetricScatteringIntensity > 0.0f || bUnifiedVolumeSampling)
+#endif
+	{
+		const bool bSoftFadeEnabled = LightSoftFading > 0;
+
+		float3 L = LightData.Direction;
+		float3 ToLight = L;
+		float LightMask = 1.0f;
+
+#if TRANSLUCENCY_LIGHTING_VOLUME
+		if (LightData.bRadialLight)
+		{
+			float3 LightVector = LightData.TranslatedWorldPosition - TranslatedWorldPosition;
+			float3 NormalizedLightVector = normalize(LightVector);
+			TranslatedWorldPosition = GetTranslatedWorldPositionForLighting(TranslatedWorldPosition, NormalizedLightVector, TranslucencyVolumeCascadeIndex);	
+		}
+#endif // TRANSLUCENCY_LIGHTING_VOLUME
+
+		if (LightData.bRadialLight)
+		{
+			LightMask = GetLocalLightAttenuation(TranslatedWorldPosition, LightData, ToLight, L);
+		}
+
+		OutL = L;
+
+		float Attenuation;
+		if (LightData.bRectLight)
+		{
+			FRect Rect = GetRect(ToLight, LightData);
+
+			float SoftFade = 1.0f;
+#if USE_LIGHT_SOFT_FADING
+			if (bSoftFadeEnabled)
+			{
+				SoftFade *= GetRectLightVolumetricSoftFading(LightData, Rect, LightVolumetricSoftFadeDistance, ToLight);
+			}
+#endif
+			Attenuation = SoftFade * IntegrateLight(Rect);
+		}
+		else
+		{
+			FCapsuleLight Capsule = GetCapsule(ToLight, LightData);
+			Capsule.DistBiasSqr = DistanceBiasSqr;
+
+			float SoftFade = 1.0f;
+#if USE_LIGHT_SOFT_FADING
+			if (LightData.bSpotLight && bSoftFadeEnabled)
+			{
+				SoftFade *= GetSpotLightVolumetricSoftFading(LightData, LightVolumetricSoftFadeDistance, ToLight);
+			}
+#endif
+			Attenuation = SoftFade * IntegrateLight(Capsule, LightData.bInverseSquared);
+		}
+
+		FLightFunctionColor LightFunctionColor = 1.0f;
+		if (UseLightFunctionAtlas)
+		{
+			LightFunctionColor = GetLocalLightFunctionCommon(TranslatedWorldPosition, LightData.LightFunctionAtlasLightIndex);
+		}
+
+		float CloudShadowFactor = GetVolumetricCloudShadowFactor(TranslatedWorldPosition, ForwardLightIndex, LightData);
+
+		const float CombinedAttenuation = Attenuation * LightMask * CloudShadowFactor;
+
+		const float TranslucentyLightingScale = 1.0f / PI;
+		const float FogLightingScale = HenyeyGreensteinPhase(VolumePhaseG, dot(L, -CameraVector)) * VolumetricScatteringIntensity;
+
+		float LightingScale;
+
+		if (bUnifiedVolumeSampling)
+		{
+			LightingScale = max(FogLightingScale, TranslucentyLightingScale);
+		}
+		else
+		{
+#if TRANSLUCENCY_LIGHTING_VOLUME
+			LightingScale = TranslucentyLightingScale;
+#else
+			LightingScale = FogLightingScale;
+#endif
+		}
+
+		if (UseIESProfiles)
+		{
+			LightingScale *= ComputeLightProfileMultiplier(TranslatedWorldPosition, LightData.TranslatedWorldPosition, -LightData.Direction, LightData.Tangent, LightData.IESAtlasIndex);
+		}
+
+		const float3 LightTransmittanceColor = GetDirectionalLightPerPixelTransmittance(TranslatedWorldPosition, ForwardLightIndex, LightData);
+
+		Lighting += LightData.Color * LightFunctionColor * CombinedAttenuation * LightingScale * LightTransmittanceColor;
+	}
+
+	return Lighting;
+}

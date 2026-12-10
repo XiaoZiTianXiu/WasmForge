@@ -1,0 +1,70 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "../Matrices.ush"
+#include "NaniteAttributeDecode.ush"
+
+float4x4 Orthogonalize(float4x4 Input)
+{
+	float4 X = Input[0];
+	float4 Y = Input[1];
+	float4 Z = Input[2];
+
+	// Modified Gram-Schmidt orthogonalization
+	Y.xyz -= dot(Y.xyz, X.xyz) / dot(X.xyz, X.xyz) * X.xyz;
+	Z.xyz -= dot(Z.xyz, X.xyz) / dot(X.xyz, X.xyz) * X.xyz;
+	Z.xyz -= dot(Z.xyz, Y.xyz) / dot(Y.xyz, Y.xyz) * Y.xyz;
+
+	return float4x4(X, Y, Z, Input[3]);
+}
+
+float4x4 SkinNaniteHierarchyAssemblyTransform(FPrimitiveSceneData PrimitiveData, FInstanceSceneData InstanceData, uint AssemblyTransformIndex, float4x4 AssemblyTransform, bool bPrevTransform)
+{
+#if NANITE_ASSEMBLY_DATA
+	const uint AssemblyTransformOffset = PrimitiveData.NaniteAssemblyTransformOffset;
+	const uint NumTransforms = PrimitiveData.NaniteAssemblyTransformCount;
+	const FNaniteAssemblyBoneInfluenceHeader Header = DecodeHierarchyAssemblyTransformBoneInfluenceHeader(AssemblyTransformOffset, NumTransforms, AssemblyTransformIndex);
+	if (Header.NumInfluences > 0)
+	{
+		const uint SkinningBufferOffset = GetSkinningBoneTransformOffset(InstanceData.PrimitiveId, InstanceData.SkinningData, bPrevTransform);
+
+		float4x3 SkinningTransform;
+		if (Header.NumInfluences == 1)
+		{
+			// Fast path: single bone influence
+			SkinningTransform = LoadSkinningBoneTransform(SkinningBufferOffset + Header.SingleBoneIndex);
+		}
+		else
+		{
+			// Multiple influences
+			SkinningTransform = (float4x3)0;
+			LOOP
+			for (uint InfluenceIndex = 0; InfluenceIndex < Header.NumInfluences; ++InfluenceIndex)
+			{
+				const FBoneInfluence Influence = DecodeHierarchyAssemblyTransformBoneInfluence(Header.InfluenceBufferOffset, InfluenceIndex);
+				SkinningTransform += LoadSkinningBoneTransform(SkinningBufferOffset + Influence.BoneIndex) * Influence.Weight;
+			}
+		}
+
+		// multiply and remove shear
+		AssemblyTransform = Orthogonalize(mul(AssemblyTransform, Make4x4Matrix(SkinningTransform)));
+	}
+#endif
+	return AssemblyTransform;
+}
+
+// Part to instance local transform of a hierarchy assembly part, including the bone pose on skinned primitives.
+float4x4 GetNaniteHierarchyAssemblyPartTransform(FPrimitiveSceneData PrimitiveData, FInstanceSceneData InstanceData, uint HierarchyAssemblyTransformIndex, bool bPrevTransform)
+{
+	float4x4 AssemblyTransform = LoadNaniteHierarchyAssemblyTransform(PrimitiveData.NaniteAssemblyTransformOffset, HierarchyAssemblyTransformIndex);
+
+	BRANCH
+	if ((PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_SKINNED_MESH) != 0)
+	{
+		AssemblyTransform = SkinNaniteHierarchyAssemblyTransform(PrimitiveData, InstanceData, HierarchyAssemblyTransformIndex, AssemblyTransform, bPrevTransform);
+	}
+
+	return AssemblyTransform;
+}

@@ -1,0 +1,33 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "GameFeatureAction.h"
+
+#include "ApplyFrontendPerfSettingsAction.generated.h"
+
+class UObject;
+struct FGameFeatureActivatingContext;
+struct FGameFeatureDeactivatingContext;
+
+//////////////////////////////////////////////////////////////////////
+// UApplyFrontendPerfSettingsAction
+
+/**
+ * GameFeatureAction responsible for telling the user settings to apply frontend/menu specific performance settings
+ */
+UCLASS(MinimalAPI, meta = (DisplayName = "Use Frontend Perf Settings"))
+class UApplyFrontendPerfSettingsAction final : public UGameFeatureAction
+{
+	GENERATED_BODY()
+
+public:
+	//~UGameFeatureAction interface
+	virtual void OnGameFeatureActivating(FGameFeatureActivatingContext& Context) override;
+	virtual void OnGameFeatureDeactivating(FGameFeatureDeactivatingContext& Context) override;
+	//~End of UGameFeatureAction interface
+
+private:
+	static int32 ApplicationCounter;
+};

@@ -1,0 +1,21 @@
+﻿// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "DynamicMeshSelectablePickStage.ush"
+
+uint NumSelectables;
+
+StructuredBuffer<uint> NearestSelectable;
+
+RWStructuredBuffer<uint> OutHoverMask;
+
+[numthreads(1, 1, 1)]
+void MarkHoveredSelectableCS()
+{
+	const uint PickedSelectable = DecodeNearestSelectable(NearestSelectable[PickStageNearestSelectableWord]);
+	if (PickedSelectable < NumSelectables)
+	{
+		OutHoverMask[PickedSelectable >> 5u] = 1u << (PickedSelectable & 31u);
+	}
+}

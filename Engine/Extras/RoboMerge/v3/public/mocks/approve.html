@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ROBOMERGE - approve (mock)</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+<link rel="stylesheet" href="/css/table.css">
+
+<script src="/js/dark-mode.js"></script>
+<script src="/js/jquery-3.4.1.min.js"></script>
+<script src="/js/bootstrap.bundle.min.js"></script>
+
+<script src="/mocks/mock-data.js"></script>
+<script>
+	// Pre-set query params + shim AJAX so the page renders the confirmation flow
+	// without a live server. Clicking "Approve & Submit" hits the stubbed op and
+	// shows the success state.
+	(function () {
+		// ?denied=1 previews the not-authorized state; default previews authorized.
+		const denied = new URLSearchParams(window.location.search).get('denied') === '1';
+
+		const params = new URLSearchParams({
+			bot: 'TEST',
+			branch: 'Dev-Beta-Staging',
+			cl: '53193322',
+			target: 'Dev-Beta'
+		});
+		if (denied) params.set('denied', '1');
+		history.replaceState(null, '', '/mocks/approve.html?' + params.toString());
+
+		const origAjax = $.ajax.bind($);
+		$.ajax = function (settings) {
+			if (typeof settings === 'string') settings = { url: settings };
+			const url = settings.url || '';
+			const reply = (data) => {
+				const success = settings.success;
+				if (typeof success === 'function') success(data);
+				else if (Array.isArray(success)) success.forEach(fn => fn && fn(data));
+				return $.Deferred().resolve(data).promise();
+			};
+
+			if (url === '/api/branches') return reply(window.__mockBranchData);
+			if (url.startsWith('/api/bot/TEST/branch/Dev-Beta-Staging')) {
+				const branch = window.__mockBranchData.branches.find(b =>
+					b.bot === 'TEST' && b.def.name === 'Dev-Beta-Staging');
+				return reply({ user: window.__mockBranchData.user, branch });
+			}
+			// Check approveinfo before approve ('/op/approve' is a substring of '/op/approveinfo').
+			if (url.includes('/op/approveinfo')) {
+				return reply(JSON.stringify({ membership: denied ? 'nonmember' : 'member', description: 'user.one, user.two' }));
+			}
+			if (url.includes('/op/approve')) {
+				// approve.js treats any 2xx as success.
+				return reply('ok');
+			}
+			return origAjax(settings);
+		};
+	})();
+</script>
+
+<script src="/js/ui-helpers.js"></script>
+<script src="/js/boilerplate.js"></script>
+<script src="/js/approve.js"></script>
+<script>
+	$(function() { approve() });
+</script>
+</head>
+<body>
+
+<div class="mock-banner">
+	<strong>MOCK &middot; /approve</strong>
+	<span>&mdash; preview of the Approve &amp; Submit flow. The button hits a stubbed op.</span>
+	<a href="/mocks/approve.html">case: authorized</a>
+	<a href="/mocks/approve.html?denied=1">case: denied</a>
+	<a href="/mocks/">dashboard</a>
+	<a href="/mocks/allbots.html">allbots</a>
+	<a href="/mocks/stomp.html">stomp</a>
+	<a href="/mocks/backout.html">backout</a>
+	<a href="/mocks/skip.html">skip</a>
+	<a href="/mocks/trackchange.html">trackchange</a>
+	<a href="/mocks/admin.html">admin</a>
+	<a href="/mocks/seasonal.html">seasonal</a>
+</div>
+
+<div style="margin-bottom: 1em;">
+	<h2 class="centered-text" style="text-align:center; margin-bottom: .5em;">
+		Approve &amp; Submit <a title="What is approve?" data-toggle="collapse" href="#whatsthis" aria-expanded="false" style="font-size: 0.8em;"><i class="fas fa-info-circle"></i></a>
+	</h2>
+	<div id="whatsthis" class="collapse">
+		<div class="card card-single border-info centered-text" style="margin:auto">
+			<div class="card-header">What's Approve &amp; Submit?</div>
+			<div class="card-body centered-text">
+				<p>Some edges require approval before a change is committed. Approving tells Robomerge to commit the shelved change to the target branch.</p>
+			</div>
+		</div>
+	</div>
+</div>
+
+<div class="text">
+<div id="result" style="margin-bottom: 2em;"></div>
+<div id="formButtons" style="text-align:center; margin-bottom: 2em;"></div>
+<button id="returnbutton" class="btn btn-lg btn-block btn-info" onclick="goHome()">Return to RoboMerge homepage</button>
+</div>
+
+<style>
+	.mock-banner {
+		position: sticky; top: 0; z-index: 1050;
+		padding: 0.4em 1em;
+		background: #ffeeba; color: #856404;
+		border-bottom: 2px solid #f0ad4e;
+		font-size: 0.9rem;
+	}
+	.mock-banner a { margin-left: 0.75em; color: inherit; text-decoration: underline; }
+	html.dark .mock-banner {
+		background: #4a3a1f; color: #ffeeba; border-bottom-color: #6a5a2f;
+	}
+</style>
+
+</body>
+</html>

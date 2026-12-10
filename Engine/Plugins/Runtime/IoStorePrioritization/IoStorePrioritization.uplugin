@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "IoStore Prioritization",
+	"Description": "Expression-based dynamic prioritization of IoStore I/O requests during streaming.",
+	"Category": "IO",
+	"CreatedBy": "Epic Games, Inc.",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"Modules": [
+		{
+			"Name": "IoStorePrioritization",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		}
+	]
+}

@@ -1,0 +1,130 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "DynamicMeshSelectionTriangleVisibility.ush"
+#include "DynamicMeshSelectableCursorDistance.ush"
+
+#ifndef THREAD_GROUP_SIZE
+#define THREAD_GROUP_SIZE 1
+#endif
+
+static const uint NearestSurfaceDistanceWord = 0u;
+static const uint NearestSurfacePixelWord = 1u;
+static const uint NoNearestSurface = 0xFFFFFFFFu;
+
+static const uint SurfaceHitTriangleWord = 0u;
+static const uint SurfaceHitLocalPositionWord = 1u;
+static const uint NoSurfaceHit = 0xFFFFFFFFu;
+
+int2 SearchMin;
+int2 SearchSize;
+float2 CursorPosition;
+float TolerancePixels;
+
+float4x4 ClipToLocal;
+float2 ViewSize;
+
+Texture2D<uint> VisibilityTriangleIndex;
+Buffer<float> VertexPositionsPerTriangleCorner;
+StructuredBuffer<uint> NearestSurface;
+
+RWStructuredBuffer<uint> InOutNearestSurface;
+RWStructuredBuffer<uint> OutSurfaceHit;
+
+bool TryGetSurfaceDistance(uint2 InSearchPixel, out float OutDistancePixels)
+{
+	OutDistancePixels = 0.0f;
+	if (any(InSearchPixel >= uint2(SearchSize)))
+	{
+		return false;
+	}
+
+	const int2 Pixel = SearchMin + int2(InSearchPixel);
+	if (UnpackTriangleIndex(VisibilityTriangleIndex.Load(int3(Pixel, 0))) == NoTriangle)
+	{
+		return false;
+	}
+
+	OutDistancePixels = GetCursorToPixelDistance(CursorPosition, Pixel);
+	return OutDistancePixels <= TolerancePixels;
+}
+
+uint GetSearchPixelIndex(uint2 InSearchPixel)
+{
+	return InSearchPixel.y * uint(SearchSize.x) + InSearchPixel.x;
+}
+
+int2 GetSearchPixel(uint InSearchPixelIndex)
+{
+	return SearchMin + int2(InSearchPixelIndex % uint(SearchSize.x), InSearchPixelIndex / uint(SearchSize.x));
+}
+
+[numthreads(THREAD_GROUP_SIZE, THREAD_GROUP_SIZE, 1)]
+void FindNearestSurfaceDistanceCS(uint3 InDispatchThreadId : SV_DispatchThreadID)
+{
+	float DistancePixels;
+	if (TryGetSurfaceDistance(InDispatchThreadId.xy, DistancePixels))
+	{
+		InterlockedMin(InOutNearestSurface[NearestSurfaceDistanceWord], asuint(DistancePixels));
+	}
+}
+
+[numthreads(THREAD_GROUP_SIZE, THREAD_GROUP_SIZE, 1)]
+void FindNearestSurfacePixelCS(uint3 InDispatchThreadId : SV_DispatchThreadID)
+{
+	float DistancePixels;
+	if (TryGetSurfaceDistance(InDispatchThreadId.xy, DistancePixels)
+		&& asuint(DistancePixels) == InOutNearestSurface[NearestSurfaceDistanceWord])
+	{
+		InterlockedMin(InOutNearestSurface[NearestSurfacePixelWord], GetSearchPixelIndex(InDispatchThreadId.xy));
+	}
+}
+
+float3 LoadTriangleCornerPosition(uint InTriangleCorner)
+{
+	const uint Offset = InTriangleCorner * 3u;
+	return float3(VertexPositionsPerTriangleCorner[Offset], VertexPositionsPerTriangleCorner[Offset + 1u], VertexPositionsPerTriangleCorner[Offset + 2u]);
+}
+
+float3 GetTriangleLocalPositionAtPixel(uint InTriangleIndex, int2 InPixel)
+{
+	const float3 CornerA = LoadTriangleCornerPosition(InTriangleIndex * 3u);
+	const float3 CornerB = LoadTriangleCornerPosition(InTriangleIndex * 3u + 1u);
+	const float3 CornerC = LoadTriangleCornerPosition(InTriangleIndex * 3u + 2u);
+
+	const float2 PixelNormalizedDeviceCoordinates = ((float2(InPixel) + 0.5f) / ViewSize - 0.5f) * float2(2.0f, -2.0f);
+	const float4 NearPoint = mul(float4(PixelNormalizedDeviceCoordinates, 1.0f, 1.0f), ClipToLocal);
+	const float4 FartherPoint = mul(float4(PixelNormalizedDeviceCoordinates, 0.5f, 1.0f), ClipToLocal);
+	const float3 RayOrigin = NearPoint.xyz / NearPoint.w;
+	const float3 RayDirection = FartherPoint.xyz / FartherPoint.w - RayOrigin;
+
+	const float3 Normal = cross(CornerB - CornerA, CornerC - CornerA);
+	const float NormalDotDirection = dot(Normal, RayDirection);
+	if (abs(NormalDotDirection) <= 1e-12f)
+	{
+		return (CornerA + CornerB + CornerC) / 3.0f;
+	}
+
+	return RayOrigin + RayDirection * (dot(CornerA - RayOrigin, Normal) / NormalDotDirection);
+}
+
+[numthreads(1, 1, 1)]
+void WriteSurfaceHitCS()
+{
+	const uint SearchPixelIndex = NearestSurface[NearestSurfacePixelWord];
+	if (SearchPixelIndex == NoNearestSurface)
+	{
+		OutSurfaceHit[SurfaceHitTriangleWord] = NoSurfaceHit;
+		return;
+	}
+
+	const int2 Pixel = GetSearchPixel(SearchPixelIndex);
+	const uint TriangleIndex = UnpackTriangleIndex(VisibilityTriangleIndex.Load(int3(Pixel, 0)));
+	const float3 LocalPosition = GetTriangleLocalPositionAtPixel(TriangleIndex, Pixel);
+
+	OutSurfaceHit[SurfaceHitTriangleWord] = TriangleIndex;
+	OutSurfaceHit[SurfaceHitLocalPositionWord] = asuint(LocalPosition.x);
+	OutSurfaceHit[SurfaceHitLocalPositionWord + 1u] = asuint(LocalPosition.y);
+	OutSurfaceHit[SurfaceHitLocalPositionWord + 2u] = asuint(LocalPosition.z);
+}

@@ -1,0 +1,81 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include <type_traits>
+
+#include "Async/Future.h"
+#include "Misc/AutomationTest.h"
+#include "Templates/Function.h"
+#include "Templates/UnrealTemplate.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+namespace UE::ToolsetRegistry::Internal
+{
+	// Latent test command that waits until a future is complete or a timeout elapses.
+	class FUntilFutureCommand
+	{
+	public:
+		// InFutureCompletion is called with ResultT&& when InWaitOnFuture is complete.
+		template<typename ResultT, std::enable_if_t<!std::is_void_v<ResultT>, int> = 0>
+		static FUntilCommand* Create(
+			TFuture<ResultT>&& InWaitOnFuture,
+			TFunction<void(ResultT&&)>&& InFutureCompletion,
+			float InTimeout = DefaultTimeoutInSeconds)
+		{
+			struct FState
+			{
+				TFuture<ResultT> WaitOnFuture;
+				TFunction<void(ResultT&&)> OnFutureCompletion;
+			};
+			auto State = MakeShared<FState>();
+			State->WaitOnFuture = MoveTemp(InWaitOnFuture);
+			State->OnFutureCompletion = MoveTemp(InFutureCompletion);
+			return new FUntilCommand(
+				[State]() -> bool
+				{
+					bool bIsReady = State->WaitOnFuture.IsReady();
+					if (bIsReady)
+					{
+						State->OnFutureCompletion(State->WaitOnFuture.Consume());
+					}
+					return bIsReady;
+				},
+				InTimeout);
+		}
+
+		template<typename ResultT, std::enable_if_t<std::is_void_v<ResultT>, int> = 0>
+		static FUntilCommand* Create(
+			TFuture<void>&& InWaitOnFuture,
+			TFunction<void()>&& InFutureCompletion,
+			float InTimeout = DefaultTimeoutInSeconds)
+		{
+			struct FState
+			{
+				TFuture<void> WaitOnFuture;
+				TFunction<void()> OnFutureCompletion;
+			};
+			auto State = MakeShared<FState>();
+			State->WaitOnFuture = MoveTemp(InWaitOnFuture);
+			State->OnFutureCompletion = MoveTemp(InFutureCompletion);
+			return new FUntilCommand(
+				[State]() -> bool
+				{
+					bool bIsReady = State->WaitOnFuture.IsReady();
+					if (bIsReady)
+					{
+						State->OnFutureCompletion();
+					}
+					return bIsReady;
+				},
+				InTimeout);
+		}
+
+	public:
+		static constexpr float DefaultTimeoutInSeconds = 5.0f;
+	};
+}
+
+#endif  // WITH_DEV_AUTOMATION_TESTS

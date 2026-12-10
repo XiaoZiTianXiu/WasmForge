@@ -1,0 +1,31 @@
+{
+	"FileVersion": 3,
+	"Version": 0.1,
+	"VersionName": "0.1",
+	"FriendlyName": "NNERuntimeLiteRT",
+	"Description": "A Neural Network Engine (NNE) runtime backed by Google LiteRT.",
+	"Category": "ML",
+	"CreatedBy": "Epic Games, Inc.",
+	"CreatedByURL": "https://epicgames.com",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "NNERuntimeLiteRT",
+			"Type": "RuntimeAndProgram",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [ "Win64", "Android" ]
+		},
+		{
+			"Name": "NNERuntimeLiteRTEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	]
+}

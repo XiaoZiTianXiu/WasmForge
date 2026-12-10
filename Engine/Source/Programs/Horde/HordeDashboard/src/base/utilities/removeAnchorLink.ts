@@ -1,0 +1,20 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/**
+ * Remove the anchor link from a full page URL or a hash.
+ * Preserves any route path specified in the URL.
+ * Behavior with more than two # in the URL is unspecified.
+ * If there's a query string after the hash (not technically valid but possible with hash routing),
+ * also removes that.
+ */
+export function removeAnchorLink(url: string): string {
+  // First group: most of the URL
+  // Second group: optional last hash with only word or dash characters following (an anchor)
+  // Third group: optional post-hash query string
+  const match = url.match(/^(.*?)((#[\w-]*)(\?.*)?)$/);
+  if (match) {
+    return match[1];
+  }
+  return url;
+}

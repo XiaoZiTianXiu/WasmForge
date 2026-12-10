@@ -1,0 +1,244 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+//
+// EmitTrackHeaders pass for DynamicWind. Merged cardinal + per-slot header emitter.
+//
+// Dispatch is NumGroups*DYNAMIC_WIND_DIRECTIONALITY_SLICES + NumTracks threads, split into two
+// contiguous ranges by ThreadId:
+//   [0, NumCardinalThreads)           — CARDINAL path. NumCardinalThreads = NumGroups*SLICES.
+//                                        Thread -> (GroupIndex, CardinalIndex). Emits the group's
+//                                        shared ambient cardinal-direction headers. With the cull enabled
+//                                        (DIM_CARDINAL_CULL) a Nanite direction is emitted if ANY of:
+//                                        rendered (BatchAnimSlotUsage bit), demanded by a fading slot
+//                                        (CardinalDemandMask), or FIRST_FRAME -- which forces every slice
+//                                        through so cardinal state is fully seeded. Non-Nanite groups
+//                                        always emit all SLICES. See the condition itself for why each
+//                                        term exists. This path runs whenever groups exist, independent
+//                                        of NumTracks.
+//   [NumCardinalThreads, +NumTracks)  — PER-SLOT path. SlotIdx = ThreadId - NumCardinalThreads; early-
+//                                        outs on SlotIdx >= NumTracks and on non-alive slots. When
+//                                        NumTracks == 0 no threads land here.
+//
+// Both paths append into the SAME per-group compact header region via a shared wave-atomic append
+// counter (HeaderCount), so cardinals and live slots pack densely in arbitrary order — every header is
+// self-describing (IsCardinal + DirectionalityIndex). Each emit bumps the integrate/scatter dispatch's
+// X dimension via InterlockedMax so it covers exactly (emitted cardinals + live slots) after the pass.
+//
+// Per-slot transform-buffer offset is sparse (RelativeSlotIndex = SlotIdx - Asset.SlotPoolBaseOffset).
+// Reconcile wrote that same RelativeSlotIndex into the instance's GPU Scene payload at promotion, so
+// renderer + integrator agree.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#include "/Engine/Private/WaveOpUtil.ush"
+
+#include "/Plugin/DynamicWind/DynamicWindUtils.ush"
+
+RWStructuredBuffer<FDynamicWindTrackSlot>            TrackSlots;
+StructuredBuffer<uint>                               AssetToGroupMap;
+StructuredBuffer<FDynamicWindAssetInfo>           AssetInfos;
+StructuredBuffer<FDynamicWindHeaderEmitDesc>         HeaderEmitDescs;
+#if DIM_CARDINAL_CULL
+StructuredBuffer<uint>                               BatchAnimSlotUsage;
+StructuredBuffer<uint>                               CardinalDemandMask;
+RWBuffer<uint>                                       DispatchCounters;
+#endif
+
+RWStructuredBuffer<uint>                             HeaderCount;
+RWStructuredBuffer<FDynamicWindLeafTrackHeader>      OutLeafHeaders;
+RWStructuredBuffer<FDynamicWindIntegrateTrackHeader> OutIntegrateHeaders;
+RWBuffer<uint>                                       IndirectArgs;
+
+uint NumTracks;
+uint NumGroups;
+float GracePeriodSeconds;
+float FadeDurationSeconds;
+
+[numthreads(64, 1, 1)]
+void EmitTrackHeadersMain(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint ThreadId = DispatchThreadId.x;
+	const uint NumCardinalThreads = NumGroups * DYNAMIC_WIND_DIRECTIONALITY_SLICES;
+
+	// The first NumGroups*DIRECTIONALITY_SLICES threads emit each group's WANTED cardinal directions,
+	// compacted via the shared per-group HeaderCount append counter. Per-slot headers (below) append to
+	// the SAME counter, so cardinals and slots pack densely into [base, base+HeaderCount) in arbitrary
+	// order — every header is self-describing (IsCardinal + DirectionalityIndex), so order is irrelevant.
+	if (ThreadId < NumCardinalThreads)
+	{
+		const uint GroupIndex    = ThreadId / DYNAMIC_WIND_DIRECTIONALITY_SLICES;
+		const uint CardinalIndex = ThreadId % DYNAMIC_WIND_DIRECTIONALITY_SLICES;
+
+		// Cardinals are emitted even for assets with no track pool (AssetEntryIndex invalid, e.g. a zero
+		// MaxActiveInstances budget): the cardinal state and transform slots belong to the skeleton entry,
+		// and skipping them leaves the batch's transforms unwritten, so the meshes vanish instead of falling
+		// back to global wind.
+		const FDynamicWindHeaderEmitDesc Desc = HeaderEmitDescs[GroupIndex];
+
+#if DIM_CARDINAL_CULL
+		const bool bIsNanite = (Desc.PackedFlags & DYNAMIC_WIND_PACKED_FLAG_IS_NANITE) != 0u;
+		// A cardinal slice is wanted if it's rendered directly (BatchAnimSlotUsage) OR if a
+		// fading slot is blending toward it this frame (CardinalDemandMask, set by Sweep).
+		// The latter keeps the cardinal integrating so fade targets stay live, not frozen.
+		const bool bRendered = (BatchAnimSlotUsage[Desc.BatchIndex] & (1u << CardinalIndex)) != 0u;
+		const bool bFadeDemand = (CardinalDemandMask[GroupIndex] & (1u << CardinalIndex)) != 0u;
+		// FIRST_FRAME forces every slice through, even unrendered ones: this is the frame that SEEDS
+		// the asset's cardinal state. Integrate/ConcatenateScatter run with bIsFirstFrameAfterClear, so
+		// they ignore prior contents and write all DYNAMIC_WIND_DIRECTIONALITY_SLICES slices' Bend/World
+		// state from bind pose -- which is also what scrubs recycled BoneStateAllocator memory (and any
+		// NaN left in it). Culling a slice on this frame would leave it permanently unwritten yet still
+		// readable by later promotion seeds (bSeedFromCardinal) and demote fades. Kept in sync with the
+		// one-shot consumption of bCardinalStateFresh in DynamicWindProvider.cpp's cardinal setup task.
+		const bool bFirstFrame = (Desc.PackedFlags & DYNAMIC_WIND_PACKED_FLAG_FIRST_FRAME) != 0u;
+		const bool bWanted = !bIsNanite || bRendered || bFadeDemand || bFirstFrame;
+		if (!bWanted)
+		{
+			return;
+		}
+#endif
+
+		uint Cursor;
+		InterlockedAdd(HeaderCount[GroupIndex], 1u, Cursor);
+
+		const uint NumBones        = Desc.NumBones;
+		const uint HeaderIndex     = Desc.CardinalHeaderBaseIndex   + Cursor;
+		const uint StateBase       = Desc.CardinalStateBase         + CardinalIndex * NumBones;
+		const uint LocalRotBase    = Desc.CardinalLocalRotationBase + Cursor * NumBones;
+		const uint CurrentOffset   = Desc.CardinalCurrentOffset     + CardinalIndex * Desc.SlotStrideBytes;
+		const uint PreviousOffset  = Desc.CardinalPreviousOffset    + CardinalIndex * Desc.SlotStrideBytes;
+		const uint bNewlyActivated = Desc.PackedFlags & DYNAMIC_WIND_PACKED_FLAG_FIRST_FRAME;
+		const uint bWritePrevious  = (Desc.PackedFlags & DYNAMIC_WIND_PACKED_FLAG_WRITE_PREVIOUS) ? 1u : 0u;
+
+		FDynamicWindLeafTrackHeader Leaf = (FDynamicWindLeafTrackHeader)0;
+		Leaf.SkeletonDataIndex       = Desc.SkeletonDataIndex;
+		Leaf.CurrentTransformOffset  = CurrentOffset;
+		Leaf.PreviousTransformOffset = PreviousOffset;
+		Leaf.DirectionalityIndex     = CardinalIndex;
+		Leaf.BoneStateBaseIndex      = StateBase;
+		Leaf.LocalRotationBaseIndex  = LocalRotBase;
+		Leaf.TotalTransformCount     = Desc.TotalTransformCount;
+		SetLeafIsCardinalInPlace      (Leaf, 1u);
+		SetLeafIsNewlyActivatedInPlace(Leaf, bNewlyActivated);
+		SetLeafWritePreviousInPlace   (Leaf, bWritePrevious);
+		OutLeafHeaders[HeaderIndex]  = Leaf;
+
+		FDynamicWindIntegrateTrackHeader Integrate = (FDynamicWindIntegrateTrackHeader)0;
+		Integrate.SkeletonDataIndex      = Desc.SkeletonDataIndex;
+		Integrate.InstanceToWorld0       = float4(0, 0, 0, 0);
+		Integrate.InstanceToWorld1       = float4(0, 0, 0, 0);
+		Integrate.InstanceToWorld2       = float4(0, 0, 0, 0);
+		Integrate.BoneStateBaseIndex     = StateBase;
+		Integrate.LocalRotationBaseIndex = LocalRotBase;
+		Integrate.DirectionalityIndex    = CardinalIndex;
+		SetIntegrateIsCardinalInPlace      (Integrate, 1u);
+		SetIntegrateIsNewlyActivatedInPlace(Integrate, bNewlyActivated);
+		OutIntegrateHeaders[HeaderIndex] = Integrate;
+
+		const uint NewCount = Cursor + 1u;
+		InterlockedMax(IndirectArgs[GroupIndex * DYNAMIC_WIND_INDIRECT_ARGS_STRIDE_UINTS + 0u],                                              NewCount);
+		InterlockedMax(IndirectArgs[GroupIndex * DYNAMIC_WIND_INDIRECT_ARGS_STRIDE_UINTS + DYNAMIC_WIND_INDIRECT_ARGS_SCATTER_OFFSET_UINTS], NewCount);
+#if DIM_CARDINAL_CULL
+		InterlockedAdd(DispatchCounters[DYNAMIC_WIND_COUNTER_CARDINALS_EMITTED], 1u);
+#endif
+		return;
+	}
+
+	const uint SlotIdx = ThreadId - NumCardinalThreads;
+	if (SlotIdx >= NumTracks)
+	{
+		return;
+	}
+
+	const FDynamicWindTrackSlot Slot = TrackSlots[SlotIdx];
+
+	if ((Slot.Flags & DYNAMIC_WIND_SLOT_FLAG_ALIVE) == 0u)
+	{
+		return;
+	}
+
+	const uint GroupIndex = AssetToGroupMap[Slot.AssetId];
+	if (GroupIndex == 0xFFFFFFFFu)
+	{
+		// Asset has no skinning batch this frame.
+		return;
+	}
+
+	const FDynamicWindAssetInfo Asset = AssetInfos[Slot.AssetId];
+	const uint RelativeSlotIndex = SlotIdx - Asset.SlotPoolBaseOffset;
+	const uint SkinningSlot = DYNAMIC_WIND_DIRECTIONALITY_SLICES + RelativeSlotIndex;
+
+	uint LocalIdx;
+	if (WaveActiveAllEqual(GroupIndex))
+	{
+		WaveInterlockedAdd_(HeaderCount[GroupIndex], 1u, LocalIdx);
+	}
+	else
+	{
+		InterlockedAdd(HeaderCount[GroupIndex], 1u, LocalIdx);
+	}
+
+	const FDynamicWindHeaderEmitDesc Desc = HeaderEmitDescs[GroupIndex];
+
+	const uint HeaderIndex   = Desc.CardinalHeaderBaseIndex + LocalIdx;
+	const uint LocalRotBase  = Desc.CardinalLocalRotationBase + LocalIdx * Desc.NumBones;
+	const uint CurrentOffset = Desc.CardinalCurrentOffset  + SkinningSlot * Desc.SlotStrideBytes;
+	const uint PreviousOffset= Desc.CardinalPreviousOffset + SkinningSlot * Desc.SlotStrideBytes;
+
+	const uint bNeedsSeed    = (Slot.Flags & DYNAMIC_WIND_SLOT_FLAG_NEEDS_SEED) ? 1u : 0u;
+	const uint bWritePrev    = (Desc.PackedFlags & DYNAMIC_WIND_PACKED_FLAG_WRITE_PREVIOUS) ? 1u : 0u;
+
+	// Cached by Reconcile (bits 2-4 of Flags); avoids reloading InstanceSceneData here.
+	const uint DirectionalityIndex = GetSlotDirectionality(Slot.Flags);
+
+	// --- Leaf header ---
+	FDynamicWindLeafTrackHeader Leaf = (FDynamicWindLeafTrackHeader)0;
+	Leaf.SkeletonDataIndex       = Desc.SkeletonDataIndex;
+	Leaf.CurrentTransformOffset  = CurrentOffset;
+	Leaf.PreviousTransformOffset = PreviousOffset;
+	Leaf.DirectionalityIndex     = DirectionalityIndex;
+	Leaf.BoneStateBaseIndex      = Slot.BoneStateOffset;
+	Leaf.LocalRotationBaseIndex  = LocalRotBase;
+	Leaf.TotalTransformCount     = Desc.TotalTransformCount;
+	SetLeafIsCardinalInPlace      (Leaf, 0);
+	SetLeafIsNewlyActivatedInPlace(Leaf, bNeedsSeed);
+	SetLeafWritePreviousInPlace   (Leaf, bWritePrev);
+	OutLeafHeaders[HeaderIndex]  = Leaf;
+
+	// --- Integrate header ---
+	FDynamicWindIntegrateTrackHeader Integrate = (FDynamicWindIntegrateTrackHeader)0;
+	Integrate.SkeletonDataIndex      = Desc.SkeletonDataIndex;
+	Integrate.InstanceToWorld0       = Slot.InstanceToWorld0;
+	Integrate.InstanceToWorld1       = Slot.InstanceToWorld1;
+	Integrate.InstanceToWorld2       = Slot.InstanceToWorld2;
+	Integrate.BoneStateBaseIndex     = Slot.BoneStateOffset;
+	Integrate.LocalRotationBaseIndex = LocalRotBase;
+	Integrate.DirectionalityIndex    = DirectionalityIndex;
+
+	if (Slot.Flags & DYNAMIC_WIND_SLOT_FLAG_FADING)
+	{
+		Integrate.PackedForceRange       = 0;
+		Integrate.PackedPushCapsuleRange = 0;
+		Integrate.PackedFadeAlpha        = Slot.PackedRanges;
+	}
+	else
+	{
+		Integrate.PackedForceRange       = WidenSlotForceRangeToHeader  (Slot.PackedRanges);
+		Integrate.PackedPushCapsuleRange = WidenSlotCapsuleRangeToHeader(Slot.PackedRanges);
+		Integrate.PackedFadeAlpha        = asuint(0.0f);
+	}
+
+	SetIntegrateIsCardinalInPlace      (Integrate, 0);
+	SetIntegrateIsNewlyActivatedInPlace(Integrate, bNeedsSeed);
+	OutIntegrateHeaders[HeaderIndex] = Integrate;
+
+	const uint NewSlotCount = LocalIdx + 1u;
+	// Stride/offset live in DynamicWindCommon.h and are sized so each 12-byte indirect arg
+	// tuple stays inside a single 128-byte chunk (D3D12 ExecuteIndirect requirement).
+	InterlockedMax(IndirectArgs[GroupIndex * DYNAMIC_WIND_INDIRECT_ARGS_STRIDE_UINTS + 0u],                                              NewSlotCount);  // integrate.X
+	InterlockedMax(IndirectArgs[GroupIndex * DYNAMIC_WIND_INDIRECT_ARGS_STRIDE_UINTS + DYNAMIC_WIND_INDIRECT_ARGS_SCATTER_OFFSET_UINTS], NewSlotCount);  // scatter.X
+
+	if (bNeedsSeed)
+	{
+		InterlockedAnd(TrackSlots[SlotIdx].Flags, ~DYNAMIC_WIND_SLOT_FLAG_NEEDS_SEED);
+	}
+}

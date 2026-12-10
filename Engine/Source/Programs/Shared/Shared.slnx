@@ -1,0 +1,56 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Analyze" />
+    <BuildType Name="Debug" />
+    <BuildType Name="Development" />
+    <BuildType Name="Release" />
+  </Configurations>
+  <Folder Name="/Solution Items/">
+    <File Path=".editorconfig" />
+    <File Path="Directory.Build.props" />
+    <File Path="MetaData.cs" />
+    <File Path="UnrealEngine.CSharp.targets" />
+    <File Path="UnrealEngine.csproj.props" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <Project Path="EpicGames.Build.Tests/EpicGames.Build.Tests.csproj" />
+    <Project Path="EpicGames.BuildGraph.Tests/EpicGames.BuildGraph.Tests.csproj" />
+    <Project Path="EpicGames.Core.Tests/EpicGames.Core.Tests.csproj" />
+    <Project Path="EpicGames.Horde.Tests/EpicGames.Horde.Tests.csproj" />
+    <Project Path="EpicGames.IoHash.Tests/EpicGames.IoHash.Tests.csproj" />
+    <Project Path="EpicGames.LogMatchers.Tests/EpicGames.LogMatchers.Tests.csproj" />
+    <Project Path="EpicGames.OpenTelemetry.Exporters.Tests/EpicGames.OpenTelemetry.Exporters.Tests.csproj" />
+    <Project Path="EpicGames.Perforce.Fixture/EpicGames.Perforce.Fixture.csproj" />
+    <Project Path="EpicGames.Perforce.Managed.Tests/EpicGames.Perforce.Managed.Tests.csproj" />
+    <Project Path="EpicGames.Perforce.Tests/EpicGames.Perforce.Tests.csproj" />
+    <Project Path="EpicGames.Redis.Tests/EpicGames.Redis.Tests.csproj" />
+    <Project Path="EpicGames.Serialization.Tests/EpicGames.Serialization.Tests.csproj" />
+    <Project Path="EpicGames.Tracing.Tests/EpicGames.Tracing.Tests.csproj" />
+  </Folder>
+  <Project Path="EpicGames.Analytics.Generators/EpicGames.Analytics.Generators.csproj" />
+  <Project Path="EpicGames.Analytics.PerformanceTrends/EpicGames.Analytics.PerformanceTrends.csproj" />
+  <Project Path="EpicGames.Analytics.Telemetry/EpicGames.Analytics.Telemetry.csproj" />
+  <Project Path="EpicGames.AspNet/EpicGames.AspNet.csproj" />
+  <Project Path="EpicGames.Benchmarks/EpicGames.Benchmarks.csproj" />
+  <Project Path="EpicGames.Build/EpicGames.Build.csproj" />
+  <Project Path="EpicGames.BuildGraph/EpicGames.BuildGraph.csproj" />
+  <Project Path="EpicGames.Core/EpicGames.Core.csproj" />
+  <Project Path="EpicGames.Horde/EpicGames.Horde.csproj" />
+  <Project Path="EpicGames.IoHash/EpicGames.IoHash.csproj" />
+  <Project Path="EpicGames.LogMatchers/EpicGames.LogMatchers.csproj" />
+  <Project Path="EpicGames.MongoDB/EpicGames.MongoDB.csproj" />
+  <Project Path="EpicGames.MsBuild/EpicGames.MsBuild.csproj" />
+  <Project Path="EpicGames.OIDC/EpicGames.OIDC.csproj" />
+  <Project Path="EpicGames.Oodle/EpicGames.Oodle.csproj" />
+  <Project Path="EpicGames.OpenTelemetry.Exporters/EpicGames.OpenTelemetry.Exporters.csproj" />
+  <Project Path="EpicGames.Perforce.Managed/EpicGames.Perforce.Managed.csproj" />
+  <Project Path="EpicGames.Perforce/EpicGames.Perforce.csproj" />
+  <Project Path="EpicGames.ProjectStore/EpicGames.ProjectStore.csproj" />
+  <Project Path="EpicGames.Redis/EpicGames.Redis.csproj" />
+  <Project Path="EpicGames.ScriptBuild/EpicGames.ScriptBuild.csproj" />
+  <Project Path="EpicGames.Serialization/EpicGames.Serialization.csproj" />
+  <Project Path="EpicGames.Slack/EpicGames.Slack.csproj" />
+  <Project Path="EpicGames.Tracing/EpicGames.Tracing.csproj" />
+  <Project Path="EpicGames.UBA/EpicGames.UBA.csproj" />
+  <Project Path="EpicGames.UHT/EpicGames.UHT.csproj" />
+</Solution>

@@ -1,0 +1,38 @@
+{
+  "name": "robomerge",
+  "version": "3.18.6",
+  "description": "Automatic P4 merge management bot.",
+  "repository": {},
+  "keywords": [
+    "robomerge"
+  ],
+  "author": "james.hopkin",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "node dist/robo/watchdog.js -botname=TEST -devMode",
+    "test": "node dist/robo/unit-tests.js"
+  },
+  "dependencies": {
+    "@sentry/node": "^11.4.0",
+    "@viz-js/viz": "^3.11.0",
+    "colors": "^1.4.0",
+    "ini": "^7.0.0",
+    "jsonlint-mod": "^1.7.6",
+    "ldapauth-fork": "^6.1.0",
+    "marked": "^18.1.0",
+    "mongoose": "^9.11.0",
+    "mustache": "^4.2.0",
+    "nodemailer": "^10.0.15",
+    "semver": "^7.8.5",
+    "source-map-support": "^0.5.12",
+    "winston": "^3.2.1"
+  },
+  "devDependencies": {
+    "@types/mustache": "^4.2.6",
+    "@types/node": "^22.20.5",
+    "@types/nodemailer": "^8.0.2",
+    "@types/semver": "^7.8.0",
+    "typescript": "^5.9.3"
+  },
+  "packageManager": "pnpm@9.14.2"
+}

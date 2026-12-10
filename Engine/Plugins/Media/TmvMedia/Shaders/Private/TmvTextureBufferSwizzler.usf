@@ -1,0 +1,98 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Plugin/TmvMedia/Private/TmvColorProcessing.ush"
+
+#ifndef PERMUTATION_CHANNELS
+#define PERMUTATION_CHANNELS 0
+#endif
+
+#define NUM_CHANNELS (PERMUTATION_CHANNELS + 1)
+
+Texture2D InPlaneTexture0;
+Texture2D InPlaneTexture1;
+Texture2D InPlaneTexture2;
+Texture2D InPlaneTexture3;
+SamplerState InPlaneTextureSampler;
+
+/** Flag to enable color space transformations. */
+uint bApplyColorTransform;
+
+/** Source encoding to linearize. */
+uint EOTF;
+
+/** Color space transformation matrix, from source to working. */
+float4x4 ColorSpaceMatrix;
+
+uint bConvertYUV;
+
+float4x4 YUVMatrix;
+
+/** Alpha is not part of the color correction. */
+float AlphaScale;
+
+float4 MipTint;
+
+/** Tile-border overlay (driven by TmvConverter.TileBorderOpacity). rgb = color, a = blend; a == 0 disables. */
+float4 TileBorder;
+int2 TileSize;
+int2 DestTextureSize;
+int TileBorderThickness;
+
+float SampleComponent(Texture2D InTexture, float2 UV)
+{
+	return Texture2DSample(InTexture, InPlaneTextureSampler, UV).r;
+}
+
+/** Pixel Shader. */
+half4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
+{
+	float2 UV = UVAndScreenPos.xy;
+	float4 Color = float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+#if NUM_CHANNELS == 4
+	Color.a = SampleComponent(InPlaneTexture3, UV) * AlphaScale;
+#endif
+#if NUM_CHANNELS >= 3
+	Color.b = SampleComponent(InPlaneTexture2, UV);
+#endif
+#if NUM_CHANNELS >= 2
+	Color.g = SampleComponent(InPlaneTexture1, UV);
+#endif
+#if NUM_CHANNELS >= 1
+	Color.r = SampleComponent(InPlaneTexture0, UV);
+#endif
+
+	// Special case for single channel: we convert to grayscale by duplicating the red channel.
+#if NUM_CHANNELS == 1
+	Color.rgb = Color.r;
+#endif
+
+	if (bConvertYUV)
+	{
+		Color.rgb = YuvToRgb(Color.rgb, YUVMatrix);
+	}
+
+	Color.rgb = lerp(Color.rgb, MipTint.rgb, MipTint.a);
+
+	if(bApplyColorTransform)
+	{
+		Color.rgb = ApplyColorTransformRGB(Color.rgb, ColorSpaceMatrix, EOTF);
+	}
+
+	// Tile-border overlay: paint a TileBorderThickness-pixel band at the left/top edge of every
+	// tile. Applied after the color transform so the overlay color isn't attenuated by EOTF /
+	// color-space conversion for HDR sources.
+	if (TileBorder.a > 0.0f && TileBorderThickness > 0 && TileSize.x > 0 && TileSize.y > 0 && DestTextureSize.x > 0 && DestTextureSize.y > 0)
+	{
+		int2 PixelPos = int2(UV * float2(DestTextureSize));
+		int2 TileMod = int2(PixelPos.x % TileSize.x, PixelPos.y % TileSize.y);
+		if (TileMod.x < TileBorderThickness || TileMod.y < TileBorderThickness)
+		{
+			Color.rgb = lerp(Color.rgb, TileBorder.rgb, TileBorder.a);
+		}
+	}
+
+	return Color;
+}

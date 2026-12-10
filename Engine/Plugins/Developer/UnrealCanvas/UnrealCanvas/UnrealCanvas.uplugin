@@ -1,0 +1,26 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Unreal Canvas",
+	"Description": "Node-graph canvas for AI asset generation workflows, in the editor. Enables every plugin Unreal Canvas is made of: the canvas panel and its server, the native canvas editor, and spatial annotations.",
+	"Category": "Epic Internal",
+	"CreatedBy": "Epic Games, Inc.",
+	"CanContainContent": false,
+	"IsExperimentalVersion": true,
+	"NoRedist": true,
+	"Plugins": [
+		{
+			"Name": "UnrealCanvasBridge",
+			"Enabled": true
+		},
+		{
+			"Name": "UnrealCanvasGraph",
+			"Enabled": true
+		},
+		{
+			"Name": "UnrealCanvasAnnotations",
+			"Enabled": true
+		}
+	]
+}

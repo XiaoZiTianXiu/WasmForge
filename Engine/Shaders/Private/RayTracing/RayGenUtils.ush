@@ -1,0 +1,31 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+// Minimum thread group count per dispatch dimension guaranteed by all RHIs (D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION, Vulkan spec minimum for maxComputeWorkGroupCount).
+// Also valid for ray generation dispatches, which allow up to 2^30 rays in total.
+#define MAX_DISPATCH_THREAD_GROUPS_PER_DIMENSION 65535
+
+int3 GetRayTracingThreadCountWrapped(uint TargetThreadCount, uint ThreadGroupSize)
+{
+	int3 ThreadCount = int3(TargetThreadCount, 1, 1);
+	if (ThreadCount.x > MAX_DISPATCH_THREAD_GROUPS_PER_DIMENSION)
+	{
+		ThreadCount.y = (ThreadCount.x + ThreadGroupSize - 1) / ThreadGroupSize;
+		ThreadCount.x = ThreadGroupSize;
+	}
+
+	if (ThreadCount.y > MAX_DISPATCH_THREAD_GROUPS_PER_DIMENSION)
+	{
+		ThreadCount.z = (ThreadCount.y + ThreadGroupSize - 1) / ThreadGroupSize;
+		ThreadCount.y = ThreadGroupSize;
+	}
+
+	return ThreadCount;
+}
+
+uint GetUnWrappedRayTracingDispatchThreadId(int3 DispatchThreadId, uint ThreadGroupSize)
+{
+	return DispatchThreadId.x + (DispatchThreadId.z * ThreadGroupSize + DispatchThreadId.y) * ThreadGroupSize;
+}

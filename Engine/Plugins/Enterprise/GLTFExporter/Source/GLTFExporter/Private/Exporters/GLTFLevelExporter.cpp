@@ -1,0 +1,29 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Exporters/GLTFLevelExporter.h"
+#include "Builders/GLTFContainerBuilder.h"
+#include "Engine/World.h"
+
+#include UE_INLINE_GENERATED_CPP_BY_NAME(GLTFLevelExporter)
+
+UGLTFLevelExporter::UGLTFLevelExporter(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer)
+{
+	SupportedClass = UWorld::StaticClass();
+}
+
+bool UGLTFLevelExporter::AddObject(FGLTFContainerBuilder& Builder, const UObject* Object)
+{
+	const UWorld* World = CastChecked<UWorld>(Object);
+
+	FGLTFJsonScene* Scene = Builder.AddUniqueScene(World);
+	if (Scene == nullptr)
+	{
+		Builder.LogError(FString::Printf(TEXT("Failed to export level %s"), *World->GetName()));
+		return false;
+	}
+
+	Builder.DefaultScene = Scene;
+	return true;
+}

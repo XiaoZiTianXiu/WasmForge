@@ -1,0 +1,91 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*
+	Composite the AVBOIT weighted accumulation onto the translucency target:
+
+		C = AccumColor * (1 - T) / max(AccumNorm, eps) + Background * T,  T = exp(-AccumExtinction)  (per channel)
+
+	AccumNorm ~ 0 means additive-only events, which carry their own T weight; skip the normalization.
+	A disabled path's conventional content (if any) arrives via BackgroundColor and AVBOIT composites over it.
+
+	Output modes:
+	- Scene color (SEPARATE_TARGET 0): dual-source blend, RT0 = additive term, RT1 = per-channel T.
+	- Separate target (SEPARATE_TARGET 1): RT0 = (premult color, a = conventional T), RT1 = AVBOIT T (modulate).
+	- Separate mono (SEPARATE_TARGET 1, MONO_ALPHA 1): RT0 = (premult color, a = average T), no modulate.
+	- Chroma skew (CHROMA_SKEW 1): Drobot 2025 p.132 memory-constrained mode; monochrome background attenuation,
+	  color tinted by luma-normalized chromaticity of the accumulated RGB extinction. Composes with any mode above.
+*/
+
+#include "../Common.ush"
+
+Texture2D AccumColor;
+Texture2D AccumNorm;
+Texture2D AccumExtinction;
+
+// A disabled path's conventional content (premult color, a = T), composited under the AVBOIT layer. Only read
+// when PERMUTATION_HAS_BACKGROUND; otherwise the shader uses a constant (0,0,0,1) so the composite is a no-op.
+Texture2D BackgroundColor;
+
+void ResolvePS(
+	in float4 SvPosition : SV_Position,
+	out float4 OutTarget0 : SV_Target0
+#if !PERMUTATION_MONO_ALPHA
+	, out float4 OutTarget1 : SV_Target1
+#endif
+	)
+{
+	const uint2 PixelCoord = uint2(SvPosition.xy);
+
+	const float3 Color = AccumColor.Load(int3(PixelCoord, 0)).rgb;
+	const float3 Norm = AccumNorm.Load(int3(PixelCoord, 0)).rgb;
+	const float3 Extinction = AccumExtinction.Load(int3(PixelCoord, 0)).rgb;
+
+	float3 Transmittance = exp(-Extinction);
+	const float3 OneMinusT = 1.0f - Transmittance;
+
+	// Redistribute occluded energy over the weighted color sum; Norm ~ 0 means additive-only, pass through.
+	// Pixels mixing additive + translucent events scale the additive part too - an accepted approximation of
+	// the compact 3-MRT representation (a true fix needs a separate additive target).
+	const float3 Scale = float3(
+		Norm.r > 1e-5f ? OneMinusT.r / Norm.r : 1.0f,
+		Norm.g > 1e-5f ? OneMinusT.g / Norm.g : 1.0f,
+		Norm.b > 1e-5f ? OneMinusT.b / Norm.b : 1.0f);
+	float3 ResolvedColor = Color * Scale;
+
+	// Composite AVBOIT over the disabled path's conventional content (premult colors add through T, the two
+	// transmittances multiply). Constant (0,0,0,1) when absent: a full-res Load of the 1x1 dummy goes
+	// out-of-bounds and returns 0, wiping the opaque background.
+#if PERMUTATION_HAS_BACKGROUND
+	const float4 Background = BackgroundColor.Load(int3(PixelCoord, 0));
+#else
+	const float4 Background = float4(0.0f, 0.0f, 0.0f, 1.0f);
+#endif
+
+#if PERMUTATION_CHROMA_SKEW
+	// Chroma skew (Drobot 2025 p.132): no RGB volume, so collapse T to luminance and re-introduce color as a
+	// luma-normalized hue skew (ChromaSkew has luminance 1). Reduces to the plain result for grey T.
+	const float TransmittanceLuma = Luminance(Transmittance);
+	const float3 ChromaSkew = TransmittanceLuma > 0.0f ? Transmittance * rcp(TransmittanceLuma) : float3(1.0f, 1.0f, 1.0f);
+	const float NormLuma = Luminance(Norm);
+	const float NormFactor = NormLuma > 1e-5f ? (1.0f - TransmittanceLuma) * rcp(NormLuma) : 1.0f;
+	ResolvedColor = Color * NormFactor * ChromaSkew;
+	Transmittance = TransmittanceLuma.xxx;
+#endif
+
+#if PERMUTATION_MONO_ALPHA
+	// Average T into alpha (no modulate target); the in-place composite Scene = color.rgb + Scene * color.a
+	// attenuates monochromatically. Combined AVBOIT * conventional T also lives in alpha.
+	const float AvgTransmittance = dot(Transmittance, float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f));
+	OutTarget0 = float4(ResolvedColor + Background.rgb * AvgTransmittance, AvgTransmittance * Background.a);
+#elif PERMUTATION_SEPARATE_TARGET
+	// AVBOIT T into the modulate target (RT1), conventional T stays in RT0.a; the Scene * a * modulate term
+	// applies the combined attenuation while keeping AVBOIT's part chromatic.
+	OutTarget0 = float4(ResolvedColor + Background.rgb * Transmittance, Background.a);
+	OutTarget1 = float4(Transmittance, 1.0f);
+#else
+	// Scene-color dual-source path: the hardware blend composites over the target, so Background is the dummy.
+	OutTarget0 = float4(ResolvedColor + Background.rgb * Transmittance, 0.0f);
+	OutTarget1 = float4(Transmittance, 1.0f); // Dual source: Src1 blend factor
+#endif
+}

@@ -1,0 +1,23 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+#pragma once
+
+#include "Online/Achievements.h"
+#include "OnlineCatchHelper.h"
+
+namespace UE::Online
+{
+	inline void CheckAchievementState_Fixture(const FAsyncLambdaResult& Promise, const IOnlineServicesPtr& Services, const FAccountId& AccountId, const FString& AchievementId, float AchievementProgress)
+	{
+		FQueryAchievementStates::Params Params{ AccountId };
+		Services->GetAchievementsInterface()->QueryAchievementStates(MoveTemp(Params)).OnComplete([&](const TOnlineResult<UE::Online::FQueryAchievementStates>& Result) mutable
+			{
+				CHECK_OP(Result);
+				FGetAchievementState::Params AchievementParams{ AccountId, AchievementId };
+				TOnlineResult<FGetAchievementState> GetAchievementStateResult = Services->GetAchievementsInterface()->GetAchievementState(MoveTemp(AchievementParams));
+				REQUIRE_OP(GetAchievementStateResult);
+				CHECK(FMath::IsNearlyEqual(GetAchievementStateResult.GetOkValue().AchievementState.Progress, AchievementProgress));
+				Promise->SetValue(true);
+			});
+	}
+}

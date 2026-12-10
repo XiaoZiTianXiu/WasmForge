@@ -1,0 +1,6 @@
+# UnrealCanvasApp's own project writes these while it runs: none of it is source.
+Binaries/*
+DerivedDataCache/*
+Content/UnrealCanvas/*
+Content/Collections/*
+Content/Developers/*

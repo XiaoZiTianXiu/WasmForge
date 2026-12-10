@@ -1,0 +1,28 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "/Plugin/CompositeCore/Public/CompositeColorEncoding.ush"
+
+// Safe reciprocal
+float SafeRcp(float x)
+{
+	return x > 0.0 ? rcp(x) : 0.0;
+}
+
+float4 Unpremultiply(float4 InColor)
+{
+	return float4(InColor.xyz * SafeRcp(InColor.w), InColor.w);
+}
+
+float4 Premultiply(float4 InColor)
+{
+	return float4(InColor.xyz * InColor.w, InColor.w);
+}
+
+float InvertAlpha(float InAlpha, uint bInvertedAlpha)
+{
+	return CompositeInvertAlpha(InAlpha, bInvertedAlpha);
+}
+

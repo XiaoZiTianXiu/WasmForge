@@ -1,0 +1,299 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*==========================================================================================================
+	NaniteRayTracingInstances.usf: Builds the TLAS instance buffer entries for Nanite ray tracing instances.
+	These resolve their acceleration structure address from the Nanite BLAS data buffer on the GPU instead
+	of from a CPU side FRHIRayTracingGeometry.
+==========================================================================================================*/
+
+#include "../RayTracing/RayTracingInstanceBufferCommon.ush"
+#include "/Engine/Shared/NaniteDefinitions.h"
+#include "/Engine/Shared/NaniteRayTracingDefinitions.h"
+#include "../GPUMessaging.ush"
+
+#ifndef APPEND_ASSEMBLY_INSTANCES
+#define APPEND_ASSEMBLY_INSTANCES 0
+#endif
+
+#if APPEND_ASSEMBLY_INSTANCES
+#include "NaniteDataDecode.ush"
+#include "NaniteAssemblyTransform.ush"
+#endif
+
+ByteAddressBuffer NaniteBLASData;
+
+// A Nanite assembly primitive expands into one TLAS instance per assembly part.
+// BLAS 0 is the base geometry and sits directly on the instance transform; 
+// BLASes 1..N carry an additional part to instance transform whose index is the part index minus one.
+uint2 LoadNaniteBLASAddress(FPrimitiveSceneData PrimitiveData, uint BLASIndex)
+{
+	if (PrimitiveData.NaniteResourceID == uint(-1) || PrimitiveData.NaniteRayTracingDataOffset == uint(-1))
+	{
+		return uint2(0, 0);
+	}
+
+	const uint BLASDataIndex = PrimitiveData.NaniteRayTracingDataOffset + BLASIndex;
+	const FNaniteRayTracingASData BLASData = NaniteBLASData.Load<FNaniteRayTracingASData>(BLASDataIndex * uint(sizeof(FNaniteRayTracingASData)));
+
+	return UnpackUlongType(BLASData.Address);
+}
+
+#if APPEND_ASSEMBLY_INSTANCES
+
+uint MaxAssemblyInstanceRuns;
+
+#endif // APPEND_ASSEMBLY_INSTANCES
+
+#ifdef NaniteRayTracingBuildInstanceBufferCS
+
+#if APPEND_ASSEMBLY_INSTANCES
+
+ByteAddressBuffer ResourceDataBuffer;
+
+RWStructuredBuffer<FNaniteRayTracingAssemblyInstanceRun> RWAssemblyInstanceRuns;
+RWStructuredBuffer<uint> RWAssemblyInstanceRunAllocator;
+
+// Emits the runs covering the assembly parts of a visible primitive instance.
+void EmitAssemblyInstanceRuns(FPrimitiveSceneData PrimitiveData, uint SourceGroupIndex, uint SourceGroupThreadIndex)
+{
+	if (PrimitiveData.NaniteAssemblyTransformCount == 0 || PrimitiveData.NaniteResourceID == uint(-1))
+	{
+		return;
+	}
+
+	const uint RootPageIndex = PrimitiveData.NaniteResourceID & NANITE_MAX_GPU_PAGES_MASK;
+	const FNaniteRayTracingResourceData ResourceData = ResourceDataBuffer.Load<FNaniteRayTracingResourceData>(RootPageIndex * uint(sizeof(FNaniteRayTracingResourceData)));
+
+	if (ResourceData.NumBLAS <= 1)
+	{
+		return;
+	}
+
+	// Part 0 already has a TLAS instance written by the caller, so only the assembly parts are appended.
+	const uint NumParts = ResourceData.NumBLAS - 1;
+	const uint NumRuns = DivideAndRoundUp(NumParts, (uint)THREADGROUP_SIZE);
+
+	// Reserve every run of the instance in one atomic so they stay contiguous.
+	uint BaseRunIndex;
+	InterlockedAdd(RWAssemblyInstanceRunAllocator[0], NumRuns, BaseRunIndex);
+
+	for (uint RunIndex = 0; RunIndex < NumRuns; ++RunIndex)
+	{
+		const uint OutputRunIndex = BaseRunIndex + RunIndex;
+
+		// Overflowing the run buffer drops the remaining parts of this instance for the frame rather than corrupting others.
+		if (OutputRunIndex >= MaxAssemblyInstanceRuns)
+		{
+			break;
+		}
+
+		const uint BasePartIndex = RunIndex * THREADGROUP_SIZE;
+
+		FNaniteRayTracingAssemblyInstanceRun Run;
+		Run.SourceGroupIndex = SourceGroupIndex;
+		Run.SourceGroupThreadIndex = SourceGroupThreadIndex;
+		Run.BaseBLASIndex = 1 + BasePartIndex;
+		Run.NumBLAS = min(NumParts - BasePartIndex, (uint)THREADGROUP_SIZE);
+
+		RWAssemblyInstanceRuns[OutputRunIndex] = Run;
+	}
+}
+
+#endif // APPEND_ASSEMBLY_INSTANCES
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void NaniteRayTracingBuildInstanceBufferCS(uint GroupThreadIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint GroupIndex = GetUnWrappedDispatchGroupId(GroupId);
+
+	if (GroupIndex >= NumGroups)
+	{
+		return;
+	}
+
+	const FRayTracingInstanceGroupDesc Group = LoadRayTracingInstanceGroup(GroupIndex);
+
+	uint InstanceDescIndex = Group.BaseInstanceDescriptorIndex;
+
+	if (!Group.bIsRLEPacked)
+	{
+		InstanceDescIndex += GroupThreadIndex;
+	}
+
+	if (InstanceDescIndex >= NumInstanceDescriptors)
+	{
+		return;
+	}
+
+	FRayTracingInstanceDescriptor InputDesc = InstanceDescriptors[InstanceDescIndex];
+
+	ApplyRayTracingInstanceGroupOffset(InputDesc, Group, GroupThreadIndex);
+	ApplyOutputDescriptorOffset(InputDesc);
+
+	FInstanceSceneData InstanceSceneData = GetInstanceSceneData(InputDesc.GPUSceneInstanceOrTransformIndex);
+	FPrimitiveSceneData PrimitiveData = GetPrimitiveData(InstanceSceneData.PrimitiveId);
+
+	const float4x4 LocalToTranslatedWorld4x4 = DFFastToTranslatedWorld(InstanceSceneData.LocalToWorld, GetRayTracingPreViewTranslation());
+
+	bool bCulled = false;
+
+#if GPU_CULLING
+	bCulled = CullInstance(InstanceSceneData, PrimitiveData, LocalToTranslatedWorld4x4);
+#endif // GPU_CULLING
+
+	if (bCulled)
+	{
+#	if COMPACT_OUTPUT
+		// when using compaction don't need to write inactive instances
+		return;
+#	endif
+	}
+	else
+	{
+		AllocateRayTracingInstanceOutputSlot(InputDesc);
+	}
+
+	if (InputDesc.OutputDescriptorIndex >= MaxNumInstances)
+	{
+		return;
+	}
+
+	const uint2 BlasAddress = bCulled ? uint2(0, 0) : LoadNaniteBLASAddress(PrimitiveData, 0);
+
+	const uint NaniteAssemblyTransformIndex = PrimitiveData.NaniteAssemblyTransformCount > 0 ? RAY_TRACING_INSTANCE_NANITE_ASSEMBLY_BASE : RAY_TRACING_INSTANCE_NANITE_ASSEMBLY_NONE;
+
+	WriteRayTracingInstance(InputDesc, MakeRayTracingInstanceTransform(LocalToTranslatedWorld4x4), BlasAddress, bCulled, /*bGPUScene*/ true, NaniteAssemblyTransformIndex);
+
+#if APPEND_ASSEMBLY_INSTANCES
+	if (!bCulled)
+	{
+		EmitAssemblyInstanceRuns(PrimitiveData, GroupIndex, GroupThreadIndex);
+	}
+#endif // APPEND_ASSEMBLY_INSTANCES
+}
+
+#endif // NaniteRayTracingBuildInstanceBufferCS
+
+#ifdef NaniteRayTracingAppendAssemblyInstancesCS
+
+StructuredBuffer<FNaniteRayTracingAssemblyInstanceRun> AssemblyInstanceRuns;
+StructuredBuffer<uint> AssemblyInstanceRunAllocator;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void NaniteRayTracingAppendAssemblyInstancesCS(uint GroupThreadIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint RunIndex = GetUnWrappedDispatchGroupId(GroupId);
+
+	// The emitting pass reserves runs before bounds checking them, so the allocator can legitimately overshoot the buffer.
+	const uint NumRuns = min(AssemblyInstanceRunAllocator[0], MaxAssemblyInstanceRuns);
+
+	if (RunIndex >= NumRuns)
+	{
+		return;
+	}
+
+	const FNaniteRayTracingAssemblyInstanceRun Run = AssemblyInstanceRuns[RunIndex];
+
+	// The last run of an instance only covers part of the threadgroup.
+	if (GroupThreadIndex >= Run.NumBLAS)
+	{
+		return;
+	}
+
+	const FRayTracingInstanceGroupDesc Group = LoadRayTracingInstanceGroup(Run.SourceGroupIndex);
+
+	uint InstanceDescIndex = Group.BaseInstanceDescriptorIndex;
+
+	if (!Group.bIsRLEPacked)
+	{
+		InstanceDescIndex += Run.SourceGroupThreadIndex;
+	}
+
+	FRayTracingInstanceDescriptor InputDesc = InstanceDescriptors[InstanceDescIndex];
+
+	// Recover the descriptor the emitting thread saw.
+	// The output slot it carries is unused here because appended instances have no CPU assigned slot.
+	ApplyRayTracingInstanceGroupOffset(InputDesc, Group, Run.SourceGroupThreadIndex);
+
+	const uint BLASIndex = Run.BaseBLASIndex + GroupThreadIndex;
+
+	const FInstanceSceneData InstanceSceneData = GetInstanceSceneData(InputDesc.GPUSceneInstanceOrTransformIndex);
+	const FPrimitiveSceneData PrimitiveData = GetPrimitiveData(InstanceSceneData.PrimitiveId);
+
+	const uint2 BlasAddress = LoadNaniteBLASAddress(PrimitiveData, BLASIndex);
+
+	// The part range is currently sparse (see AllocateBLASCS): a part that emitted no clusters, or whose cache entry missed, keeps a null address.
+	// Such a part contributes nothing rather than a degenerate instance.
+	if (all(BlasAddress == 0))
+	{
+		return;
+	}
+
+	const uint AssemblyTransformIndex = BLASIndex - 1;
+	check(AssemblyTransformIndex < PrimitiveData.NaniteAssemblyTransformCount);
+
+	const float4x4 AssemblyTransform = GetNaniteHierarchyAssemblyPartTransform(PrimitiveData, InstanceSceneData, AssemblyTransformIndex, /*bPrevTransform*/ false);
+
+	const float4x4 LocalToTranslatedWorld4x4 = mul(AssemblyTransform, DFFastToTranslatedWorld(InstanceSceneData.LocalToWorld, GetRayTracingPreViewTranslation()));
+
+	if (!AllocateRayTracingAppendInstanceOutputSlot(InputDesc))
+	{
+		return;
+	}
+
+	if (InputDesc.OutputDescriptorIndex >= MaxNumInstances)
+	{
+		return;
+	}
+
+	WriteRayTracingInstance(InputDesc, MakeRayTracingInstanceTransform(LocalToTranslatedWorld4x4), BlasAddress, /*bCulled*/ false, /*bGPUScene*/ true, AssemblyTransformIndex);
+}
+
+#endif // NaniteRayTracingAppendAssemblyInstancesCS
+
+#ifdef NaniteRayTracingInitIndirectArgsCS
+
+RWBuffer<uint> RWIndirectArgs;
+StructuredBuffer<uint> Allocator;
+uint ThreadGroupSize;
+uint MaxNum;
+
+[numthreads(1, 1, 1)]
+void NaniteRayTracingInitIndirectArgsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	// Need to span the launch size across X,Y,Z so any single dimension does not exceed the 64k
+	// limit as per https://microsoft.github.io/DirectX-Specs/d3d/MeshShader.html#dispatchmesh-api
+	// The product of X*Y*Z can be 2^22, so we convert 1D->3D->1D to work around this limitation.
+	const uint DimensionLimit = (1u << 16u) - 1u;
+
+	const uint Num = min(Allocator[0], MaxNum);
+	WriteDispatchIndirectArgs(RWIndirectArgs, 0, GetGroupCountWrapped(DivideAndRoundUp(Num, ThreadGroupSize), DimensionLimit.xx));
+}
+
+#endif // NaniteRayTracingInitIndirectArgsCS
+
+#ifdef NaniteRayTracingAppendInstancesFeedbackCS
+
+#include "NaniteClusterRayTracingStats.ush"
+
+StructuredBuffer<uint> AppendInstanceAllocator;
+
+uint StatusMessageId;
+
+[numthreads(1, 1, 1)]
+void NaniteRayTracingAppendInstancesFeedbackCS()
+{
+	// The allocator keeps counting past the budget (see AllocateRayTracingAppendInstanceOutputSlot),
+	// so this is how many slots were requested, not how many were granted.
+	const uint NumAppendInstances = AppendInstanceAllocator[0];
+
+	// One dispatch runs per layer/view, each with its own allocator, so the overlay tracks the worst of them.
+	StatsBufferInterlockedMax(NANITERT_STAT_APPEND_INSTANCE_PEAK, NumAppendInstances);
+
+	FGPUMessageWriter Mw = GPUMessageBegin(StatusMessageId, 2U);
+	GPUMessageWriteItem(Mw, NumAppendInstances);
+	GPUMessageWriteItem(Mw, MaxAppendInstances);
+}
+
+#endif // NaniteRayTracingAppendInstancesFeedbackCS

@@ -1,0 +1,565 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*
+	On-screen debug overlays for AVBOIT.
+
+	See AVBOITVisualize.cpp for the mode list.
+
+	Output is a premultiplied overlay: RGB added on top of scene color
+	Alpha is the scene color passthrough factor (1 = untouched).
+*/
+
+#include "../Common.ush"
+#include "../ShaderPrint.ush"
+
+#define AVBOIT_PARAMETERS_LOOSE 1
+#include "AVBOITCommon.ush"
+
+int4 GridSize;				// XY = Froxel Grid, Z = Physical Slices, W = Virtual Slices
+float4 DepthCurve;
+uint AVBOITFlagsValue;
+float SampleBias;
+float4 SVPositionToGridUV;
+int4 VisualizeParams;		// X = Mode, Y = Slice, Z = Frame Number, W = Pixel Size
+int4 StatsParams;			// X = Occupied Virtual, Y = Used Physical, Z = Adaptive Iterations, W = RGB volume active
+uint4 VolumeMemoryBytes;	// X = scalar extinction, Y = RGB extinction, Z = transmittance LUT, W = auxiliary
+uint AccumMemoryBytes;		// one screen-sized accumulation MRT; the resolve uses three
+float2 DepthRange;
+int2 ViewRectMin;
+int2 ProbePixel;			// probe in scene texture space, for the grid / texture loads
+int2 ProbePixelUnscaled;	// same probe in window space, for the ShaderPrint crosshair
+uint ProbePinned;			// r.AVBOIT.Visualize.Probe[XY] set, rather than following the mouse
+Texture3D<uint> ScalarExtinction;
+Texture3D<uint> RGBExtinction;
+Texture2DArray<uint> OverflowSlice;
+Texture3D TransmittanceLUT;
+SamplerState TransmittanceSampler;
+Texture2D<uint> ZeroTransmittanceSlice;
+Texture2D SceneDepthTexture;
+Texture2D DebugAccumColor;
+Texture2D DebugAccumNorm;
+Texture2D DebugAccumExtinction;
+Buffer<uint> DepthWarpLUT;
+Buffer<uint> PhysicalToVirtual;
+Buffer<uint> OccupancyStats;	// [0] occupied, [1] used physical, [2] iterations, [3] effective virtual count
+Texture2D<uint> RasterModeMarker;	// per froxel column: bit0 = software splat, bit1 = hardware replay
+
+// Loose-parameter aliases for the names the scope-dependent helpers would normally provide.
+#define AVBOITGridSize GridSize
+
+void AddStrokeSS(inout FShaderPrintContext Ctx, float2 P0, float2 P1, float Thickness, float4 Color)
+{
+	if (!Ctx.bIsActive)
+	{
+		return;
+	}
+
+	uint Offset = 0;
+	if (!AllocateTriangleElement(Ctx, 2, Offset))
+	{
+		return;
+	}
+
+	const float2 Dir = P1 - P0;
+	const float2 N = (float2(-Dir.y, Dir.x) / max(length(Dir), 1e-3f)) * (0.5f * Thickness);
+	const float2 Res = float2(Ctx.Config.Resolution);
+	const float Depth = 0.5f;
+
+	FTriangleElement Element;
+	Element.bIsScreenSpace = true;
+	Element.Color = Color;
+
+	Element.Pos0 = float3((P0 + N) / Res, Depth);
+	Element.Pos1 = float3((P1 + N) / Res, Depth);
+	Element.Pos2 = float3((P1 - N) / Res, Depth);
+	AddTriangleElement(Ctx, Element, Offset + 0);
+
+	Element.Pos0 = float3((P0 + N) / Res, Depth);
+	Element.Pos1 = float3((P1 - N) / Res, Depth);
+	Element.Pos2 = float3((P0 - N) / Res, Depth);
+	AddTriangleElement(Ctx, Element, Offset + 1);
+}
+
+void AddOutlineSS(inout FShaderPrintContext Ctx, float2 MinPos, float2 MaxPos, float Thickness, float4 Color)
+{
+	AddFilledQuadSS(Ctx, MinPos, float2(MaxPos.x, MinPos.y + Thickness), Color);
+	AddFilledQuadSS(Ctx, float2(MinPos.x, MaxPos.y - Thickness), MaxPos, Color);
+	AddFilledQuadSS(Ctx, float2(MinPos.x, MinPos.y + Thickness), float2(MinPos.x + Thickness, MaxPos.y - Thickness), Color);
+	AddFilledQuadSS(Ctx, float2(MaxPos.x - Thickness, MinPos.y + Thickness), float2(MaxPos.x, MaxPos.y - Thickness), Color);
+}
+
+// Pixel the curve and resolve readout sample, in scene texture space. r.AVBOIT.Visualize.Probe[XY] pins it for a
+// reproducible capture; otherwise it follows the mouse. The CPU does the window -> scene texture remap, so this
+// must not fall back to GetCursorPos(), which is in window space.
+int2 GetProbePos()
+{
+	return ProbePixel;
+}
+
+// Same probe in window space, for ShaderPrint screen space drawing.
+int2 GetProbePosUnscaled()
+{
+	return ProbePixelUnscaled;
+}
+
+#define AVBOITFlags AVBOITFlagsValue
+#define AVBOITDepthWarpLUT DepthWarpLUT
+#define AVBOITTransmittanceLUT TransmittanceLUT
+#define AVBOITTransmittanceSampler TransmittanceSampler
+
+// Base pass mapping: depth -> virtual slice -> warp -> biased physical coordinate -> LUT sample
+// (see AVBOITSampleTransmittance).
+float3 SampleWeightAtDepth(float2 FullResPixel, float SceneDepth)
+{
+	float PhysicalSlice = AVBOITVirtualSliceFromDepth(SceneDepth, DepthCurve, uint(GridSize.w));
+	if (AVBOITFlagsValue & AVBOIT_FLAG_ADAPTIVE)
+	{
+		PhysicalSlice = AVBOITWarpVirtualToPhysical(PhysicalSlice, DepthWarpLUT);
+	}
+	PhysicalSlice += SampleBias;
+
+	if (PhysicalSlice <= 0.0f)
+	{
+		return 1.0f;
+	}
+
+	// Mirrors the shading-side fetch.
+	const float SampleSlice = (AVBOITFlagsValue & AVBOIT_FLAG_SAMPLE_POINT_Z) ? floor(PhysicalSlice) : PhysicalSlice;
+
+	const float3 UVW = float3(
+		FullResPixel * SVPositionToGridUV.xy + SVPositionToGridUV.zw,
+		(SampleSlice + 0.5f) / float(GridSize.z));
+
+	return Texture3DSampleLevel(TransmittanceLUT, TransmittanceSampler, UVW, 0).rgb;
+}
+
+float3 HeatColor(float Value)
+{
+	// Blue -> green -> red heat ramp.
+	return saturate(float3(Value * 2.0f - 1.0f, 1.0f - abs(Value * 2.0f - 1.0f), 1.0f - Value * 2.0f));
+}
+
+int GetVisualizedSlice()
+{
+	const int PhysicalSliceCount = AVBOITGridSize.z;
+	int Slice = VisualizeParams.y;
+	if (Slice < 0)
+	{
+		// Sweep one slice every 16 frames.
+		Slice = (VisualizeParams.z / 16) % PhysicalSliceCount;
+	}
+	return min(Slice, PhysicalSliceCount - 1);
+}
+
+float GetScalarExtinction8(uint3 Coord)
+{
+	const uint Word = ScalarExtinction[uint3(Coord.xy, Coord.z >> 2)];
+	return float((Word >> ((Coord.z & 3) * 8)) & 0xFFu) / 255.0f;
+}
+
+// One "label : N.NN MiB" row for the memory breakdown. The size value is always the
+// same neutral yellow (a reported number, not an actionable status); LabelColor carries
+// the hierarchy instead - subtotals vs. their indented components vs. the grand total.
+void PrintMiB(inout FShaderPrintContext Ctx, FShaderPrintText Label, uint Bytes, FFontColor LabelColor)
+{
+	Print(Ctx, Label, LabelColor);
+	Print(Ctx, float(Bytes) / (1024.0f * 1024.0f), FontYellow, 8, 2);
+	Print(Ctx, TEXT(" MiB"), FontWhite);
+	Newline(Ctx);
+}
+
+// One PS invocation (the top-left view pixel) owns all ShaderPrint output so text and line primitives are emitted exactly once per frame.
+void PrintOverlay(uint2 PixelCoord)
+{
+	if (any(PixelCoord != uint2(ViewRectMin)))
+	{
+		return;
+	}
+
+	const int Mode = VisualizeParams.x;
+	const int PhysicalSliceCount = AVBOITGridSize.z;
+	const int VirtualSliceCount = AVBOITGridSize.w;
+
+	// Y (screen px) of the occupancy bar. Non-stats modes keep it under the header; stats
+	// mode overwrites this to sit inline under the slice stats (captured below).
+	float StatsBarY = 170.0f;
+
+	FShaderPrintContext Context = InitShaderPrintContext(true, uint2(50, 60));
+
+	Print(Context, TEXT("AVBOIT "), FontEmerald);
+	if (Mode == AVBOIT_VIS_STATS)       { Print(Context, TEXT("Stats"), FontEmerald); }
+	if (Mode == AVBOIT_VIS_EXTINCTION)  { Print(Context, TEXT("Extinction Slice "), FontEmerald); Print(Context, GetVisualizedSlice(), FontYellow, 3, 0); }
+	if (Mode == AVBOIT_VIS_LUT)         { Print(Context, TEXT("Transmittance LUT Slice "), FontEmerald); Print(Context, GetVisualizedSlice(), FontYellow, 3, 0); }
+	if (Mode == AVBOIT_VIS_ZERODEPTH)   { Print(Context, TEXT("Zero-Transmittance Depth"), FontEmerald); }
+	if (Mode == AVBOIT_VIS_CURVE)
+	{
+		Print(Context, TEXT("Transmittance Curve At "), FontEmerald);
+		if (ProbePinned != 0) { Print(Context, TEXT("Probe "), FontEmerald); }
+		else                  { Print(Context, TEXT("Cursor "), FontEmerald); }
+		Print(Context, GetProbePosUnscaled().x, FontYellow, 4, 0);
+		Print(Context, TEXT(","), FontWhite);
+		Print(Context, GetProbePosUnscaled().y, FontYellow, 4, 0);
+	}
+	if (Mode == AVBOIT_VIS_WARP)        { Print(Context, TEXT("Depth Warp LUT"), FontEmerald); }
+	if (Mode == AVBOIT_VIS_WEIGHT)      { Print(Context, TEXT("Base Pass Weight Probe (T at scene depth)"), FontEmerald); }
+	if (Mode == AVBOIT_VIS_ACCUM)       { Print(Context, TEXT("Accum: Color | Norm | Transmittance"), FontEmerald); }
+	if (Mode == AVBOIT_VIS_RESOLVE)     { Print(Context, TEXT("Resolve Probe (recomputed, bypasses blend)"), FontEmerald); }
+	if (Mode == AVBOIT_VIS_RASTERMODE)  { Print(Context, TEXT("Extinction Raster Mode (green=SW red=HW yellow=both)"), FontEmerald); }
+	Newline(Context);
+
+	Print(Context, TEXT("Grid           : "), FontWhite);
+	Print(Context, AVBOITGridSize.x, FontYellow, 4, 0);
+	Print(Context, TEXT("x "), FontWhite);
+	Print(Context, AVBOITGridSize.y, FontYellow, 4, 0);
+	Print(Context, TEXT("x "), FontWhite);
+	Print(Context, PhysicalSliceCount, FontYellow, 4, 0);
+	Print(Context, TEXT(" pixel size "), FontWhite);
+	Print(Context, VisualizeParams.w, FontYellow, 2, 0);
+	Newline(Context);
+
+	// Occupancy statistics come from a buffer: the GPU occupancy path writes
+	// them GPU-side (the CPU never sees them); the CPU path uploads the same
+	// layout. [0] occupied, [1] used physical, [2] iterations, [3] effective
+	// virtual slice count after adaptive halving.
+	//
+	// The leading value is the CONFIGURED virtual resolution (GridSize.w); the
+	// adaptive-reduced count [3] belongs on the Adaptive line below, not here.
+	Print(Context, TEXT("Virtual slices : "), FontWhite);
+	Print(Context, VirtualSliceCount, FontYellow, 5, 0);
+	Print(Context, TEXT(" occupied "), FontWhite);
+	Print(Context, OccupancyStats[0], FontYellow, 4, 0);
+	Print(Context, TEXT(" -> physical "), FontWhite);
+	Print(Context, OccupancyStats[1], FontYellow, 4, 0);
+	Newline(Context);
+
+	Print(Context, TEXT("Adaptive       : "), FontWhite);
+	if (AVBOITFlags & AVBOIT_FLAG_ADAPTIVE) { Print(Context, TEXT("ON ("), FontEmerald); Print(Context, OccupancyStats[2], FontYellow, 2, 0); Print(Context, TEXT(" iterations, effective virtual "), FontEmerald); Print(Context, OccupancyStats[3], FontYellow, 5, 0); Print(Context, TEXT(")"), FontEmerald); }
+	else                                    { Print(Context, TEXT("OFF"), FontRed); }
+	Newline(Context);
+
+	Print(Context, TEXT("RGB volume     : "), FontWhite);
+	if (StatsParams.w != 0) { Print(Context, TEXT("ON"), FontEmerald); }
+	else                    { Print(Context, TEXT("OFF"), FontRed); }
+	Newline(Context);
+
+	Print(Context, TEXT("Chroma skew    : "), FontWhite);
+	if (AVBOITFlags & AVBOIT_FLAG_CHROMA_SKEW) { Print(Context, TEXT("ON"), FontEmerald); }
+	else                                       { Print(Context, TEXT("OFF"), FontRed); }
+	Newline(Context);
+
+	Print(Context, TEXT("Depth range    : "), FontWhite);
+	Print(Context, uint(DepthRange.x), FontYellow, 4, 0);
+	Print(Context, TEXT(".. "), FontWhite);
+	Print(Context, uint(DepthRange.y), FontYellow, 6, 0);
+	Print(Context, TEXT("cm"), FontWhite);
+	Newline(Context);
+
+	// The occupancy bar visualizes slice usage, so it belongs with the slice stats: anchor
+	// it here (right under the stat lines) and reserve a row so the memory breakdown prints
+	// below it rather than the bar dangling under the memory.
+	if (Mode == AVBOIT_VIS_STATS)
+	{
+		StatsBarY = Context.Pos.y * float(Context.Config.Resolution.y) + 2.0f;
+		Context.Pos.y += 18.0f / float(Context.Config.Resolution.y);
+	}
+
+	// GPU memory breakdown, sized from the resources actually allocated for the current
+	// settings (RGB volume, LUT precision, adaptive virtual slices, pixel size). Two
+	// groups sum to the grand total: the persistent froxel volume (with its components
+	// indented under its subtotal) and the transient screen-sized accumulation MRTs. The
+	// RGB component reads 0 when the volume is dropped (chroma skew / monochrome), showing
+	// the memory that mode saves.
+	if (Mode == AVBOIT_VIS_STATS)
+	{
+		const uint VolumeTotalBytes = VolumeMemoryBytes.x + VolumeMemoryBytes.y + VolumeMemoryBytes.z + VolumeMemoryBytes.w;
+		const uint AccumTotalBytes = AccumMemoryBytes * 3u;	// three screen-sized MRTs, transient per bucket
+		const uint GrandTotalBytes = VolumeTotalBytes + AccumTotalBytes;
+
+		Newline(Context);
+		Print(Context, TEXT("GPU memory:"), FontEmerald);
+		Newline(Context);
+
+		// Group subtotals are white; their components sit one indent deeper in dim silver
+		// so it is obvious which rows roll up into which subtotal.
+		PrintMiB(Context, TEXT("  Froxel volume : "), VolumeTotalBytes,   FontWhite);
+		PrintMiB(Context, TEXT("    Scalar ext  : "), VolumeMemoryBytes.x, FontSilver);
+		PrintMiB(Context, TEXT("    RGB ext     : "), VolumeMemoryBytes.y, FontSilver);
+		PrintMiB(Context, TEXT("    Transmit LUT: "), VolumeMemoryBytes.z, FontSilver);
+		PrintMiB(Context, TEXT("    Auxiliary   : "), VolumeMemoryBytes.w, FontSilver);
+		PrintMiB(Context, TEXT("  Accum MRTs x3 : "), AccumTotalBytes,     FontWhite);
+
+		// Divider + emerald label mark the grand total (Froxel volume + Accum MRTs).
+		Print(Context, TEXT("  ------------------------"), FontSilver);
+		Newline(Context);
+		PrintMiB(Context, TEXT("  Total         : "), GrandTotalBytes,     FontEmerald);
+	}
+
+	const float2 GraphSize = float2(512.0f, 200.0f);
+	const float2 GraphOrigin = float2(50.0f, Mode == AVBOIT_VIS_CURVE ? 330.0f : 220.0f);
+
+	// Stats mode grew by the memory breakdown; anchor the panel to the live text cursor
+	// (normalized -> pixels) so it wraps all content regardless of the font size.
+	const float StatsContentBottom = Context.Pos.y * float(Context.Config.Resolution.y) + 8.0f;
+
+	// Dark panel behind the overlay. Stats mode is taller to hold the memory breakdown.
+	{
+		float PanelBottom = 195.0f;
+		if (Mode == AVBOIT_VIS_STATS)
+		{
+			PanelBottom = StatsContentBottom + 6.0f;
+		}
+		else if (Mode == AVBOIT_VIS_CURVE || Mode == AVBOIT_VIS_WARP)
+		{
+			PanelBottom = GraphOrigin.y + GraphSize.y + 15.0f;
+		}
+		AddFilledQuadSS(Context, float2(40.0f, 45.0f), float2(630.0f, PanelBottom), float4(0.0f, 0.0f, 0.0f, 0.7f));
+	}
+
+	// Occupancy bar: occupied virtual slices vs the physical budget. In stats mode it
+	// sits inline under the slice stats (above the memory breakdown); other modes keep
+	// it directly under the header.
+	{
+		const float2 BarOrigin = float2(50.0f, StatsBarY);
+		const float2 BarSize = float2(256.0f, 12.0f);
+		const float OccupancyRatio = float(OccupancyStats[0]) / float(max(PhysicalSliceCount, 1));
+		const float Occupancy = saturate(OccupancyRatio);
+		AddOutlineSS(Context, BarOrigin, BarOrigin + BarSize, 1.0f, ColorWhite);
+		AddFilledQuadSS(Context, BarOrigin, BarOrigin + float2(BarSize.x * Occupancy, BarSize.y), OccupancyRatio > 1.0f ? ColorRed : ColorEmerald);
+	}
+
+	if (Mode == AVBOIT_VIS_CURVE)
+	{
+		AddFilledQuadSS(Context, GraphOrigin, GraphOrigin + GraphSize, float4(0.0f, 0.0f, 0.0f, 0.7f));
+		AddOutlineSS(Context, GraphOrigin, GraphOrigin + GraphSize, 1.0f, ColorWhite);
+
+		// Froxel column under the mouse cursor.
+		const uint2 CursorCoord = uint2(clamp(
+			(GetProbePos() - ViewRectMin) / VisualizeParams.w,
+			int2(0, 0), int2(AVBOITGridSize.xy) - 1));
+
+		float ScalarSum = 0.0f;
+		float3 RGBSum = 0.0f;
+		float3 PrevT = 1.0f;
+
+		// Mirror IntegrateCS: once a channel's 8-bit word saturated, an unknown amount of extinction was lost, so
+		// transmittance is clamped to zero from the recorded overflow slice onward. Without this the curve would keep
+		// plotting a non-zero, physically wrong transmittance past overflow while the real LUT reports zero.
+		const uint ScalarOverflowSlice = OverflowSlice[uint3(CursorCoord, 0)];
+		const uint3 RGBOverflowSlice = uint3(
+			OverflowSlice[uint3(CursorCoord, 1)],
+			OverflowSlice[uint3(CursorCoord, 2)],
+			OverflowSlice[uint3(CursorCoord, 3)]);
+
+		for (int Slice = 0; Slice < PhysicalSliceCount; ++Slice)
+		{
+			ScalarSum += GetScalarExtinction8(uint3(CursorCoord, Slice)) * AVBOIT_EXTINCTION_SCALE;
+			if (StatsParams.w != 0)
+			{
+				RGBSum += AVBOITUnpackExtinctionRGB(RGBExtinction[uint3(CursorCoord, Slice)]);
+			}
+			float3 T = exp(-(ScalarSum.xxx + RGBSum));
+			if (uint(Slice) >= ScalarOverflowSlice)
+			{
+				T = 0.0f;
+			}
+			T.r = uint(Slice) >= RGBOverflowSlice.r ? 0.0f : T.r;
+			T.g = uint(Slice) >= RGBOverflowSlice.g ? 0.0f : T.g;
+			T.b = uint(Slice) >= RGBOverflowSlice.b ? 0.0f : T.b;
+
+			const float X0 = GraphOrigin.x + GraphSize.x * float(Slice) / float(PhysicalSliceCount);
+			const float X1 = GraphOrigin.x + GraphSize.x * float(Slice + 1) / float(PhysicalSliceCount);
+
+			// Per-channel transmittance curves.
+			const float4 CurveBlue = float4(0.3f, 0.6f, 1.0f, 1.0f);
+			AddStrokeSS(Context, float2(X0, GraphOrigin.y + GraphSize.y * (1.0f - PrevT.r)), float2(X1, GraphOrigin.y + GraphSize.y * (1.0f - T.r)), 1.5f, ColorRed);
+			AddStrokeSS(Context, float2(X0, GraphOrigin.y + GraphSize.y * (1.0f - PrevT.g)), float2(X1, GraphOrigin.y + GraphSize.y * (1.0f - T.g)), 1.5f, ColorGreen);
+			AddStrokeSS(Context, float2(X0, GraphOrigin.y + GraphSize.y * (1.0f - PrevT.b)), float2(X1, GraphOrigin.y + GraphSize.y * (1.0f - T.b)), 1.5f, CurveBlue);
+			PrevT = T;
+		}
+
+		// Cursor crosshair.
+		const float2 Cursor = float2(GetProbePosUnscaled());
+		AddLineSS(Context, Cursor - float2(8.0f, 0.0f), Cursor + float2(8.0f, 0.0f), ColorMagenta);
+		AddLineSS(Context, Cursor - float2(0.0f, 8.0f), Cursor + float2(0.0f, 8.0f), ColorMagenta);
+
+		// Numeric resolve-input readout at the cursor pixel: exactly what the resolve pass reads and derives.
+		// This is the ground truth for the weighted blend equation.
+		{
+			const int2 CursorPixel = GetProbePos();
+			const float3 CursorColor = DebugAccumColor.Load(int3(CursorPixel, 0)).rgb;
+			const float3 CursorNorm = DebugAccumNorm.Load(int3(CursorPixel, 0)).rgb;
+			const float3 CursorExt = DebugAccumExtinction.Load(int3(CursorPixel, 0)).rgb;
+			const float3 CursorT = exp(-CursorExt);
+			const float3 CursorOneMinusT = 1.0f - CursorT;
+			const float3 CursorScale = float3(
+				CursorNorm.r > 1e-5f ? CursorOneMinusT.r / CursorNorm.r : 1.0f,
+				CursorNorm.g > 1e-5f ? CursorOneMinusT.g / CursorNorm.g : 1.0f,
+				CursorNorm.b > 1e-5f ? CursorOneMinusT.b / CursorNorm.b : 1.0f);
+			const float3 CursorOut = CursorColor * CursorScale;
+
+			// Two newlines: the first line below the HUD is occupied by the
+			// occupancy bar (fixed at y = 170).
+			Newline(Context);
+			Newline(Context);
+			Print(Context, TEXT("Resolve inputs at cursor:"), FontEmerald); Newline(Context);
+
+			// 9-column advance per component: "0.85347" is 7 glyphs (decimals clamp to MAX_DECIMAL_COUNT = 5 in ShaderPrintDraw), leaving a
+			// 2-column gutter so the RGB columns align across rows.
+			Print(Context, TEXT("AccumColor : "), FontWhite); Print(Context, CursorColor.r, FontRed, 9, 5);  Print(Context, CursorColor.g, FontGreen, 9, 5); Print(Context, CursorColor.b, FontCyan, 9, 5); Newline(Context);
+			Print(Context, TEXT("AccumNorm  : "), FontWhite); Print(Context, CursorNorm.r, FontRed, 9, 5);   Print(Context, CursorNorm.g, FontGreen, 9, 5);  Print(Context, CursorNorm.b, FontCyan, 9, 5); Newline(Context);
+			Print(Context, TEXT("AccumExt   : "), FontWhite); Print(Context, CursorExt.r, FontRed, 9, 5);    Print(Context, CursorExt.g, FontGreen, 9, 5);   Print(Context, CursorExt.b, FontCyan, 9, 5); Newline(Context);
+			Print(Context, TEXT("T          : "), FontWhite); Print(Context, CursorT.r, FontRed, 9, 5);      Print(Context, CursorT.g, FontGreen, 9, 5);     Print(Context, CursorT.b, FontCyan, 9, 5); Newline(Context);
+			Print(Context, TEXT("Scale      : "), FontWhite); Print(Context, CursorScale.r, FontRed, 9, 5);  Print(Context, CursorScale.g, FontGreen, 9, 5); Print(Context, CursorScale.b, FontCyan, 9, 5); Newline(Context);
+			Print(Context, TEXT("Resolved   : "), FontWhite); Print(Context, CursorOut.r, FontRed, 9, 5);    Print(Context, CursorOut.g, FontGreen, 9, 5);   Print(Context, CursorOut.b, FontCyan, 9, 5); Newline(Context);
+		}
+
+		Print(Context, TEXT("T(z) along cursor column; x = physical slice, y = transmittance"), FontSilver);
+		Newline(Context);
+	}
+
+	if (Mode == AVBOIT_VIS_WARP)
+	{
+		AddFilledQuadSS(Context, GraphOrigin, GraphOrigin + GraphSize, float4(0.0f, 0.0f, 0.0f, 0.7f));
+		AddOutlineSS(Context, GraphOrigin, GraphOrigin + GraphSize, 1.0f, ColorWhite);
+
+		// Virtual -> physical mapping; occupied ranges draw in green.
+		const int StepCount = 256;
+		float2 PrevPoint = GraphOrigin + float2(0.0f, GraphSize.y);
+		for (int Step = 0; Step < StepCount; ++Step)
+		{
+			const float VirtualSlice = float(Step + 1) * float(AVBOITGridSize.w) / float(StepCount);
+			const uint Packed = AVBOITDepthWarpLUT[min(uint(VirtualSlice), uint(AVBOITGridSize.w) - 1)];
+			const float Physical = float(Packed & AVBOIT_WARP_PHYS_MASK);
+			const bool bOccupied = (Packed & AVBOIT_WARP_OCCUPIED_BIT) != 0;
+
+			const float2 NewPoint = GraphOrigin + float2(
+				GraphSize.x * float(Step + 1) / float(StepCount),
+				GraphSize.y * (1.0f - saturate(Physical / float(PhysicalSliceCount))));
+			AddStrokeSS(Context, PrevPoint, NewPoint, 1.5f, bOccupied ? ColorEmerald : ColorSilver);
+			PrevPoint = NewPoint;
+		}
+
+		Print(Context, TEXT("x = virtual slice, y = physical slice; green = occupied"), FontSilver);
+		Newline(Context);
+	}
+}
+
+void VisualizePS(
+	in float4 SvPosition : SV_Position,
+	out float4 OutColor : SV_Target0)
+{
+	const uint2 PixelCoord = uint2(SvPosition.xy);
+	const int Mode = VisualizeParams.x;
+	const int PhysicalSliceCount = AVBOITGridSize.z;
+
+	PrintOverlay(PixelCoord);
+
+	// Default: leave scene color untouched.
+	OutColor = float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+	const uint2 GridCoord = min((PixelCoord - uint2(ViewRectMin)) / uint(VisualizeParams.w), uint2(AVBOITGridSize.xy) - 1);
+
+	if (Mode == AVBOIT_VIS_EXTINCTION)
+	{
+		const int Slice = GetVisualizedSlice();
+		const float Scalar = GetScalarExtinction8(uint3(GridCoord, Slice));
+		float3 RGB = 0.0f;
+		if (StatsParams.w != 0)
+		{
+			RGB = AVBOITUnpackExtinctionRGB(RGBExtinction[uint3(GridCoord, Slice)]) * AVBOIT_INV_EXTINCTION_SCALE;
+		}
+		const float3 Overlay = saturate(Scalar.xxx + RGB);
+		const float Coverage = saturate(Scalar + max3(RGB.r, RGB.g, RGB.b));
+		OutColor = float4(Overlay * 0.9f, 1.0f - Coverage * 0.9f);
+	}
+	else if (Mode == AVBOIT_VIS_LUT)
+	{
+		const int Slice = GetVisualizedSlice();
+		const float3 UVW = float3((float2(GridCoord) + 0.5f) / float2(AVBOITGridSize.xy), (float(Slice) + 0.5f) / float(PhysicalSliceCount));
+		const float3 Transmittance = Texture3DSampleLevel(AVBOITTransmittanceLUT, AVBOITTransmittanceSampler, UVW, 0).rgb;
+		// Show occlusion (1 - T): Empty space stays transparent.
+		const float3 Occlusion = 1.0f - Transmittance;
+		OutColor = float4(Occlusion * 0.9f, 1.0f - max3(Occlusion.r, Occlusion.g, Occlusion.b) * 0.9f);
+	}
+	else if (Mode == AVBOIT_VIS_ZERODEPTH)
+	{
+		const uint ZeroSlice = ZeroTransmittanceSlice[GridCoord];
+		if (ZeroSlice != AVBOIT_NO_ZERO_SLICE)
+		{
+			const float3 Heat = HeatColor(1.0f - float(ZeroSlice) / float(PhysicalSliceCount));
+			OutColor = float4(Heat * 0.5f, 0.5f);
+		}
+	}
+
+	if (Mode == AVBOIT_VIS_WEIGHT)
+	{
+		// Weight that the base pass would compute for a surface at the opaque depth of this pixel:
+		//		White = Unoccluded (Weight = 1), Colored/Dark = Occluded.
+		const float DeviceZ = SceneDepthTexture.Load(int3(PixelCoord, 0)).r;
+		const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+		const float3 Weight = SampleWeightAtDepth(float2(PixelCoord) + 0.5f, SceneDepth);
+		OutColor = float4(Weight * 0.85f, 0.15f);
+	}
+	else if (Mode == AVBOIT_VIS_ACCUM)
+	{
+		// Accumulated weighted color | Normalization | Transmittance.
+		const uint2 LocalPixel = PixelCoord - uint2(ViewRectMin);
+		const uint ViewWidth = uint(GridSize.x * VisualizeParams.w);
+		const uint Third = min(LocalPixel.x * 3 / max(ViewWidth, 1u), 2u);
+
+		float3 Overlay = 0.0f;
+		if (Third == 0)
+		{
+			Overlay = DebugAccumColor.Load(int3(PixelCoord, 0)).rgb;
+		}
+		else if (Third == 1)
+		{
+			Overlay = DebugAccumNorm.Load(int3(PixelCoord, 0)).rgb;
+		}
+		else
+		{
+			Overlay = exp(-DebugAccumExtinction.Load(int3(PixelCoord, 0)).rgb);
+		}
+		OutColor = float4(Overlay * 0.9f, 0.1f);
+	}
+
+	if (Mode == AVBOIT_VIS_RESOLVE)
+	{
+		const float3 Color = DebugAccumColor.Load(int3(PixelCoord, 0)).rgb;
+		const float3 Norm = DebugAccumNorm.Load(int3(PixelCoord, 0)).rgb;
+		const float3 Transmittance = exp(-DebugAccumExtinction.Load(int3(PixelCoord, 0)).rgb);
+		const float3 OneMinusT = 1.0f - Transmittance;
+		const float3 Scale = float3(
+			Norm.r > 1e-5f ? OneMinusT.r / Norm.r : 1.0f,
+			Norm.g > 1e-5f ? OneMinusT.g / Norm.g : 1.0f,
+			Norm.b > 1e-5f ? OneMinusT.b / Norm.b : 1.0f);
+		OutColor = float4(Color * Scale, dot(Transmittance, 1.0f / 3.0f));
+	}
+
+	if (Mode == AVBOIT_VIS_RASTERMODE)
+	{
+		// Spatial map of where the Nanite extinction cull ran in software vs hardware, at froxel-column
+		// resolution. Bit 0 = software (Nanite compute) splatted this column; bit 1 = hardware bin replay
+		// (Nanite large clusters) touched it.
+		const uint RasterMode = RasterModeMarker[GridCoord];
+		if (RasterMode != 0)
+		{
+			const bool bSoftware = (RasterMode & 1u) != 0;
+			const bool bHardware = (RasterMode & 2u) != 0;
+			const float3 Tint = float3(bHardware ? 1.0f : 0.0f, bSoftware ? 1.0f : 0.0f, 0.0f);
+			OutColor = float4(Tint, 0.15f);
+		}
+	}
+
+	// Froxel grid lines for the texture-viewer modes.
+	if (Mode == AVBOIT_VIS_EXTINCTION || Mode == AVBOIT_VIS_LUT || Mode == AVBOIT_VIS_ZERODEPTH)
+	{
+		const uint2 LocalCoord = (PixelCoord - uint2(ViewRectMin)) % uint(VisualizeParams.w);
+		if (any(LocalCoord == 0))
+		{
+			OutColor.rgb += 0.04f;
+			OutColor.a = min(OutColor.a, 0.9f);
+		}
+	}
+}

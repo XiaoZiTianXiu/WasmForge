@@ -1,0 +1,45 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+Texture2D InTexture;
+SamplerState InTextureSampler;
+
+float2 SourceSize;
+float4 CropRect;
+float2 LayerSize;
+float4 Box;
+float2 RotationSinCos;
+float2 Flip;
+float4 BackgroundColor;
+float MaxSourceMip;
+
+float4 MainPS(float4 SvPosition : SV_POSITION) : SV_Target0
+{
+	// Canvas pixel centre, relative to the centre of the rotated layer's box, turned back into the layer's frame.
+	const float2 FromBoxCentre = SvPosition.xy - Box.zw - Box.xy * 0.5f;
+	const float S = RotationSinCos.x;
+	const float C = RotationSinCos.y;
+	float2 Layer = float2(FromBoxCentre.x * C + FromBoxCentre.y * S, -FromBoxCentre.x * S + FromBoxCentre.y * C) + LayerSize * 0.5f;
+
+	// A one-pixel ramp at the layer's edge: an aligned layer covers whole pixels exactly, a turned one is antialiased.
+	const float2 EdgeDistance = min(Layer, LayerSize - Layer);
+	const float Coverage = saturate(min(EdgeDistance.x, EdgeDistance.y) + 0.5f);
+
+	Layer = lerp(Layer, LayerSize - Layer, Flip);
+
+	const float2 SourcePerLayerPixel = CropRect.zw / LayerSize;
+	float2 SourcePosition = CropRect.xy + Layer * SourcePerLayerPixel;
+	// Stay inside the crop, so a filter tap at its edge does not pull in pixels the crop removed.
+	SourcePosition = clamp(SourcePosition, CropRect.xy + 0.5f, CropRect.xy + CropRect.zw - 0.5f);
+
+	// Downscaling reads the mip that matches the scale, so a large reduction does not alias.
+	const float Lod = clamp(log2(max(max(SourcePerLayerPixel.x, SourcePerLayerPixel.y), 1.0f)), 0.0f, MaxSourceMip);
+	const float4 Picture = InTexture.SampleLevel(InTextureSampler, SourcePosition / SourceSize, Lod);
+
+	const float Alpha = Picture.a * Coverage;
+	const float OutAlpha = Alpha + BackgroundColor.a * (1.0f - Alpha);
+	const float3 Premultiplied = Picture.rgb * Alpha + BackgroundColor.rgb * BackgroundColor.a * (1.0f - Alpha);
+	return float4(OutAlpha > 0.0f ? Premultiplied / OutAlpha : 0.0f, OutAlpha);
+}

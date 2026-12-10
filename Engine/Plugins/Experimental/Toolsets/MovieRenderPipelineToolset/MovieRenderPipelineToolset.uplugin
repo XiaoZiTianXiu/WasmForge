@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Movie Render Pipeline Toolset",
+	"Description": "Agent skills for using Movie Render Queue (MRQ) and Movie Render Graph (MRG), and editing their associated presets and graphs, through Python.",
+	"Category": "Other",
+	"EditorOnly": true,
+	"CanContainContent": true,
+	"IsExperimentalVersion": true,
+	"EnabledByDefault": false,
+	"Plugins": [
+		{
+			"Name": "ToolsetRegistry",
+			"Enabled": true
+		},
+		{
+			"Name": "MovieRenderPipeline",
+			"Enabled": true
+		}
+	]
+}

@@ -1,0 +1,13 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+struct FDeepShadowViewInfo
+{
+	float4x4 TranslatedWorldToClipScaledBiased; // Has the shadow atlas tile scale bias baked in
+	float4x4 TranslatedWorldToClip;
+	float4 AtlasScaleBias; // Scale/bias for transforming UV coordinates into the shadow atlas tile of this shadow view.
+	float3   ViewForward;
+	float    MinRadiusAtDepth1;
+};

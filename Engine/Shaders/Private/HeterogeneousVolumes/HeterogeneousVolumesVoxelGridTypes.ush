@@ -1,0 +1,22 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+struct FScalarGridData
+{
+	uint PackedData[2];
+};
+
+struct FVectorGridData
+{
+	uint PackedData[2];
+};
+
+struct FTopLevelGridData
+{
+	uint PackedData[1];
+};
+
+struct FTopLevelGridBitmaskData
+{
+	uint PackedData[2];
+};

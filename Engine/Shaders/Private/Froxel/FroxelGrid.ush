@@ -1,0 +1,83 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+float3 ComputeFroxelGridCellTranslatedWorldPosition(uint2 ViewGridSize, float3 GridZParams, float4x4 ClipToTranslatedWorld, uint3 GridCoordinate, float3 CellOffset, out float SceneDepth)
+{
+	const float2 VolumeUV = (GridCoordinate.xy + CellOffset.xy) / float2(ViewGridSize);
+	const float2 VolumeNDC = (VolumeUV * 2.0f - 1.0f) * float2(1.0f, -1.0f);
+
+	SceneDepth = ComputeDepthFromZSlice(GridZParams, max(GridCoordinate.z + CellOffset.z, 0.0f));
+
+	const float CellDeviceZ = ConvertToDeviceZ(SceneDepth);
+	const float4 CellPosition = mul(float4(VolumeNDC, CellDeviceZ, 1.0f), ClipToTranslatedWorld);
+	return CellPosition.xyz / CellPosition.w;
+}
+
+float3 ComputeFroxelGridCoordFromClipPos(uint2 ViewGridSize, float3 GridZParams, float4 ClipPos)
+{
+	const float2 VolumeUV = (ClipPos.xy / ClipPos.w) * float2(0.5f, -0.5f) + 0.5f;
+	const float ZSlice = ComputeZSliceFromDepth(GridZParams, ClipPos.w);
+	return float3(VolumeUV * ViewGridSize, ZSlice);
+}
+
+float3 ComputeFroxelGridUVFromClipPos(uint3 ViewGridSize, float3 GridZParams, float4 ClipPos)
+{
+	return ComputeFroxelGridCoordFromClipPos(ViewGridSize.xy, GridZParams, ClipPos) / float3(ViewGridSize);
+}
+
+uint ComputeFroxelGridCellIndex(uint3 ViewGridSize, uint3 GridCoordinate)
+{
+	return (GridCoordinate.z * ViewGridSize.y + GridCoordinate.y) * ViewGridSize.x + GridCoordinate.x;
+}
+
+float2 ComputeFroxelGridCellScreenUV(uint2 ViewGridSize, float3 GridZParams, float4x4 ClipToTranslatedWorld, uint3 GridCoordinate, float3 CellOffset, float4x4 TranslatedWorldToClip)
+{
+	float UnusedDepth = 0.0f;
+	const float3 CellTranslatedWorldPosition = ComputeFroxelGridCellTranslatedWorldPosition(ViewGridSize, GridZParams, ClipToTranslatedWorld, GridCoordinate, CellOffset, UnusedDepth);
+	const float4 CellClip = mul(float4(CellTranslatedWorldPosition, 1.0f), TranslatedWorldToClip);
+	return (CellClip.xy / CellClip.w) * View.ScreenPositionScaleBias.xy + View.ScreenPositionScaleBias.wz;
+}
+
+// Offset cell sample based on the depth buffer in order to reduce leaking
+void ApplyFroxelGridDepthConstraintsToOffset(
+	float3 GridZParams,
+	uint3 GridCoordinate,
+	float SceneDepth,
+	float GridCenterOffsetFromDepthBuffer,
+	float GridCenterOffsetThresholdToAcceptDepthBufferOffset,
+	inout float3 CellOffset)
+{
+	const float DepthGridCoordinateWithZOffset = ComputeZSliceFromDepth(GridZParams, SceneDepth) - GridCenterOffsetFromDepthBuffer;
+	const float SampleGridCoordinateZ = GridCoordinate.z + CellOffset.z;
+
+	const float DepthToSampleGridOffset = DepthGridCoordinateWithZOffset - SampleGridCoordinateZ; // <0 if the depth buffer is closer than the sample
+	if (DepthToSampleGridOffset < 0.0f // Move the sample forward only if the depth buffer grid coordinate is closer,
+		&& (-DepthToSampleGridOffset < GridCenterOffsetThresholdToAcceptDepthBufferOffset) // But only if it is less than N slices away (to not bring all the samples behind forward)
+		)
+	{
+		CellOffset.z += DepthToSampleGridOffset;
+	}
+}
+
+// Bias the inverse squared light falloff based on the cell size to prevent aliasing near the light source
+void GetFroxelGridDistanceBiasSqrAndSoftFadeDistance(
+	uint2 ViewGridSize,
+	float3 GridZParams,
+	float4x4 ClipToTranslatedWorld,
+	float3 TranslatedWorldPosition,
+	uint3 GridCoordinate,
+	float3 CellOffset,
+	float DistanceBiasScale,
+	float SoftFadeDistanceScale,
+	out float OutDistanceBiasSqr,
+	out float OutLightVolumetricSoftFadeDistance)
+{
+	float UnusedDepth = 0.0f;
+	const float CellRadius = length(TranslatedWorldPosition - ComputeFroxelGridCellTranslatedWorldPosition(ViewGridSize, GridZParams, ClipToTranslatedWorld, GridCoordinate + uint3(1, 1, 1), CellOffset, UnusedDepth));
+	const float Cell2DRadius = length(TranslatedWorldPosition - ComputeFroxelGridCellTranslatedWorldPosition(ViewGridSize, GridZParams, ClipToTranslatedWorld, GridCoordinate + uint3(1, 1, 0), CellOffset, UnusedDepth));
+
+	OutDistanceBiasSqr = Pow2(max(CellRadius * DistanceBiasScale, 1.0f));
+	OutLightVolumetricSoftFadeDistance = SoftFadeDistanceScale * Cell2DRadius;
+}

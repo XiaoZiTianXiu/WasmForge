@@ -1,0 +1,30 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// Module includes
+#include "OnlineAccountFacebookIOS.h"
+
+THIRD_PARTY_INCLUDES_START
+#import <AuthenticationServices/AuthenticationServices.h>
+#import <SafariServices/SafariServices.h>
+#import <FBSDKCoreKit/FBSDKCoreKit-Swift.h>
+THIRD_PARTY_INCLUDES_END
+
+// FOnlineUserFacebook
+
+FUserOnlineAccountFacebookIOS::FUserOnlineAccountFacebookIOS(FBSDKProfile* FromProfile)
+{
+	UserId = FString(FromProfile.userID);
+	UserIdPtr = FUniqueNetIdFacebook::Create(UserId);
+	RealName = FString(FromProfile.name);
+	FirstName = FString(FromProfile.firstName);
+	LastName = FString(FromProfile.lastName);
+	Picture.PictureData.PictureURL = FString(FromProfile.imageURL.absoluteString);
+	
+	AuthToken = FString(FBSDKAuthenticationToken.currentAuthenticationToken.tokenString);
+}
+
+FUserOnlineAccountFacebookIOS::~FUserOnlineAccountFacebookIOS()
+{
+
+}

@@ -1,0 +1,82 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "BlueprintNodeBinder.h"
+#include "Containers/Array.h"
+#include "Containers/UnrealString.h"
+#include "CoreMinimal.h"
+#include "EdGraph/EdGraphSchema.h"
+#include "HAL/Platform.h"
+#include "Internationalization/Text.h"
+#include "Math/Color.h"
+#include "Math/Vector2D.h"
+#include "Styling/SlateBrush.h"
+#include "Styling/SlateColor.h"
+#include "UObject/NameTypes.h"
+#include "UObject/ObjectMacros.h"
+
+#include "RigVMActionMenuItem.generated.h"
+
+#define UE_API RIGVMEDITOR_API
+
+class FReferenceCollector;
+class UBlueprintNodeSpawner;
+class UEdGraph;
+class UEdGraphNode;
+class UEdGraphPin;
+struct FBlueprintActionContext;
+struct FBlueprintActionUiSpec;
+struct FSlateBrush;
+
+/**
+ * Wrapper around a UBlueprintNodeSpawner, which takes care of specialized
+ * node spawning. This class should not be sub-classed, any special handling
+ * should be done inside a UBlueprintNodeSpawner subclass, which will be
+ * invoked from this class (separated to divide ui and node-spawning).
+ */
+USTRUCT()
+struct FRigVMActionMenuItem : public FEdGraphSchemaAction
+{
+	GENERATED_USTRUCT_BODY();
+	static FName StaticGetTypeId() { static FName const TypeId("FRigVMActionMenuItem"); return TypeId; }
+
+public:	
+	/** Constructors */
+	FRigVMActionMenuItem(UBlueprintNodeSpawner const* NodeSpawner = nullptr) : Action(NodeSpawner), IconTint(FLinearColor::White), IconBrush(nullptr) {}
+	UE_API FRigVMActionMenuItem(UBlueprintNodeSpawner const* NodeSpawner, FBlueprintActionUiSpec const& UiDef, IBlueprintNodeBinder::FBindingSet const& Bindings = IBlueprintNodeBinder::FBindingSet(), FText InNodeCategory = FText(), int32 InGrouping = 0);
+	
+	// FEdGraphSchemaAction interface
+	virtual FName         GetTypeId() const final { return StaticGetTypeId(); }
+	UE_API virtual UEdGraphNode* PerformAction(UEdGraph* ParentGraph, UEdGraphPin* FromPin, const FVector2f& Location, bool bSelectNewNode = true) final;
+	UE_API virtual UEdGraphNode* PerformAction(UEdGraph* ParentGraph, TArray<UEdGraphPin*>& FromPins, const FVector2f& Location, bool bSelectNewNode = true) final;
+	UE_API virtual void          AddReferencedObjects(FReferenceCollector& Collector) final;
+	// End FEdGraphSchemaAction interface
+
+	/** @return */
+	UE_API UBlueprintNodeSpawner const* GetRawAction() const;
+
+	/**
+	 * Retrieves the icon brush for this menu entry (to be displayed alongside
+	 * in the menu).
+	 *
+	 * @param  ColorOut	An output parameter that's filled in with the color to tint the brush with.
+	 * @return An slate brush to be used for this menu item in the action menu.
+	 */
+	UE_API FSlateBrush const* GetMenuIcon(FSlateColor& ColorOut);
+
+
+
+private:
+	/** Specialized node-spawner, that comprises the action portion of this menu entry. */
+	TObjectPtr<const UBlueprintNodeSpawner> Action;
+	/** Tint to return along with the icon brush. */
+	FSlateColor IconTint;
+	/** Brush that should be used for the icon on this menu item. */
+	FSlateBrush const* IconBrush;
+	/** */
+	IBlueprintNodeBinder::FBindingSet Bindings;
+};
+
+#undef UE_API

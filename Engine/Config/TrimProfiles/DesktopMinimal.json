@@ -1,0 +1,21 @@
+{
+	"Description": "UE 5.9 trim profile: a client-only desktop game. Engine plugins off by default with a small base set; target features a client-only game does not use are compiled out. Opt in from a Target.cs: ApplyTrimProfile(\"DesktopMinimal\"); every value can be overridden on the next line. Check with the unreal-trim skill (code sub-skill, section 2-4) before shipping: plugin consistency, a rendered and audible boot, the active device profile line.",
+	"bAllowEnginePluginsEnabledByDefault": false,
+	"// EnablePlugins": "the base set every stock template needs: input bindings, animation compression of cooked animations, the gameplay state tree. Plugins the .uproject enables stay enabled (the character templates list ControlRig and FullBodyIK there); content that uses a plugin left out here needs it enabled (unreal-trim skill, code, plugin check 3)",
+	"EnablePlugins": [ "EnhancedInput", "ACLPlugin", "GameplayStateTree" ],
+	"bDisabledPluginsOverrideDependencies": true,
+	"bExcludeEngineTestModules": true,
+	"bCompileCEF3": false,
+	"bWithServerCode": false,
+	"bCompileChaosVisualDebuggerSupport": false,
+	"bCompileRewindDebuggerSupport": false,
+	"bWithPerfCounters": false,
+	"bCompileAsioSSLSupport": false,
+	"bCompileIoStoreOnDemand": false,
+	"bEnableTraceSecureConnection": false,
+	"Shipping": {
+		"bUseAdaptiveUnityBuild": false,
+		"bUseGameplayDebugger": false,
+		"GlobalDefinitions": [ "UE_WITH_CVAR_HELP_TEXT=0" ]
+	}
+}

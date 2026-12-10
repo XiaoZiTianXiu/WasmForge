@@ -1,0 +1,441 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+VirtualShadowMapProjectionPCSS.ush:
+  An implementation of stochastic percentage-closer soft shadows, 
+  optimized for VSM.
+=============================================================================*/
+
+#pragma once
+
+// Mirrors FVirtualShadowMapPCSSParameters in VirtualShadowMapProjection.cpp.
+struct FVirtualShadowMapPCSSParameters
+{
+	float Sharpening;
+	float LitEdgePull;
+	float Bias;
+	float MinRadiusTexels;
+	float MaxRadiusTexels;
+	float RadiusScale;
+	uint  SampleCount;
+	float BlockerConeBias;
+};
+
+float4 R4Sequence( uint Index )
+{
+	float4 R4_OneMinusA = float4(
+		0.143325116145497, // 1 - (1/phi)^1
+		0.266108143372874, // 1 - (1/phi)^2
+		0.371293278962191, // 1 - (1/phi)^3
+		0.461402742776390  // 1 - (1/phi)^4
+	);
+    return frac( R4_OneMinusA * Index );
+}
+
+// Approximate uniform sample of the unit disk (radius 1, centered at origin).
+// This uses limited rejection sampling on the R4 sequence. The result is only
+// approximately in the disk (~95% hit rate), which is good enough here 
+// for shadowmap sampling, and quite a bit faster.
+float2 R4DiskSample( uint Index )
+{
+    float4 V = R4Sequence( Index );
+
+    float2 First  = 2.0 * V.xy - 1.0;
+    float2 Second = 2.0 * V.zw - 1.0;
+
+    return ( dot( First, First ) <= 1.0 ) ? First : Second;
+}
+
+// Reads a single depth texel directly from an already-resolved page, with no page-table walk.
+// Out-of-page samples are clamped onto the page's nearest edge texel.
+float SampleResolvedPageDepth(FVSMSampleMetadata Page, float2 SampleUV)
+{
+	checkSlow(Page.bValid);
+
+	const float  LevelScale = float(1u << uint(Page.LevelOffset));
+	const float2 ClipmapUV  = SampleUV * rcp(LevelScale) + Page.LevelTransform.Bias.xy;
+
+	// Clamping in float texel space also keeps the uint conversion below non-negative.
+	const float2 PageMinTexel = float2(Page.VirtualPageAddress * VSM_PAGE_SIZE);
+	const float2 TexelPosition = clamp(
+		ClipmapUV * float(CalcLevelDimsTexels(0)), 
+		PageMinTexel, 
+		PageMinTexel + float(VSM_PAGE_SIZE - 1u));
+	const uint2 PhysicalAddress = (Page.PhysicalPage.PhysicalAddress * VSM_PAGE_SIZE) + (uint2(TexelPosition) & VSM_PAGE_SIZE_MASK);
+	const float StoredDepth = asfloat(VirtualShadowMap.PhysicalPagePool.Load(int4(PhysicalAddress, 0, 0)));
+
+	return (StoredDepth - Page.LevelTransform.Bias.z) * LevelScale;
+}
+
+float TaperPCSSKernelRadius(float Radius, float MaxRadius)
+{
+	const float ClampedRadius = min(Radius, 2.0f * MaxRadius);
+	return MaxRadius > 0.0f ? ClampedRadius * (1.0f - ClampedRadius * rcp(4.0f * MaxRadius)) : Radius;
+}
+
+FVirtualShadowMapSampleResult TracePCSSDirectional(
+	int VirtualShadowMapId,
+	FLightShaderParameters Light,
+	uint2 PixelPos,
+	const float SceneDepth,
+	float3 TranslatedWorldPosition,
+	float RayStartOffset,
+	float3 WorldNormal,
+	FVirtualShadowMapPCSSParameters Parameters)
+{
+	FVirtualShadowMapHandle BaseHandle = FVirtualShadowMapHandle::MakeFromIdDirectional(VirtualShadowMapId);
+
+	FVirtualShadowMapSampleResult Result = InitVirtualShadowMapSampleResult();
+	Result.bValid = true;
+	Result.ShadowFactor = 1.0f;
+
+	FVirtualShadowMapProjectionShaderData BaseProjectionData = GetVirtualShadowMapProjectionData(BaseHandle);
+	const float DistToBaseClipmap = CalcDistanceToClipmapOriginSquared(BaseProjectionData, TranslatedWorldPosition);
+	const float ClipmapLevelFloat = CalcBiasedAbsoluteClipmapLevelForSampling(BaseProjectionData, DistToBaseClipmap, SceneDepth);
+	int ClipmapIndex = max(0, int(floor(ClipmapLevelFloat)) - BaseProjectionData.ClipmapLevel);
+	if (ClipmapIndex >= BaseProjectionData.ClipmapLevelCountRemaining)
+	{
+		return Result;
+	}
+
+	const bool bClipmapUniform = WaveActiveAllTrue(WaveReadLaneFirst(ClipmapIndex) == ClipmapIndex);
+
+	const FVirtualShadowMapHandle ClipmapHandle = BaseHandle.MakeOffset(ClipmapIndex);
+	FVirtualShadowMapProjectionShaderData ProjectionData = GetVirtualShadowMapProjectionData(ClipmapHandle);
+	const float3 ViewToShadow = DFFastLocalSubtractDemote(ProjectionData.PreViewTranslation, PrimaryView.PreViewTranslation);
+	const float4 ShadowUVz = mul(float4(TranslatedWorldPosition + ViewToShadow, 1.0f), ProjectionData.TranslatedWorldToShadowUVMatrix);
+
+	const float ShadowWorldToClipXY    = ProjectionData.ShadowViewToClipMatrix._11;
+	const float ShadowWorldToDepth     = ProjectionData.ShadowViewToClipMatrix._33;
+
+	const float RayStartBias           = -RayStartOffset * ShadowWorldToDepth;
+	const float BiasedReceiverDepth    = ShadowUVz.z + RayStartBias;
+	const float MaxPenumbraWorld       = Light.SourceRadius * max(Parameters.RadiusScale, 0.0f);
+	const float WorldToUVScale         = abs(ShadowWorldToClipXY) * 0.5f;
+	const float KernelRadiusUV         = MaxPenumbraWorld * WorldToUVScale;
+	const float EffectiveReceiverDepth = BiasedReceiverDepth + max(Parameters.Bias, 0.0f) * KernelRadiusUV;
+	const float UVScale                = abs(ShadowWorldToClipXY / ShadowWorldToDepth) * 0.5f;
+	const uint  TotalSamples           = Parameters.SampleCount;
+	const uint  PixelSeed              = PixelPos.x * 73856093u ^ PixelPos.y * 19349663u ^ View.StateFrameIndex * 83492791u;
+
+	// Limiting the texel radius of the kernel avoids large penumbra, which avoids noise due to sampling or bias issues.
+	// Since the texel density doubles on each finer clipmap level, we blend the max texel radius to avoid sharp edges on clipmap bounds.
+	// 2N texels at the end of a level equal N texels at the start of the next.
+	const float LevelTexelScale   = exp2(saturate(ClipmapLevelFloat - float(ProjectionData.ClipmapLevel)));
+	const float MaxKernelRadiusUV = max(Parameters.MaxRadiusTexels, 0.0f) * LevelTexelScale / float(CalcLevelDimsTexels(0));
+	const float SearchRadiusUV    = TaperPCSSKernelRadius(KernelRadiusUV, MaxKernelRadiusUV);
+
+	float ScaledKernelRadius = 0.0f;
+	FVSMSampleMetadata MyCandidate = MakeInvalidSampleMetadata();
+	float4 MyCandidatePageL0UVRect = (float4)0;  // Page (min,max) in Level-0 UV space
+
+	bool bWavePartiallyBlocked = false;
+
+	// 1. Perform contact hardening by searching for blockers and adjusting kernel size based on blocker distance
+	const bool bVariableKernelSize = true;
+	if (bVariableKernelSize)
+	{
+		// Each lane takes a search sample at a random disc position.
+		// Wave-average of blocker depths determines the wave-uniform ScaledKernelRadius.
+
+		float ThisThreadBlockerDepth = 0.0f;
+		float ThisThreadOccluderDist = 0.0f;
+		bool bThisThreadOccluded = false;
+		bool bThisThreadPartiallyBlocked = false;
+		
+		// If we find no blockers in this wavefront, but we do find them in the next one, that can lead to a sharp edge
+		// in the shadow kernel size. Slightly increasing the search radius can help reduce these sharp edges by 
+		// making it easier to find occluded samples, even though it technically results in false blocker occlusions.
+		const float BlockerSearchRadiusExpansionFactor = 1.20;
+
+		const float2 SearchDisk = R4DiskSample(PixelSeed & 0xFFFF);
+		const float2 SearchUV = ShadowUVz.xy + SearchDisk * SearchRadiusUV * BlockerSearchRadiusExpansionFactor;
+		const FVirtualShadowMapSample Sample = SampleVirtualShadowMapClipmap(ClipmapHandle, SearchUV, MyCandidate);
+		if (Sample.bValid)
+		{
+#if VISUALIZE_OUTPUT
+			Result.ClipmapOrMipLevel    = GetVirtualShadowMapProjectionData(Sample.VirtualShadowMapHandle).ClipmapLevel;
+#endif
+			Result.VirtualTexelAddress  = Sample.VirtualTexelAddress;
+			Result.PhysicalTexelAddress = Sample.PhysicalTexelAddress;
+		}
+
+		// As the penumbra/kernel size grows, we pull in samples that are further away from the center sample.
+		// Because these samples are further away, the mismatch between SceneDepth and the sample depth likely grows, creating shadow acne
+		// Instead of increasing global bias, we can add bias based on the sample distance from the center, i.e. a cone shaped bias.
+		// We do this for blocker samples only. If we miss blockers due to this bias, we assume the kernel is small, i.e. blocker is close to receiver.
+		const float SearchRadiusTaper = KernelRadiusUV > 0.0f ? SearchRadiusUV / KernelRadiusUV : 1.0f;
+		const float BlockerConeDepthScale = max(Parameters.BlockerConeBias, 0.0f) * abs(ShadowWorldToDepth)
+			* max(Parameters.RadiusScale, 0.0f) * BlockerSearchRadiusExpansionFactor * SearchRadiusTaper;
+		const float SearchBlockerDepth = EffectiveReceiverDepth + BlockerConeDepthScale * length(SearchDisk);
+		
+
+		// Set when a sample would shadow the receiver in the filter, even if the blocker search bias rejects it.
+		bool bThisThreadNearHit = false;
+
+		uint  BlockerHits     = 0u;
+		float BlockerDepthSum = 0.0f;
+		if (Sample.bValid && Sample.Depth > EffectiveReceiverDepth)
+		{
+			bThisThreadNearHit = true;
+			if (Sample.Depth > SearchBlockerDepth)
+			{
+				BlockerHits     = 1u;
+				BlockerDepthSum = Sample.Depth;
+			}
+		}
+
+		if (Sample.bValid)
+		{
+			const float  LvlScale = float(1u << MyCandidate.LevelOffset);
+			const float  InvDimPg = 1.0f / float(VSM_LEVEL0_DIM_PAGES_XY);
+			const float2 PgMin    = float2(MyCandidate.VirtualPageAddress) * InvDimPg;
+			float2 PageMinL0UV = (PgMin            - MyCandidate.LevelTransform.Bias.xy) * LvlScale;
+			float2 PageMaxL0UV = (PgMin + InvDimPg - MyCandidate.LevelTransform.Bias.xy) * LvlScale;
+			MyCandidatePageL0UVRect = float4(PageMinL0UV, PageMaxL0UV);
+		}
+
+		uint NumValidBlockerSamples = Sample.bValid;
+
+		// Reuse the page from the primary blocker sample to read additional bonus samples without paying for another pagetable walk.
+		const uint NumSamplesPerBlockerSample = 8;
+		uint NumBlockerSamples = max(1, TotalSamples / NumSamplesPerBlockerSample);
+		if (MyCandidate.bValid)
+		{
+			Result.RayCount += NumBlockerSamples;
+
+			for (uint Index = 1u; Index < NumBlockerSamples; Index++)
+			{
+				const float2 BonusDisk = R4DiskSample((PixelSeed & 0xFFFF) + TotalSamples + Index);
+				const float2 BonusUV   = ShadowUVz.xy + BonusDisk * SearchRadiusUV * BlockerSearchRadiusExpansionFactor;
+				const float BonusDepth = SampleResolvedPageDepth(MyCandidate, BonusUV);
+				NumValidBlockerSamples++;
+				if (BonusDepth > EffectiveReceiverDepth)
+				{
+					bThisThreadNearHit = true;
+					if (BonusDepth > EffectiveReceiverDepth + BlockerConeDepthScale * length(BonusDisk))
+					{
+						BlockerHits++;
+						BlockerDepthSum += BonusDepth;
+					}
+				}
+			}
+		}
+
+		bThisThreadPartiallyBlocked = BlockerHits != 0 && BlockerHits != NumBlockerSamples;
+		if (BlockerHits > 0u)
+		{
+			bThisThreadOccluded     = true;
+			ThisThreadBlockerDepth = BlockerDepthSum / float(BlockerHits);
+			ThisThreadOccluderDist = ComputeOccluderDistanceOrtho(ProjectionData.ShadowViewToClipMatrix, ThisThreadBlockerDepth, BiasedReceiverDepth);
+		}
+
+		if (TotalSamples == 1)
+		{
+			Result.ShadowFactor = !bThisThreadOccluded;
+			if (bThisThreadOccluded)
+			{
+				Result.OccluderDistance = ThisThreadOccluderDist;
+			}
+			return Result;
+		}
+
+		// Calculate the wave-average occluder->receiver distance
+		const float SumOccluderDist = WaveActiveSum(ThisThreadOccluderDist);
+		const uint  SumOccluded     = WaveActiveCountBits(bThisThreadOccluded);
+
+		const bool bAggressiveEarlyExit = false;
+		if (bAggressiveEarlyExit)
+		{
+			bWavePartiallyBlocked = WaveActiveAnyTrue(bThisThreadPartiallyBlocked);
+		}
+		else
+		{
+			// With a single blocker sample per lane, bThisThreadPartiallyBlocked is always false. The blocker samples of the wave
+			// together still detect a penumbra when some lanes found a blocker and others didn't.
+			const uint NumValidBlockerLanes = WaveActiveCountBits(NumValidBlockerSamples > 0u);
+			bWavePartiallyBlocked = WaveActiveAnyTrue(bThisThreadPartiallyBlocked)
+				|| (SumOccluded > 0u && SumOccluded < NumValidBlockerLanes);
+		}
+
+		if (SumOccluded > 0u)
+		{
+			const float AvgOccluderDist = SumOccluderDist / float(SumOccluded);
+			if (AvgOccluderDist > 1e-10f)
+			{
+				ScaledKernelRadius = Light.SourceRadius * AvgOccluderDist * WorldToUVScale;
+				ScaledKernelRadius = max(ScaledKernelRadius, float(KernelRadiusUV) * 0.01f);
+				ScaledKernelRadius = min(ScaledKernelRadius, float(KernelRadiusUV));
+			}
+		}
+
+		// Avoid early exit if we found blockers that are close to the receiver, even if we filtered those out.
+		const bool bWaveNearHit = WaveActiveAnyTrue(bThisThreadNearHit);
+
+		if (!bWavePartiallyBlocked && SumOccluded == 0 && !bWaveNearHit)
+		{
+			Result.ShadowFactor = 1.0f;
+			return Result;
+		}
+	}
+	else
+	{
+		ScaledKernelRadius = Light.SourceRadius * UVScale;
+		ScaledKernelRadius = max(ScaledKernelRadius, float(KernelRadiusUV) * 0.01f);
+		ScaledKernelRadius = min(ScaledKernelRadius, float(KernelRadiusUV));
+
+		const float2 LookupUV = WaveReadLaneFirst(ShadowUVz.xy);
+		SampleVirtualShadowMapClipmap(ClipmapHandle, LookupUV, MyCandidate);
+		Result.RayCount++;
+	}
+
+	// Set a floor on the kernel radius, in shadowmap texels to avoid aliasing 
+	// caused by shadowmap resolution and kernel radius instability.
+	const float MinRadiusUV = max(Parameters.MinRadiusTexels, 0.0f) / float(CalcLevelDimsTexels(0));
+	ScaledKernelRadius = TaperPCSSKernelRadius(ScaledKernelRadius, MaxKernelRadiusUV);
+	ScaledKernelRadius = max(ScaledKernelRadius, MinRadiusUV);
+
+	// 2. Check if every lane's kernel fits inside one physical page.
+	//    If so, we can use SharedPage for sampling and avoid pagetable walk overhead.
+
+	FVSMSampleMetadata SharedPage = WaveReadLaneFirstStruct(MyCandidate);
+	float4 SharedPageL0UVRect = WaveReadLaneFirst(MyCandidatePageL0UVRect); // Rect of the page in level-0 UV space
+
+	// Take the page from the first lane, and check if the kernel bbox of the current lane fits inside of it.
+	const bool bThisLaneFits =
+		   (ShadowUVz.x - ScaledKernelRadius) >= SharedPageL0UVRect.x && (ShadowUVz.x + ScaledKernelRadius) <= SharedPageL0UVRect.z
+		&& (ShadowUVz.y - ScaledKernelRadius) >= SharedPageL0UVRect.y && (ShadowUVz.y + ScaledKernelRadius) <= SharedPageL0UVRect.w;
+
+	// bClipmapUniform indicates that all lanes attempted to sample the same clipmap level.
+	// But, search samples can fall back to a coarser level when their page is unmapped, 
+	// so the level actually sampled from must also be uniform across the wave.
+	const bool bThisLaneSampledMatchingClipmapLevel = !MyCandidate.bValid || MyCandidate.LevelOffset == SharedPage.LevelOffset;
+
+	const bool bSinglePage = 
+		bClipmapUniform
+		&& (SharedPage.bValid != 0u)
+		&& WaveActiveAllTrue(bThisLaneFits && bThisLaneSampledMatchingClipmapLevel);
+
+	// 3. Actual sampling
+	float ShadowSum = 0.0f;
+	float AvgHitDist = 0.0f;
+	uint OccludedCount = 0u;
+	uint EffectiveSamples = 0u;
+
+	BRANCH
+	if (bSinglePage)
+	{
+		const float  LevelScale = float(1u << uint(SharedPage.LevelOffset));
+		const float  RcpLevelScale = rcp(LevelScale);
+		const uint2  MinVirtualAddress = SharedPage.VirtualPageAddress * VSM_PAGE_SIZE;
+		const uint2  MaxVirtualAddress = MinVirtualAddress + (VSM_PAGE_SIZE - 1u);
+
+		for (uint SampleIndex = 0u; SampleIndex < TotalSamples; SampleIndex++)
+		{
+			EffectiveSamples = SampleIndex+1;
+
+			const float2 Disk = R4DiskSample((PixelSeed & 0xFFFF) + SampleIndex);
+
+			const float2 SampleUV = ShadowUVz.xy + Disk * ScaledKernelRadius;
+
+			const float2 ClipBias = SharedPage.LevelTransform.Bias.xy;
+			const float2 ClipmapUV = SampleUV * RcpLevelScale + ClipBias;
+			const uint2 RawVirtualAddress = uint2(ClipmapUV * float(CalcLevelDimsTexels(0)));
+			const uint2 VirtualAddress = clamp(RawVirtualAddress, MinVirtualAddress, MaxVirtualAddress);
+			const uint2 PhysicalAddress = (SharedPage.PhysicalPage.PhysicalAddress * VSM_PAGE_SIZE) + (VirtualAddress & VSM_PAGE_SIZE_MASK);
+			const float Raw = asfloat(VirtualShadowMap.PhysicalPagePool.Load(int4(PhysicalAddress.x, PhysicalAddress.y, 0, 0)));
+
+			const float Depth              = (Raw - SharedPage.LevelTransform.Bias.z) * LevelScale;
+			const float DepthAboveReceiver = Depth - EffectiveReceiverDepth;
+			const bool  bOccluded          = DepthAboveReceiver > 0.0f;
+
+			ShadowSum += bOccluded ? 0.0f : 1.0f;
+			if (bOccluded)
+			{
+				AvgHitDist += DepthAboveReceiver;
+				OccludedCount++;
+			}
+
+			// If all samples come back shadowed/non-shadowed, take a guess and early-exit.
+			if (!bWavePartiallyBlocked && WaveActiveAllTrue(OccludedCount == 0))
+			{
+				break;
+			}
+			if (!bWavePartiallyBlocked && SampleIndex == 0 && WaveActiveAllTrue(bOccluded))
+			{
+				break;
+			}
+		}
+	}
+	else
+	{
+		// Non-uniform samples require a pagetable lookup for each sample.
+		// This is expensive, so we gather less samples.
+		const uint NumNonUniformSamples = TotalSamples / 2;
+
+		for (uint SampleIndex = 0u; SampleIndex < NumNonUniformSamples; SampleIndex++)
+		{
+			EffectiveSamples = SampleIndex+1;
+
+			const float2 Disk = R4DiskSample((PixelSeed & 0xFFFF) + SampleIndex);
+
+			const float2 SampleUV = ShadowUVz.xy + Disk * ScaledKernelRadius;
+
+			const FVirtualShadowMapSample Sample = SampleVirtualShadowMapClipmap(ClipmapHandle, SampleUV);
+			const float DepthAboveReceiver = Sample.Depth - EffectiveReceiverDepth;
+			const bool  bOccluded          = Sample.bValid && DepthAboveReceiver > 0.0f;
+
+			ShadowSum += bOccluded ? 0.0f : 1.0f;
+			if (bOccluded)
+			{
+				AvgHitDist += DepthAboveReceiver;
+				OccludedCount++;
+			}
+
+			if (!bWavePartiallyBlocked && WaveActiveAllTrue(OccludedCount == 0))
+			{
+				break;
+			}
+			if (!bWavePartiallyBlocked && SampleIndex == 0 && WaveActiveAllTrue(bOccluded))
+			{
+				break;
+			}
+		}
+	}
+
+	// 4. Post-process and output
+	float RawShadow = ShadowSum / float(EffectiveSamples);
+
+	const float MeanHitDist = OccludedCount > 0u ? AvgHitDist / float(OccludedCount) : 0.0f;
+
+	if (OccludedCount > 0u)
+	{
+		Result.OccluderDistance = ComputeOccluderDistanceOrtho(
+			ProjectionData.ShadowViewToClipMatrix,
+			EffectiveReceiverDepth + MeanHitDist,   // mean occluder depth (reference-level clip depth)
+			BiasedReceiverDepth);
+	}
+
+	// The nearly-lit edge of a penumbra can appear noisy due to sampling having only few hits.
+	// We hide this by simply 'pulling' nearly-lit values into lit.
+	if (Parameters.LitEdgePull > 0.0f)
+	{
+		const float WaveAvgShadow = WaveActiveSum(RawShadow) / float(WaveActiveCountBits(true)); // detect penumbra region
+		RawShadow = lerp(RawShadow, 1.0f, saturate(Parameters.LitEdgePull * WaveAvgShadow * RawShadow));
+	}
+
+	// Apply sharpening
+	// Sharpen more when the receiver is closer to the occluder
+	{
+		float SharpeningRangeClip = float(KernelRadiusUV) / max(0.0001, Light.SourceRadius * UVScale);
+		const float SharpenIntensity = 1.0 - saturate(MeanHitDist / max(0.0001, SharpeningRangeClip * Parameters.Sharpening));
+		const float Binary = (RawShadow > 0.5f) ? 1.0f : 0.0f;
+		RawShadow = lerp(RawShadow, Binary, SharpenIntensity);
+	}
+
+	Result.ShadowFactor = RawShadow;
+	Result.RayCount += EffectiveSamples;
+
+	return Result;
+}

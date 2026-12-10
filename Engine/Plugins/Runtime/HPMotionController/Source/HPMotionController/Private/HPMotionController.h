@@ -1,0 +1,34 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "IOpenXRExtensionPlugin.h"
+#include "Modules/ModuleInterface.h"
+
+class FHPMotionControllerModule :
+	public IModuleInterface,
+	public IOpenXRExtensionPlugin
+{
+public:
+	FHPMotionControllerModule() { }
+
+	virtual void StartupModule() override;
+	virtual void ShutdownModule() override;
+
+	virtual FString GetDisplayName() override
+	{
+		return FString(TEXT("HP Motion Controller"));
+	}
+
+	bool GetRequiredExtensions(TArray<const ANSICHAR*>& OutExtensions) override;
+	void PostCreateInstance(XrInstance InInstance) override;
+	bool GetInteractionProfiles(XrInstance InInstance, TArray<FString>& OutKeyPrefixes, TArray<XrPath>& OutPaths, TArray<bool>& OutHasHaptics) override;
+	bool GetControllerModel(XrInstance InInstance, XrPath InInteractionProfile, XrPath InDevicePath, FSoftObjectPath& OutPath) override;
+	void GetControllerModelsForCooking(TArray<FSoftObjectPath>& OutPaths) override;
+
+private:
+	XrPath InteractionProfile;
+	TMap<XrPath, FSoftObjectPath> ControllerModels;
+};
+

@@ -1,0 +1,45 @@
+{
+	"FileVersion": 3,
+	"FriendlyName": "Unreal Canvas Spatial Annotations",
+	"Description": "Self-contained 3D spatial annotation placement, the scene/GBuffer capture core (UnrealCanvasAnnotationsCapture module), rendering hooks, and MCP tools. Usable standalone — no UnrealCanvasBridge dependency; UnrealCanvasBridge is just another consumer of the capture module.",
+	"Category": "Epic Internal",
+	"CreatedBy": "Epic Games, Inc.",
+	"CanContainContent": true,
+	"IsExperimentalVersion": true,
+	"NoRedist": true,
+	"Hidden": true,
+	"Modules": [
+		{
+			"Name": "UnrealCanvasAnnotationsCapture",
+			"Type": "Editor",
+			"LoadingPhase": "PostConfigInit"
+		},
+		{
+			"Name": "UnrealCanvasAnnotations",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "UnrealCanvasAnnotationsEditor",
+			"Type": "Editor",
+			"LoadingPhase": "PostConfigInit"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ModelContextProtocol",
+			"Enabled": true
+		},
+		{
+			"Name": "ToolsetRegistry",
+			"Enabled": true
+		},
+		{
+			"Name": "Doodle",
+			"Enabled": true,
+			"TargetAllowList": [
+				"Editor"
+			]
+		}
+	]
+}

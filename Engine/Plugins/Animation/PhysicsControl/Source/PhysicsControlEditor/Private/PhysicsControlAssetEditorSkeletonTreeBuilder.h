@@ -1,0 +1,35 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "SkeletonTreeBuilder.h"
+
+class UPhysicsAsset;
+
+class FPhysicsControlAssetEditorSkeletonTreeBuilder : public FSkeletonTreeBuilder
+{
+public:
+	FPhysicsControlAssetEditorSkeletonTreeBuilder(
+		UPhysicsAsset*                  InPhysicsAsset, 
+		const FSkeletonTreeBuilderArgs& InSkeletonTreeBuilderArgs = FSkeletonTreeBuilderArgs(true, false, true, false));
+
+	/** ISkeletonTreeBuilder interface */
+	virtual void Build(FSkeletonTreeBuilderOutput& Output) override;
+	virtual ESkeletonTreeFilterResult FilterItem(const FSkeletonTreeFilterArgs& InArgs, const TSharedPtr<class ISkeletonTreeItem>& InItem) override;
+
+	/** Flags used for filtering */
+	bool bShowBodies;
+	bool bShowKinematicBodies;
+	bool bShowSimulatedBodies;
+	bool bShowPrimitives;
+
+private:
+	/** Add bodies & their shapes to the tree */
+	void AddBodies(FSkeletonTreeBuilderOutput& Output);
+
+private:
+	/** The physics asset we use to populate the tree */
+	UPhysicsAsset* PhysicsAsset;
+};

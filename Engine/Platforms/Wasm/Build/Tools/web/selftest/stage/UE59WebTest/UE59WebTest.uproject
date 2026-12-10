@@ -1,0 +1,4 @@
+{
+	"FileVersion": 3,
+	"Description": "harness self-test stand-in: webrun.py reads the project name from this folder"
+}

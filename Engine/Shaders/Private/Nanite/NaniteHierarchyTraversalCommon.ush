@@ -1,0 +1,68 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "/Engine/Shared/NaniteDefinitions.h"
+#include "/Engine/Private/WaveOpUtil.ush"
+
+uint NodeCullAdaptiveFanoutGroupBudget;
+
+uint LoadArg(ByteAddressBuffer Args, uint Index)								{ return Args.Load(Index << 2); }
+void StoreArg(RWByteAddressBuffer Args, uint Index, uint Value)					{ Args.Store(Index << 2, Value); }
+void InterlockedMaxArg(RWByteAddressBuffer Args, uint Index, uint Value)		{ Args.InterlockedMax(Index << 2, Value); }
+
+void InitNodeCullArgRecord(RWByteAddressBuffer Args, uint RecordIndex, uint NumGroups, uint NumNodes)
+{
+	const uint Offset = RecordIndex * NANITE_NODE_CULLING_ARG_COUNT;
+	Args.Store4(Offset << 2u, uint4(NumGroups, 1u, 1u, NumNodes));
+	StoreArg(Args, Offset + 4u, 0u);	// LevelStartIndex
+}
+
+struct FNodeCullSplit
+{
+	uint BaseDepth;			// Floor descent depth for this dispatch
+	uint UpgradedGroups;	// Leading groups (GroupID < this) run one level deeper, at BaseDepth + 1
+};
+
+#if NANITE_NODE_CULLING_GROUP_SIZE != 64 || NANITE_MAX_BVH_NODE_FANOUT != 4 || NANITE_NODE_MAX_LEVELS_PER_DISPATCH != 3
+	#error "Update node-cull group/split formulas for the new traversal dimensions."
+#endif
+
+uint GetNodeCullGroupCount(uint NodeCount)
+{
+	// Target the budget, between one-level (16 roots/group) and three-level (1 root/group) limits.
+	return clamp(NodeCullAdaptiveFanoutGroupBudget, (NodeCount + 15u) >> 4u, NodeCount);
+}
+
+FNodeCullSplit GetNodeCullSplit(uint NodeCount)
+{
+	FNodeCullSplit Split;
+
+	const uint Budget = min(NodeCullAdaptiveFanoutGroupBudget, NodeCount);
+	const uint Depth2Capacity = Budget * 4u;
+	if (NodeCount <= Depth2Capacity)
+	{
+		Split.BaseDepth = 2u;
+		// Each upgraded group trades three root slots for a deeper descent.
+		Split.UpgradedGroups = (Depth2Capacity - NodeCount) / 3u;
+	}
+	else
+	{
+		Split.BaseDepth = 1u;
+		// At base depth 1, each upgrade trades twelve root slots.
+		const uint Capacity = Budget * 16u;
+		Split.UpgradedGroups = (Capacity - min(NodeCount, Capacity)) / 12u;
+	}
+	return Split;
+}
+
+void UpdateNodeCullArgs(RWByteAddressBuffer Args, uint ClassIndex, uint Level, uint NodeCount)
+{
+	if (WaveIsFirstLane())
+	{
+		const uint Offset = NANITE_NODE_CULLING_ARG_OFFSET(ClassIndex, Level);
+		InterlockedMaxArg(Args, Offset + 3u, NodeCount);
+		InterlockedMaxArg(Args, Offset, GetNodeCullGroupCount(NodeCount));
+	}
+}

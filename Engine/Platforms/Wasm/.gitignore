@@ -1,0 +1,3 @@
+# Build outputs of the Wasm platform extension
+Binaries/
+Intermediate/

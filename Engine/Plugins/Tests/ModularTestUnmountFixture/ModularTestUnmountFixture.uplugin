@@ -1,0 +1,18 @@
+{
+	"FileVersion": 3,
+	"FriendlyName": "Modular Test Unmount Fixture",
+	"Description": "Inert fixture the framework self-tests mount and unmount. Not a test companion; contains no tests.",
+	"Category": "Testing",
+	"CanContainContent": true,
+	"EnabledByDefault": false,
+	"ExplicitlyLoaded": true,
+	"TestPlugin": true,
+	"Modules": [
+		{
+			"Name": "ModularTestUnmountFixture",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"TargetConfigurationDenyList": [ "Shipping" ]
+		}
+	]
+}

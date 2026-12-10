@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>ROBOMERGE - Backout</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+<link rel="stylesheet" href="/css/table.css">
+
+<script src="/js/dark-mode.js"></script>
+<script src="/js/jquery-3.4.1.min.js"></script>
+<script src="/js/bootstrap.bundle.min.js"></script>
+<script src="/js/ui-helpers.js"></script>
+<script src="/js/boilerplate.js"></script>
+<script src="/js/backout.js"></script>
+<script language="javascript">
+    $(function() { backoutVerify() });
+</script>
+</head>
+<body data-backout-cl="{{cl}}" data-backout-server="{{serverId}}">
+
+<div style="margin-bottom: 1.5em;">
+    <h2 class="centered-text" style="text-align:center; margin-bottom: .25em;">
+        Backout Changelist <span id="headerCl"></span>
+        <a href="#whatsthis" data-toggle="collapse" title="What is a backout?" style="font-size: 0.8em;"><i class="fas fa-info-circle"></i></a>
+    </h2>
+    <p class="centered-text" style="text-align:center; color:#888; margin-bottom:0;"><span id="summaryLine"></span></p>
+    <div id="whatsthis" class="collapse">
+        <div class="card card-single border-info centered-text" style="margin: .75em auto 0 auto;">
+            <div class="card-header">What's a Backout?</div>
+            <div class="card-body centered-text">
+                <p>Robomerge creates a new changelist that reverses the selected changelist and submits it on the same stream, attributed to the original author. The backout then merges forward like any other change.</p>
+                <p style="margin-bottom:0;">If the selected changelist is not where the change was originally submitted, Robomerge finds the original and recommends you backout that one instead.</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Verifying -->
+<div id="loadingDiv" class="card card-single border-dark loading-box">
+    <div class="text-center card-body">
+        <h1 id="loadingText" class="align-self-center">Verifying backout request...</h1>
+        <img id="loadingimg" class="mx-auto d-block" style="width:128px;" src="/img/robo-r-rotating.gif">
+    </div>
+</div>
+
+<!-- Verification results -->
+<div class="text" id="afterVerification" style="display:none;">
+
+    <!-- Redirect recommendation (not the original submit) -->
+    <div id="redirectCard" class="card card-single border-warning centered-text initiallyHidden" style="margin-bottom: 1em;">
+        <div class="card-header bg-warning text-white">
+            <span><i class="fas fa-exclamation-triangle"></i></span>
+            Not the original submit
+        </div>
+        <div class="card-body centered-text">
+            <p id="redirectMessage"></p>
+            <div style="text-align:center;">
+                <button id="redirectButton" class="btn btn-lg btn-warning">Backout the original instead</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Hard blocks -->
+    <div id="blockCard" class="card card-single border-danger centered-text initiallyHidden" style="margin-bottom: 1em;">
+        <div class="card-header bg-danger text-white">
+            <span><i class="fas fa-exclamation-circle"></i></span>
+            This changelist is not eligible for backout
+        </div>
+        <div class="card-body centered-text">
+            <ul id="blockList" class="text-left" style="margin-bottom:0;"></ul>
+        </div>
+    </div>
+
+    <!-- Warnings -->
+    <div id="warnCard" class="card card-single border-warning centered-text initiallyHidden" style="margin-bottom: 1em;">
+        <div class="card-header bg-warning text-white">
+            <span><i class="fas fa-exclamation-triangle"></i></span>
+            Please review before proceeding
+        </div>
+        <div class="card-body centered-text">
+            <ul id="warnList" class="text-left" style="margin-bottom:0;"></ul>
+        </div>
+    </div>
+
+    <!-- Informational -->
+    <div id="infoCard" class="card card-single border-info centered-text initiallyHidden" style="margin-bottom: 1em;">
+        <div class="card-header bg-info text-white">
+            <span><i class="fas fa-info-circle"></i></span>
+            For your information
+        </div>
+        <div class="card-body centered-text">
+            <ul id="infoList" class="text-left" style="margin-bottom:0;"></ul>
+        </div>
+    </div>
+
+    <div id="formButtons" style="text-align:center; margin-top: 1.5em;">
+        <p id="confirmPrompt" class="centered-text" style="margin-bottom: 1em;"></p>
+        <button id="confirmButton" class="btn btn-lg btn-danger">Confirm backout</button>
+    </div>
+</div>
+
+<!-- After execution -->
+<div class="centered-text" id="afterBackout" style="display:none; margin-top: 1.5em;">
+    <h2 id="afterBackoutText" style="text-align:center; margin-bottom: .5em;"></h2>
+    <p id="afterBackoutDetail" class="text-center"></p>
+</div>
+
+<button id="returnbutton" class="centered-text initiallyHidden btn btn-lg btn-block btn-info" onclick="goHome()" style="margin-top: 2em;">Return to RoboMerge homepage</button>
+
+</body>
+</html>

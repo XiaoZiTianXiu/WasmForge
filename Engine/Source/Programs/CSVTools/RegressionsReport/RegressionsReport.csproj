@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyTitle>RegressionsReport</AssemblyTitle>
+    <Product>RegressionsReport</Product>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Remove="Properties\AssemblyInfo.cs~RF273305d.TMP" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CsvStats\CsvStats.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Drawing.Common" />
+    <PackageReference Include="System.Data.DataSetExtensions" />
+  </ItemGroup>
+</Project>

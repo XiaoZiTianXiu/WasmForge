@@ -1,0 +1,39 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "Live Debug View MCP Tools",
+	"Description": "Serves Live Debug View as debugview_* tools on the engine's Model Context Protocol server, so agents can drive it in editor, PIE and cooked Development builds. NoRedist because the MCP server is.",
+	"Category": "Debug",
+	"CreatedBy": "Epic Games, Inc.",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"NoRedist": true,
+	"Installed": false,
+	"EnabledByDefault": false,
+	"Plugins": [
+		{
+			"Name": "LiveDebugView",
+			"Enabled": true
+		},
+		{
+			"Name": "ModelContextProtocol",
+			"Enabled": true
+		}
+	],
+	"Modules": [
+		{
+			"Name": "LiveDebugViewMcp",
+			"Type": "Runtime",
+			"LoadingPhase": "PostEngineInit",
+			"TargetConfigurationDenyList": [ "Shipping" ],
+			"TargetAllowList": [ "Editor", "Game", "Client", "Server" ],
+			"PlatformAllowList": [ "Win64", "Linux" ]
+		}
+	]
+}

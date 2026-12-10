@@ -1,0 +1,1188 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GPUScene/GPUSceneWriter.ush"
+#include "/Engine/Private/BoneTransform.ush"
+#include "/Engine/Private/Visualization.ush"
+#include "/Engine/Private/Skinning/SkinningDataDecode.ush"
+#include "/Engine/Shared/SkinningDefinitions.h"
+#include "/Engine/Shared/Skinning/AnimSequenceTransformProviderCommon.h"
+
+// Allow register spilling for complex mesh-space permutations.
+#pragma warning(disable:7203)
+
+StructuredBuffer<float4> SequenceTransformBuffer;
+ByteAddressBuffer RetargetingDataBuffer;
+StructuredBuffer<FEvaluateLayerHeader> LayerHeaderBuffer;
+StructuredBuffer<FSamplePoseData> SamplePoseBuffer;
+ByteAddressBuffer BoneMapBuffer;
+FCompressedBoneTransformRWBuffer SkinningTransformBufferUAV;
+
+ByteAddressBuffer BoundsBoneBuffer;
+StructuredBuffer<FBoundsShapeData> BoundsShapeBuffer;
+ByteAddressBuffer BoundsShapeRangeBuffer;
+StructuredBuffer<FBoundsHeaderData> BoundsHeaderDataBuffer;
+StructuredBuffer<FBoundsRequest> BoundsRequestBuffer;
+RWStructuredBuffer<FBoundsResult> BoundsResultBuffer;
+RWStructuredBuffer<FBoundsSequenceData> SequenceBoundsUAV;
+RWStructuredBuffer<FBoundsTrackResult> BoundsTrackResultUAV;
+
+StructuredBuffer<FBoundsSequenceData> BoundsSequenceBuffer;
+StructuredBuffer<FBoundsSequenceReference> BoundsSequenceReferenceBuffer;
+StructuredBuffer<FBoundsTrackResult> BoundsTrackResultBuffer;
+
+uint NumTotalHeaders;
+uint HeaderBaseOffset;
+uint SlotsPerInstance;
+uint NumCompactBones;
+uint NumLayers;
+uint MeshSpaceMask;
+uint LayerModeMask;
+
+uint NumBoundsRequests;
+uint RequestBaseOffset;
+uint ResultBaseOffset;
+uint NumInstancesPerGroup;
+uint NumDenseBonesPerInstance;
+
+uint InstanceSceneDataOffset;
+uint NumInstances;
+uint NumTrackEntries;
+uint PerPoseResultBaseOffset;
+
+groupshared FBoneTransformWithUniformScale SharedTransform[BONES_PER_GROUP];
+groupshared uint SharedBoundsKeys[ASTP_MAX_DYNAMIC_BOUNDS_INSTANCES_PER_GROUP * 6];
+
+// Monotonic float -> uint mapping so integer InterlockedMin/Max order matches float order.
+uint BoundsFloatToOrderedUint(float Value)
+{
+	const uint Bits = asuint(Value);
+	return (Bits & 0x80000000u) != 0u ? ~Bits : (Bits ^ 0x80000000u);
+}
+
+float BoundsOrderedUintToFloat(uint Key)
+{
+	return asfloat((Key & 0x80000000u) != 0u ? (Key ^ 0x80000000u) : ~Key);
+}
+
+// Encoded +/-FLT_MAX, so an untouched group decodes to the same inverted extents the CPU path expects.
+#define BOUNDS_MIN_KEY_INIT 0xFF7FFFFFu
+#define BOUNDS_MAX_KEY_INIT 0x00800000u
+
+#define RETARGET_MODE_ANIMATION 0
+#define RETARGET_MODE_SKELETON 1
+#define RETARGET_MODE_ANIMATION_SCALED 2
+#define RETARGET_MODE_ANIMATION_RELATIVE 3
+#define RETARGET_MODE_ORIENT_AND_SCALE 4
+
+#define INVALID_BONE_INDEX 0xFFFF
+#define INVALID_BOUNDS_TRACK_SLOT 0xFFFFFFFFu
+
+FBoneRetargetingData LoadBoneRetargetingData(ByteAddressBuffer Buffer, uint BaseOffset, uint Index)
+{
+	uint Offset = BaseOffset + Index * (uint)sizeof(FBoneRetargetingData);
+
+	return Buffer.Load<FBoneRetargetingData>(Offset);
+}
+
+FBoneTransformWithUniformScale LoadBoneTransformWithUniformScale(StructuredBuffer<float4> Buffer, uint BaseIndex, uint Index)
+{
+	FBoneTransformWithUniformScale Output;
+
+#if HALF_PRECISION_SEQUENCES
+	float4 Packed = Buffer[BaseIndex + Index];
+	Output.Rotation = FQuat(
+		f16tof32(asuint(Packed.x)),
+		f16tof32(asuint(Packed.x) >> 16),
+		f16tof32(asuint(Packed.y)),
+		f16tof32(asuint(Packed.y) >> 16));
+	Output.Location = float3(
+		f16tof32(asuint(Packed.z)),
+		f16tof32(asuint(Packed.z) >> 16),
+		f16tof32(asuint(Packed.w)));
+	Output.Scale = f16tof32(asuint(Packed.w) >> 16);
+#else
+	const uint Float4Index = BaseIndex + Index * 2;
+	float4 D0 = Buffer[Float4Index];
+	float4 D1 = Buffer[Float4Index + 1];
+	Output.Rotation = FQuat(D0.x, D0.y, D0.z, D0.w);
+	Output.Location = float3(D1.x, D1.y, D1.z);
+	Output.Scale    = D1.w;
+#endif
+
+	return Output;
+}
+
+void StoreBoneTransformWithUniformScale(RWByteAddressBuffer Buffer, uint BaseOffset, uint Index, FBoneTransformWithUniformScale Transform)
+{
+	uint Offset = BaseOffset + Index * (uint)sizeof(FBoneTransformWithUniformScale);
+
+	Buffer.Store4(Offset, asuint(float4(Transform.Rotation)));
+	Buffer.Store4(Offset + 16, asuint(float4(Transform.Location, Transform.Scale.x)));
+}
+
+FBoneTransformWithUniformScale EvaluateAndRetargetBone(
+	uint BoneIndex,
+	uint SequenceTransformBufferOffset,
+	uint RetargetingTransformBufferOffset,
+	uint RetargetingDataBufferOffset,
+	uint KeyIndex0,
+	uint KeyIndex1,
+	float Alpha,
+	uint NumAnimBones)
+{
+	FBoneRetargetingData RetargetingData = LoadBoneRetargetingData(RetargetingDataBuffer, RetargetingDataBufferOffset, BoneIndex);
+
+	const uint RetargetingTransformIndex = BoneIndex * (RetargetingData.bRequiresRefPoseRetarget ? 2 : 1);
+
+	FBoneTransformWithUniformScale RetargetingTransform = LoadBoneTransformWithUniformScale(SequenceTransformBuffer, RetargetingTransformBufferOffset, RetargetingTransformIndex);
+
+	if (RetargetingData.AnimBoneIndex == INVALID_BONE_INDEX || RetargetingData.bLockRootBone)
+	{
+		// The mesh ref pose is stored in the retargeting transform: the anim bone doesn't exist, or the root is locked to it.
+		return RetargetingTransform;
+	}
+
+	const uint KeyIndexA = RetargetingData.AnimBoneIndex + KeyIndex0 * NumAnimBones;
+	const uint KeyIndexB = RetargetingData.AnimBoneIndex + KeyIndex1 * NumAnimBones;
+
+	FBoneTransformWithUniformScale MeshLocalTransformA    = LoadBoneTransformWithUniformScale(SequenceTransformBuffer, SequenceTransformBufferOffset, KeyIndexA);
+	FBoneTransformWithUniformScale MeshLocalTransformB    = LoadBoneTransformWithUniformScale(SequenceTransformBuffer, SequenceTransformBufferOffset, KeyIndexB);
+	FBoneTransformWithUniformScale MeshLocalAnimTransform = BlendBoneTransformsWithUniformScale(MeshLocalTransformA, MeshLocalTransformB, Alpha);
+
+	if (RetargetingData.bRequiresRefPoseRetarget)
+	{
+		FBoneTransformWithUniformScale RefPoseData = LoadBoneTransformWithUniformScale(SequenceTransformBuffer, RetargetingTransformBufferOffset, RetargetingTransformIndex + 1);
+
+		// Unpack Q0 from Rotation
+		FQuat Q0 = FQuat(RefPoseData.Rotation[0], RefPoseData.Rotation[1], RefPoseData.Rotation[2], RefPoseData.Rotation[3]);
+
+		// Unpack Q1 from Location.xyz + Scale.x
+		FQuat Q1 = FQuat(RefPoseData.Location.x, RefPoseData.Location.y, RefPoseData.Location.z, RefPoseData.Scale);
+
+		MeshLocalAnimTransform.Rotation = QuatNormalize(QuatMultiply(QuatMultiply(Q0, MeshLocalAnimTransform.Rotation), Q1));
+
+		if (RetargetingData.RetargetMode != RETARGET_MODE_SKELETON)
+		{
+			MeshLocalAnimTransform.Location = QuatRotateVector(Q0, MeshLocalAnimTransform.Location);
+		}
+	}
+
+	switch (RetargetingData.RetargetMode)
+	{
+		case RETARGET_MODE_ANIMATION:
+			break;
+
+		case RETARGET_MODE_SKELETON:
+			MeshLocalAnimTransform.Location = RetargetingTransform.Location;
+			break;
+
+		case RETARGET_MODE_ANIMATION_RELATIVE:
+			MeshLocalAnimTransform.Rotation = QuatNormalize(QuatMultiply(MeshLocalAnimTransform.Rotation, RetargetingTransform.Rotation));
+			MeshLocalAnimTransform.Location += RetargetingTransform.Location;
+			MeshLocalAnimTransform.Scale *= RetargetingTransform.Scale;
+			break;
+
+		case RETARGET_MODE_ANIMATION_SCALED:
+			MeshLocalAnimTransform.Location *= RetargetingTransform.Scale;
+			break;
+
+		case RETARGET_MODE_ORIENT_AND_SCALE:
+			MeshLocalAnimTransform.Location = QuatRotateVector(RetargetingTransform.Rotation, MeshLocalAnimTransform.Location) * RetargetingTransform.Scale.x;
+			break;
+	}
+
+	return MeshLocalAnimTransform;
+}
+
+// SharedTransform .Scale field packing:
+// Lower 16 bits = FFloat16 value (bone scale or mesh-space Q.w)
+// Upper 16 bits = ParentIndex (for chain walk without BoneMapBuffer reads)
+float PackScaleWithParent(float Value, uint ParentIndex)
+{
+	return asfloat((f32tof16(Value) & 0xFFFF) | (ParentIndex << 16));
+}
+
+float UnpackScale(float Packed)
+{
+	return f16tof32(asuint(Packed) & 0xFFFF);
+}
+
+uint UnpackParentIndex(float Packed)
+{
+	return asuint(Packed) >> 16;
+}
+
+void StoreSharedTransform(uint Index, FBoneTransformWithUniformScale Transform, uint ParentIndex)
+{
+	Transform.Scale = PackScaleWithParent(Transform.Scale, ParentIndex);
+	SharedTransform[Index] = Transform;
+}
+
+FBoneTransformWithUniformScale LoadSharedTransform(uint Index)
+{
+	FBoneTransformWithUniformScale T = SharedTransform[Index];
+	T.Scale = UnpackScale(T.Scale);
+	return T;
+}
+
+uint GetSharedParentIndex(uint Index)
+{
+	return UnpackParentIndex(SharedTransform[Index].Scale);
+}
+
+FBoneHierarchyData LoadBoneHierarchyData(ByteAddressBuffer Buffer, uint BaseOffset, uint Index)
+{
+	uint Offset = BaseOffset + Index * (uint)sizeof(FBoneHierarchyData);
+	return Buffer.Load<FBoneHierarchyData>(Offset);
+}
+
+ByteAddressBuffer BoneMaskBuffer;
+
+float LoadBoneMaskWeight(FEvaluateLayerHeader Header, uint BoneIndex)
+{
+	if (!HasBoneMask(Header))
+	{
+		return 1.0f;
+	}
+
+	uint BoneMaskOffset = GetBoneMaskOffset(Header);
+	return asfloat(BoneMaskBuffer.Load(BoneMaskOffset + BoneIndex * 4));
+}
+
+float3 MirrorVector(float3 V, uint Axis)
+{
+	if (Axis == 1u)
+	{
+		V.x = -V.x;
+	}
+	else if (Axis == 2u)
+	{
+		V.y = -V.y;
+	}
+	else if (Axis == 3u)
+	{
+		V.z = -V.z;
+	}
+
+	return V;
+}
+
+FQuat MirrorQuat(FQuat Q, uint Axis)
+{
+	if (Axis == 1u)
+	{
+		Q.y = -Q.y;
+		Q.z = -Q.z;
+	}
+	else if (Axis == 2u)
+	{
+		Q.x = -Q.x;
+		Q.z = -Q.z;
+	}
+	else if (Axis == 3u)
+	{
+		Q.x = -Q.x;
+		Q.y = -Q.y;
+	}
+
+	return Q;
+}
+
+uint LoadMirrorBoneIndex(uint Offset, uint BoneIndex)
+{
+	const uint PackedIndices = BoneMapBuffer.Load(Offset + (BoneIndex / 2u) * 4u);
+	return (PackedIndices >> ((BoneIndex & 1u) * 16u)) & 0xFFFFu;
+}
+
+FQuat LoadMirrorRefRotation(uint Offset, uint BoneCount, uint BoneIndex)
+{
+	const uint RotationOffset = Offset + ASTP_MIRROR_PARTNER_WORD_COUNT(BoneCount) * 4u + BoneIndex * 8u;
+	const uint2 PackedRotation = BoneMapBuffer.Load2(RotationOffset);
+	const float4 Q = float4(
+		f16tof32(PackedRotation.x),
+		f16tof32(PackedRotation.x >> 16u),
+		f16tof32(PackedRotation.y),
+		f16tof32(PackedRotation.y >> 16u));
+	return QuatNormalize(FQuat(Q.x, Q.y, Q.z, Q.w));
+}
+
+FBoneTransformWithUniformScale MirrorLocalTransform(
+	FBoneTransformWithUniformScale Source,
+	uint SourceBoneIndex,
+	uint TargetBoneIndex,
+	uint BoneCount,
+	uint BoneMapOffset,
+	uint MirrorDataOffset,
+	uint Axis)
+{
+	FBoneHierarchyData SourceHierarchy = LoadBoneHierarchyData(BoneMapBuffer, BoneMapOffset, SourceBoneIndex);
+	FBoneHierarchyData TargetHierarchy = LoadBoneHierarchyData(BoneMapBuffer, BoneMapOffset, TargetBoneIndex);
+	FQuat SourceParentRef = SourceHierarchy.ParentIndex == INVALID_BONE_INDEX
+		? QuatIdentity()
+		: LoadMirrorRefRotation(MirrorDataOffset, BoneCount, SourceHierarchy.ParentIndex);
+	FQuat TargetParentRef = TargetHierarchy.ParentIndex == INVALID_BONE_INDEX
+		? QuatIdentity()
+		: LoadMirrorRefRotation(MirrorDataOffset, BoneCount, TargetHierarchy.ParentIndex);
+	FQuat SourceBoneRef = LoadMirrorRefRotation(MirrorDataOffset, BoneCount, SourceBoneIndex);
+	FQuat TargetBoneRef = LoadMirrorRefRotation(MirrorDataOffset, BoneCount, TargetBoneIndex);
+
+	Source.Location = QuatRotateVector(
+		QuatConjugate(TargetParentRef),
+		MirrorVector(QuatRotateVector(SourceParentRef, Source.Location), Axis));
+	FQuat Q = MirrorQuat(QuatMultiply(SourceParentRef, Source.Rotation), Axis);
+	Q = QuatMultiply(Q, QuatMultiply(QuatConjugate(MirrorQuat(SourceBoneRef, Axis)), TargetBoneRef));
+	Source.Rotation = QuatNormalize(QuatMultiply(QuatConjugate(TargetParentRef), Q));
+	return Source;
+}
+
+FBoneTransformWithUniformScale EvaluateSample(uint BoneIndex, FSamplePoseData Sample, FEvaluateLayerHeader Header)
+{
+	const bool bMirrored = IsSampleMirrored(Sample) && GetMirrorAxis(Header) != 0u;
+	const uint MirrorBoneIndex = bMirrored
+		? LoadMirrorBoneIndex(GetBoneMapBufferOffset(Header) + NumCompactBones * 4u, BoneIndex)
+		: INVALID_BONE_INDEX;
+	const bool bHasMirrorBone = MirrorBoneIndex != INVALID_BONE_INDEX;
+	const uint SourceBoneIndex = bHasMirrorBone ? MirrorBoneIndex : BoneIndex;
+
+	FBoneTransformWithUniformScale Pose = EvaluateAndRetargetBone(
+		SourceBoneIndex,
+		Sample.SequenceTransformBufferOffset,
+		Sample.RetargetingTransformBufferOffset,
+		Sample.RetargetingDataBufferOffset,
+		Sample.KeyIndex0,
+		Sample.KeyIndex1,
+		Sample.Alpha,
+		GetSampleNumAnimBones(Sample));
+
+	if (bHasMirrorBone)
+	{
+		Pose = MirrorLocalTransform(
+			Pose,
+			SourceBoneIndex,
+			BoneIndex,
+			NumCompactBones,
+			GetBoneMapBufferOffset(Header),
+			GetBoneMapBufferOffset(Header) + NumCompactBones * 4u,
+			GetMirrorAxis(Header));
+	}
+
+	return Pose;
+}
+
+FBoneTransformWithUniformScale EvaluateWeightedSamples(uint BoneIndex, uint Offset, uint Count, FEvaluateLayerHeader Header)
+{
+	FSamplePoseData Sample = SamplePoseBuffer[Offset];
+	FBoneTransformWithUniformScale Result = EvaluateSample(BoneIndex, Sample, Header);
+	float AccumulatedWeight = Sample.Weight;
+
+	if (Count >= 2)
+	{
+		Sample = SamplePoseBuffer[Offset + 1];
+		FBoneTransformWithUniformScale Pose = EvaluateSample(BoneIndex, Sample, Header);
+		float SampleWeight = Sample.Weight;
+		Result = BlendBoneTransformsWithUniformScale(Result, Pose, SampleWeight / (AccumulatedWeight + SampleWeight));
+		AccumulatedWeight += SampleWeight;
+	}
+
+	if (Count >= 3)
+	{
+		Sample = SamplePoseBuffer[Offset + 2];
+		FBoneTransformWithUniformScale Pose = EvaluateSample(BoneIndex, Sample, Header);
+		float SampleWeight = Sample.Weight;
+		Result = BlendBoneTransformsWithUniformScale(Result, Pose, SampleWeight / (AccumulatedWeight + SampleWeight));
+	}
+
+	return Result;
+}
+
+FBoneTransformWithUniformScale ConcatenateToComponentSpace(uint BoneIndex, uint SharedTransformOffset)
+{
+	FBoneTransformWithUniformScale ComponentTransform = LoadSharedTransform(SharedTransformOffset + BoneIndex);
+
+	uint ParentIndex = GetSharedParentIndex(SharedTransformOffset + BoneIndex);
+	while (ParentIndex != INVALID_BONE_INDEX)
+	{
+		ComponentTransform = MultiplyBoneTransformWithUniformScale(ComponentTransform, LoadSharedTransform(SharedTransformOffset + ParentIndex));
+		ParentIndex = GetSharedParentIndex(SharedTransformOffset + ParentIndex);
+	}
+
+	return ComponentTransform;
+}
+
+FBoneTransformWithUniformScale ApplyInvRefPose(
+	uint BoneIndex,
+	FBoneTransformWithUniformScale ComponentTransform,
+	uint InvGlobalRefPoseTransformBufferOffset)
+{
+	FBoneTransformWithUniformScale InvRefPose = LoadBoneTransformWithUniformScale(SequenceTransformBuffer, InvGlobalRefPoseTransformBufferOffset, BoneIndex);
+	return MultiplyBoneTransformWithUniformScale(InvRefPose, ComponentTransform);
+}
+
+FBoneTransformWithUniformScale ConcatenateToGlobal(
+	uint BoneIndex,
+	uint SharedTransformOffset,
+	uint InvGlobalRefPoseTransformBufferOffset)
+{
+	return ApplyInvRefPose(BoneIndex, ConcatenateToComponentSpace(BoneIndex, SharedTransformOffset), InvGlobalRefPoseTransformBufferOffset);
+}
+
+void ScatterGlobalSpaceTransform(uint DstTransformBufferOffset1, uint DstTransformBufferOffset2, uint TransformIndex, FBoneTransformWithUniformScale GlobalTransform)
+{
+	float4x3 OutputMatrix = (float4x3)MatrixFromBoneTransformWithUniformScale(GlobalTransform);
+	StoreCompressedBoneTransform(SkinningTransformBufferUAV, DstTransformBufferOffset1, TransformIndex, OutputMatrix);
+
+	if (DstTransformBufferOffset1 != DstTransformBufferOffset2)
+	{
+		StoreCompressedBoneTransform(SkinningTransformBufferUAV, DstTransformBufferOffset2, TransformIndex, OutputMatrix);
+	}
+}
+
+#if HAS_MESH_SPACE_LAYERS
+
+void StoreMeshSpaceLayerRotation(uint Index, FQuat Q, uint ParentIndex)
+{
+	SharedTransform[Index].Location = float3(Q.x, Q.y, Q.z);
+	SharedTransform[Index].Scale = PackScaleWithParent(Q.w, ParentIndex);
+}
+
+FQuat LoadMeshSpaceLayerRotation(uint Index)
+{
+	float3 XYZ = SharedTransform[Index].Location;
+	float W = UnpackScale(SharedTransform[Index].Scale);
+	return FQuat(XYZ.x, XYZ.y, XYZ.z, W);
+}
+
+FQuat BlendMeshSpaceGlobal(FQuat BaseGlobal, FQuat Layer, float Weight, bool bAdditive)
+{
+	return bAdditive
+		? QuatNormalize(QuatMultiply(QuatSlerpApproximate(QuatIdentity(), Layer, Weight), BaseGlobal))
+		: QuatNormalize(QuatSlerpApproximate(BaseGlobal, Layer, Weight));
+}
+
+// Returns the bone's local rotation after blending the layer in mesh space. Each lane also derives its parent's
+// blended rotation from the same shared inputs the parent reads, so nothing is published within the phase. Globals
+// are folded from the bone upward, which makes a child's copy of its parent's rotation match the parent's own.
+FQuat BlendMeshSpaceRotation(
+	FEvaluateLayerHeader Header,
+	uint BoneIndex,
+	uint SharedOffset,
+	float LayerWeight,
+	float EffectiveWeight,
+	bool bAdditive)
+{
+	const uint SharedIndex = SharedOffset + BoneIndex;
+	const uint ParentIndex = GetSharedParentIndex(SharedIndex);
+	const FQuat LayerSelf = LoadMeshSpaceLayerRotation(SharedIndex);
+
+	FQuat BaseSelfGlobal = SharedTransform[SharedIndex].Rotation;
+	FQuat LayerSelfGlobal = LayerSelf;
+	if (ParentIndex == INVALID_BONE_INDEX)
+	{
+		return BlendMeshSpaceGlobal(BaseSelfGlobal, LayerSelfGlobal, EffectiveWeight, bAdditive);
+	}
+
+	const uint ParentSharedIndex = SharedOffset + ParentIndex;
+	const FQuat LayerParent = LoadMeshSpaceLayerRotation(ParentSharedIndex);
+	FQuat BaseParentGlobal = SharedTransform[ParentSharedIndex].Rotation;
+	FQuat LayerParentGlobal = LayerParent;
+	BaseSelfGlobal = QuatMultiply(BaseParentGlobal, BaseSelfGlobal);
+	LayerSelfGlobal = QuatMultiply(LayerParentGlobal, LayerSelfGlobal);
+
+	uint WalkIndex = GetSharedParentIndex(ParentSharedIndex);
+	while (WalkIndex != INVALID_BONE_INDEX)
+	{
+		const uint AncestorSharedIndex = SharedOffset + WalkIndex;
+		const FQuat BaseAncestor = SharedTransform[AncestorSharedIndex].Rotation;
+		BaseSelfGlobal = QuatMultiply(BaseAncestor, BaseSelfGlobal);
+		BaseParentGlobal = QuatMultiply(BaseAncestor, BaseParentGlobal);
+
+		if (!bAdditive)
+		{
+			const FQuat LayerAncestor = LoadMeshSpaceLayerRotation(AncestorSharedIndex);
+			LayerSelfGlobal = QuatMultiply(LayerAncestor, LayerSelfGlobal);
+			LayerParentGlobal = QuatMultiply(LayerAncestor, LayerParentGlobal);
+		}
+
+		WalkIndex = GetSharedParentIndex(AncestorSharedIndex);
+	}
+
+	// Matches the parent lane's own weight: the layer weight scaled by its bone mask.
+	const float ParentEffectiveWeight = LayerWeight * LoadBoneMaskWeight(Header, ParentIndex);
+	const FQuat BlendedSelf = BlendMeshSpaceGlobal(BaseSelfGlobal, bAdditive ? LayerSelf : LayerSelfGlobal, EffectiveWeight, bAdditive);
+	const FQuat BlendedParent = BlendMeshSpaceGlobal(BaseParentGlobal, bAdditive ? LayerParent : LayerParentGlobal, ParentEffectiveWeight, bAdditive);
+	return QuatNormalize(QuatMultiply(QuatConjugate(BlendedParent), BlendedSelf));
+}
+#endif
+
+// Bounds evaluation
+
+float3 GetShapeCenter(FBoundsShapeData Shape)
+{
+	return float3(Shape.Center[0], Shape.Center[1], Shape.Center[2]);
+}
+
+float4 GetShapeRotation(FBoundsShapeData Shape)
+{
+	return float4(Shape.Rotation[0], Shape.Rotation[1], Shape.Rotation[2], Shape.Rotation[3]);
+}
+
+float3 GetShapeScale(FBoundsShapeData Shape)
+{
+	return float3(Shape.Scale[0], Shape.Scale[1], Shape.Scale[2]);
+}
+
+float4 GetShapeParams0(FBoundsShapeData Shape)
+{
+	return float4(Shape.Params0[0], Shape.Params0[1], Shape.Params0[2], Shape.Params0[3]);
+}
+
+float4 GetShapeParams1(FBoundsShapeData Shape)
+{
+	return float4(Shape.Params1[0], Shape.Params1[1], Shape.Params1[2], Shape.Params1[3]);
+}
+
+float3 BoundsTransformPoint(FBoneTransformWithUniformScale Bone, FBoundsShapeData Shape, float3 InPoint)
+{
+	const float3 ShapeScale = GetShapeScale(Shape);
+	const float3 LocalPoint = GetShapeCenter(Shape) + QuatRotateVector(GetShapeRotation(Shape), InPoint * ShapeScale);
+	return Bone.Location + QuatRotateVector(Bone.Rotation, LocalPoint * Bone.Scale);
+}
+
+void BoundsAccumulatePoint(inout float3 BoundsMin, inout float3 BoundsMax, float3 InPoint)
+{
+	BoundsMin = min(BoundsMin, InPoint);
+	BoundsMax = max(BoundsMax, InPoint);
+}
+
+void BoundsAccumulateSphere(inout float3 BoundsMin, inout float3 BoundsMax, FBoneTransformWithUniformScale Bone, FBoundsShapeData Shape)
+{
+	const float4 Params0 = GetShapeParams0(Shape);
+	const float3 ShapeScale = GetShapeScale(Shape);
+	const float Radius = Params0.x * max(abs(ShapeScale.x), max(abs(ShapeScale.y), abs(ShapeScale.z))) * abs(Bone.Scale);
+	const float3 Center = BoundsTransformPoint(Bone, Shape, float3(0, 0, 0));
+	BoundsAccumulatePoint(BoundsMin, BoundsMax, Center - Radius);
+	BoundsAccumulatePoint(BoundsMin, BoundsMax, Center + Radius);
+}
+
+void BoundsAccumulateBox(inout float3 BoundsMin, inout float3 BoundsMax, FBoneTransformWithUniformScale Bone, FBoundsShapeData Shape)
+{
+	const float4 Params0 = GetShapeParams0(Shape);
+	const float4 ShapeRotation = GetShapeRotation(Shape);
+	const float3 ShapeScale = GetShapeScale(Shape);
+	const float3 Extent = Params0.xyz * 0.5;
+	const float3 AxisX = QuatRotateVector(Bone.Rotation, QuatRotateVector(ShapeRotation, float3(1, 0, 0))) * (Extent.x * ShapeScale.x * Bone.Scale);
+	const float3 AxisY = QuatRotateVector(Bone.Rotation, QuatRotateVector(ShapeRotation, float3(0, 1, 0))) * (Extent.y * ShapeScale.y * Bone.Scale);
+	const float3 AxisZ = QuatRotateVector(Bone.Rotation, QuatRotateVector(ShapeRotation, float3(0, 0, 1))) * (Extent.z * ShapeScale.z * Bone.Scale);
+	const float3 Center = BoundsTransformPoint(Bone, Shape, float3(0, 0, 0));
+	const float3 WorldExtent = abs(AxisX) + abs(AxisY) + abs(AxisZ);
+	BoundsAccumulatePoint(BoundsMin, BoundsMax, Center - WorldExtent);
+	BoundsAccumulatePoint(BoundsMin, BoundsMax, Center + WorldExtent);
+}
+
+void BoundsAccumulateSphyl(inout float3 BoundsMin, inout float3 BoundsMax, FBoneTransformWithUniformScale Bone, FBoundsShapeData Shape)
+{
+	const float4 Params0 = GetShapeParams0(Shape);
+	const float3 ShapeScale = GetShapeScale(Shape);
+	const float ShapeScaleMax = max(abs(ShapeScale.x), max(abs(ShapeScale.y), abs(ShapeScale.z)));
+	const float HalfLength = Params0.y * ShapeScaleMax * 0.5;
+	const float3 LocalAxis = QuatRotateVector(GetShapeRotation(Shape), float3(0, 0, 1));
+	const float3 Center = BoundsTransformPoint(Bone, Shape, float3(0, 0, 0));
+	const float3 Axis = QuatRotateVector(Bone.Rotation, LocalAxis) * (HalfLength * Bone.Scale);
+	const float RadiusExtent = Params0.x * ShapeScaleMax * abs(Bone.Scale);
+	BoundsAccumulatePoint(BoundsMin, BoundsMax, Center - abs(Axis) - RadiusExtent);
+	BoundsAccumulatePoint(BoundsMin, BoundsMax, Center + abs(Axis) + RadiusExtent);
+}
+
+void BoundsAccumulateTaperedCapsule(inout float3 BoundsMin, inout float3 BoundsMax, FBoneTransformWithUniformScale Bone, FBoundsShapeData Shape)
+{
+	const float4 Params0 = GetShapeParams0(Shape);
+	const float3 ShapeScale = GetShapeScale(Shape);
+	const float ShapeScaleMax = max(abs(ShapeScale.x), max(abs(ShapeScale.y), abs(ShapeScale.z)));
+	const float HalfLength = Params0.z * ShapeScaleMax * 0.5;
+	const float HalfWidth = Params0.w * ShapeScaleMax * 0.5;
+	const float4 ShapeRotation = GetShapeRotation(Shape);
+	const float3 Center = BoundsTransformPoint(Bone, Shape, float3(0, 0, 0));
+	const float3 AxisZ = QuatRotateVector(Bone.Rotation, QuatRotateVector(ShapeRotation, float3(0, 0, 1))) * (HalfLength * Bone.Scale);
+	const float3 AxisX = QuatRotateVector(Bone.Rotation, QuatRotateVector(ShapeRotation, float3(1, 0, 0))) * (HalfWidth * Bone.Scale);
+	const float Radius0 = Params0.x * ShapeScaleMax * abs(Bone.Scale);
+	const float Radius1 = Params0.y * ShapeScaleMax * abs(Bone.Scale);
+	// The axes are absolute, so either end can face any direction.
+	const float RadiusExtent = max(Radius0, Radius1);
+	BoundsAccumulatePoint(BoundsMin, BoundsMax, Center - abs(AxisZ) - abs(AxisX) - RadiusExtent);
+	BoundsAccumulatePoint(BoundsMin, BoundsMax, Center + abs(AxisZ) + abs(AxisX) + RadiusExtent);
+}
+
+void BoundsAccumulateConvex(inout float3 BoundsMin, inout float3 BoundsMax, FBoneTransformWithUniformScale Bone, FBoundsShapeData Shape)
+{
+	const float4 Params0 = GetShapeParams0(Shape);
+	const float4 Params1 = GetShapeParams1(Shape);
+	const float3 MinPoint = Params0.xyz;
+	const float3 MaxPoint = Params1.xyz;
+	[unroll]
+	for (uint Corner = 0; Corner < 8; ++Corner)
+	{
+		const float3 CornerPoint = float3((Corner & 1) ? MaxPoint.x : MinPoint.x, (Corner & 2) ? MaxPoint.y : MinPoint.y, (Corner & 4) ? MaxPoint.z : MinPoint.z);
+		BoundsAccumulatePoint(BoundsMin, BoundsMax, BoundsTransformPoint(Bone, Shape, CornerPoint));
+	}
+}
+
+bool AccumulateBoundsShape(
+	inout float3 BoundsMin,
+	inout float3 BoundsMax,
+	FBoundsShapeData Shape,
+	FBoneTransformWithUniformScale Bone)
+{
+	float3 ShapeMin = float3(3.402823466e+38, 3.402823466e+38, 3.402823466e+38);
+	float3 ShapeMax = float3(-3.402823466e+38, -3.402823466e+38, -3.402823466e+38);
+	const uint ShapeType = GetBoundsShapeType(Shape);
+
+	if (ShapeType == ASTP_BOUNDS_SHAPE_SPHERE)
+	{
+		BoundsAccumulateSphere(ShapeMin, ShapeMax, Bone, Shape);
+	}
+	else if (ShapeType == ASTP_BOUNDS_SHAPE_BOX)
+	{
+		BoundsAccumulateBox(ShapeMin, ShapeMax, Bone, Shape);
+	}
+	else if (ShapeType == ASTP_BOUNDS_SHAPE_SPHYL)
+	{
+		BoundsAccumulateSphyl(ShapeMin, ShapeMax, Bone, Shape);
+	}
+	else if (ShapeType == ASTP_BOUNDS_SHAPE_TAPERED_CAPSULE)
+	{
+		BoundsAccumulateTaperedCapsule(ShapeMin, ShapeMax, Bone, Shape);
+	}
+	else if (ShapeType == ASTP_BOUNDS_SHAPE_CONVEX)
+	{
+		BoundsAccumulateConvex(ShapeMin, ShapeMax, Bone, Shape);
+	}
+
+	if (!all(ShapeMin <= ShapeMax))
+	{
+		return false;
+	}
+
+	BoundsMin = min(BoundsMin, ShapeMin);
+	BoundsMax = max(BoundsMax, ShapeMax);
+	return true;
+}
+
+
+void ReduceBounds(uint BoundsKeyOffset, uint InstanceInGroup, float3 LocalMin, float3 LocalMax, uint LocalAcceptedShapes)
+{
+	if (LocalAcceptedShapes > 0)
+	{
+		InterlockedMin(SharedBoundsKeys[BoundsKeyOffset + 0], BoundsFloatToOrderedUint(LocalMin.x));
+		InterlockedMin(SharedBoundsKeys[BoundsKeyOffset + 1], BoundsFloatToOrderedUint(LocalMin.y));
+		InterlockedMin(SharedBoundsKeys[BoundsKeyOffset + 2], BoundsFloatToOrderedUint(LocalMin.z));
+		InterlockedMax(SharedBoundsKeys[BoundsKeyOffset + 3], BoundsFloatToOrderedUint(LocalMax.x));
+		InterlockedMax(SharedBoundsKeys[BoundsKeyOffset + 4], BoundsFloatToOrderedUint(LocalMax.y));
+		InterlockedMax(SharedBoundsKeys[BoundsKeyOffset + 5], BoundsFloatToOrderedUint(LocalMax.z));
+	}
+}
+
+FBoneTransformWithUniformScale EvaluateBoundsLocalTransform(uint BoneIndex, uint KeyIndex, FBoundsRequest Request)
+{
+	const bool bMirrored = IsBoundsRequestMirrored(Request) && GetBoundsRequestMirrorAxis(Request) != 0u;
+	const uint MirrorBoneIndex = bMirrored
+		? LoadMirrorBoneIndex(GetBoundsRequestBoneMapBufferOffset(Request) + Request.NumCompactBones * 4u, BoneIndex)
+		: INVALID_BONE_INDEX;
+	const bool bHasMirrorBone = MirrorBoneIndex != INVALID_BONE_INDEX;
+	const uint SourceBoneIndex = bHasMirrorBone ? MirrorBoneIndex : BoneIndex;
+
+	FBoneTransformWithUniformScale LocalTransform = EvaluateAndRetargetBone(
+		SourceBoneIndex,
+		Request.SequenceTransformBufferOffset,
+		Request.RetargetingTransformBufferOffset,
+		Request.RetargetingDataBufferOffset,
+		KeyIndex,
+		KeyIndex,
+		0.0,
+		GetBoundsRequestNumAnimBones(Request));
+
+	if (bHasMirrorBone)
+	{
+		LocalTransform = MirrorLocalTransform(
+			LocalTransform,
+			SourceBoneIndex,
+			BoneIndex,
+			Request.NumCompactBones,
+			GetBoundsRequestBoneMapBufferOffset(Request),
+			GetBoundsRequestBoneMapBufferOffset(Request) + Request.NumCompactBones * 4u,
+			GetBoundsRequestMirrorAxis(Request));
+	}
+
+	return LocalTransform;
+}
+
+[numthreads(BONES_PER_GROUP, 1, 1)]
+void EvaluateBoundsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint NumBones = NumDenseBonesPerInstance;
+	const uint InstanceInGroup = GroupIndex / NumBones;
+	const uint BoneIndex = GroupIndex % NumBones;
+	const uint RequestIndex = GroupId.x * NumInstancesPerGroup + InstanceInGroup;
+	const bool bActiveInstance = InstanceInGroup < NumInstancesPerGroup;
+	const bool bValidRequest = bActiveInstance && RequestIndex < NumBoundsRequests;
+	const uint SafeRequestIndex = RequestBaseOffset + min(RequestIndex, max(NumBoundsRequests, 1u) - 1u);
+	const uint SharedTransformOffset = min(InstanceInGroup, NumInstancesPerGroup - 1u) * NumBones;
+	const uint SharedKeyOffset = min(InstanceInGroup, NumInstancesPerGroup - 1u) * 6u;
+	const FBoundsRequest Request = BoundsRequestBuffer[SafeRequestIndex];
+
+	{
+		const uint Key0 = GetBoundsRequestFirstFrame(Request);
+		const uint DenseBoneIndex = BoneIndex;
+		const bool bActiveLane = bActiveInstance && DenseBoneIndex < GetBoundsRequestNumDenseBones(Request);
+		FBoneTransformWithUniformScale LocalTransform = MakeBoneTransformWithUniformScaleIdentity();
+		uint ParentIndex = INVALID_BONE_INDEX;
+
+		if (bActiveLane)
+		{
+			const uint PackedDenseBone = BoundsBoneBuffer.Load((Request.DenseBoneBufferOffset + DenseBoneIndex) * 4);
+			const uint AnimBoneIndex = PackedDenseBone & 0xFFFF;
+			ParentIndex = PackedDenseBone >> 16;
+			LocalTransform = EvaluateBoundsLocalTransform(AnimBoneIndex, Key0, Request);
+		}
+
+		if (bActiveLane)
+		{
+			StoreSharedTransform(SharedTransformOffset + DenseBoneIndex, LocalTransform, ParentIndex);
+		}
+
+		if (BoneIndex == 0 && bActiveInstance)
+		{
+			SharedBoundsKeys[SharedKeyOffset + 0] = BOUNDS_MIN_KEY_INIT;
+			SharedBoundsKeys[SharedKeyOffset + 1] = BOUNDS_MIN_KEY_INIT;
+			SharedBoundsKeys[SharedKeyOffset + 2] = BOUNDS_MIN_KEY_INIT;
+			SharedBoundsKeys[SharedKeyOffset + 3] = BOUNDS_MAX_KEY_INIT;
+			SharedBoundsKeys[SharedKeyOffset + 4] = BOUNDS_MAX_KEY_INIT;
+			SharedBoundsKeys[SharedKeyOffset + 5] = BOUNDS_MAX_KEY_INIT;
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+
+		for (uint ShapeIndex = BoneIndex; bActiveInstance && ShapeIndex < GetBoundsRequestNumShapes(Request); ShapeIndex += NumBones)
+		{
+			const FBoundsShapeData Shape = BoundsShapeBuffer[Request.ShapeBufferOffset + ShapeIndex];
+			const uint ShapeBoneIndex = GetBoundsShapeBoneIndex(Shape);
+			if (ShapeBoneIndex >= GetBoundsRequestNumDenseBones(Request))
+			{
+				continue;
+			}
+
+			FBoneTransformWithUniformScale GlobalBone = LoadSharedTransform(SharedTransformOffset + ShapeBoneIndex);
+			uint ShapeParent = GetSharedParentIndex(SharedTransformOffset + ShapeBoneIndex);
+			while (ShapeParent != INVALID_BONE_INDEX)
+			{
+				GlobalBone = MultiplyBoneTransformWithUniformScale(GlobalBone, LoadSharedTransform(SharedTransformOffset + ShapeParent));
+				ShapeParent = GetSharedParentIndex(SharedTransformOffset + ShapeParent);
+			}
+
+			float3 ShapeMin = float3(3.402823466e+38, 3.402823466e+38, 3.402823466e+38);
+			float3 ShapeMax = float3(-3.402823466e+38, -3.402823466e+38, -3.402823466e+38);
+			if (!AccumulateBoundsShape(ShapeMin, ShapeMax, Shape, GlobalBone))
+			{
+				continue;
+			}
+
+			ReduceBounds(SharedKeyOffset, InstanceInGroup, ShapeMin, ShapeMax, 1);
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	if (BoneIndex == 0 && bValidRequest)
+	{
+		if (Request.SequenceBoundsOffset != ASTP_INVALID_BOUNDS_SEQUENCE_OFFSET)
+		{
+			InterlockedMax(SequenceBoundsUAV[Request.SequenceBoundsOffset].MinStore[0], ~SharedBoundsKeys[SharedKeyOffset + 0]);
+			InterlockedMax(SequenceBoundsUAV[Request.SequenceBoundsOffset].MinStore[1], ~SharedBoundsKeys[SharedKeyOffset + 1]);
+			InterlockedMax(SequenceBoundsUAV[Request.SequenceBoundsOffset].MinStore[2], ~SharedBoundsKeys[SharedKeyOffset + 2]);
+			InterlockedMax(SequenceBoundsUAV[Request.SequenceBoundsOffset].MaxStore[0], SharedBoundsKeys[SharedKeyOffset + 3]);
+			InterlockedMax(SequenceBoundsUAV[Request.SequenceBoundsOffset].MaxStore[1], SharedBoundsKeys[SharedKeyOffset + 4]);
+			InterlockedMax(SequenceBoundsUAV[Request.SequenceBoundsOffset].MaxStore[2], SharedBoundsKeys[SharedKeyOffset + 5]);
+			InterlockedOr(SequenceBoundsUAV[Request.SequenceBoundsOffset].Valid, 1u);
+		}
+
+		BoundsResultBuffer[ResultBaseOffset + RequestIndex].Min[0] = BoundsOrderedUintToFloat(SharedBoundsKeys[SharedKeyOffset + 0]);
+		BoundsResultBuffer[ResultBaseOffset + RequestIndex].Min[1] = BoundsOrderedUintToFloat(SharedBoundsKeys[SharedKeyOffset + 1]);
+		BoundsResultBuffer[ResultBaseOffset + RequestIndex].Min[2] = BoundsOrderedUintToFloat(SharedBoundsKeys[SharedKeyOffset + 2]);
+		BoundsResultBuffer[ResultBaseOffset + RequestIndex].Max[0] = BoundsOrderedUintToFloat(SharedBoundsKeys[SharedKeyOffset + 3]);
+		BoundsResultBuffer[ResultBaseOffset + RequestIndex].Max[1] = BoundsOrderedUintToFloat(SharedBoundsKeys[SharedKeyOffset + 4]);
+		BoundsResultBuffer[ResultBaseOffset + RequestIndex].Max[2] = BoundsOrderedUintToFloat(SharedBoundsKeys[SharedKeyOffset + 5]);
+		BoundsResultBuffer[ResultBaseOffset + RequestIndex].Padding[0] = 0;
+		BoundsResultBuffer[ResultBaseOffset + RequestIndex].Padding[1] = 0;
+	}
+}
+
+#if EVALUATE_BOUNDS
+void WriteBoundsTrackResult(uint BoundsKeyOffset, uint TrackResultSlot)
+{
+	const float3 ResultMin = float3(
+		BoundsOrderedUintToFloat(SharedBoundsKeys[BoundsKeyOffset + 0]),
+		BoundsOrderedUintToFloat(SharedBoundsKeys[BoundsKeyOffset + 1]),
+		BoundsOrderedUintToFloat(SharedBoundsKeys[BoundsKeyOffset + 2]));
+
+	const float3 ResultMax = float3(
+		BoundsOrderedUintToFloat(SharedBoundsKeys[BoundsKeyOffset + 3]),
+		BoundsOrderedUintToFloat(SharedBoundsKeys[BoundsKeyOffset + 4]),
+		BoundsOrderedUintToFloat(SharedBoundsKeys[BoundsKeyOffset + 5]));
+
+	if (all(ResultMin <= ResultMax))
+	{
+		FBoundsTrackResult TrackResult;
+		TrackResult.Min[0] = ResultMin.x;
+		TrackResult.Min[1] = ResultMin.y;
+		TrackResult.Min[2] = ResultMin.z;
+		TrackResult.Max[0] = ResultMax.x;
+		TrackResult.Max[1] = ResultMax.y;
+		TrackResult.Max[2] = ResultMax.z;
+		TrackResult.Valid = 1;
+		TrackResult.Padding = 0;
+		BoundsTrackResultUAV[TrackResultSlot] = TrackResult;
+	}
+}
+
+void EvaluateDynamicBounds(uint HeaderIndex, uint InstanceInGroup, uint BoneIndex, FBoneTransformWithUniformScale ComponentTransform, bool bActiveLane, bool bValidInstance)
+{
+	const uint BoundsKeyOffset = InstanceInGroup * 6;
+	const FBoundsHeaderData BoundsHeader = BoundsHeaderDataBuffer[HeaderBaseOffset + HeaderIndex * NumLayers];
+
+	FBoundsShapeRange ShapeRange = (FBoundsShapeRange)0;
+	if (bActiveLane)
+	{
+		const uint PackedShapeRange = BoundsShapeRangeBuffer.Load((BoundsHeader.ShapeRangeOffset + BoneIndex) * 4);
+		ShapeRange.FirstShape = PackedShapeRange & 0xFFFF;
+		ShapeRange.NumShapes = PackedShapeRange >> 16;
+	}
+
+	float3 LocalMin = float3(3.402823466e+38, 3.402823466e+38, 3.402823466e+38);
+	float3 LocalMax = float3(-3.402823466e+38, -3.402823466e+38, -3.402823466e+38);
+	uint LocalAcceptedShapes = 0;
+
+	for (uint ShapeOffset = 0; ShapeOffset < ShapeRange.NumShapes; ++ShapeOffset)
+	{
+		const FBoundsShapeData Shape = BoundsShapeBuffer[BoundsHeader.ShapeBufferOffset + ShapeRange.FirstShape + ShapeOffset];
+		float3 ShapeMin = float3(3.402823466e+38, 3.402823466e+38, 3.402823466e+38);
+		float3 ShapeMax = float3(-3.402823466e+38, -3.402823466e+38, -3.402823466e+38);
+
+		if (AccumulateBoundsShape(ShapeMin, ShapeMax, Shape, ComponentTransform))
+		{
+			LocalMin = min(LocalMin, ShapeMin);
+			LocalMax = max(LocalMax, ShapeMax);
+			++LocalAcceptedShapes;
+		}
+	}
+
+	ReduceBounds(BoundsKeyOffset, InstanceInGroup, LocalMin, LocalMax, LocalAcceptedShapes);
+	GroupMemoryBarrierWithGroupSync();
+
+	if (bValidInstance && BoneIndex == 0 && BoundsHeader.TrackResultSlot != INVALID_BOUNDS_TRACK_SLOT)
+	{
+		WriteBoundsTrackResult(BoundsKeyOffset, BoundsHeader.TrackResultSlot);
+	}
+}
+#endif
+
+[numthreads(64, 1, 1)]
+void ApplyPerSequenceBoundsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Index = DispatchThreadId.x;
+	if (Index >= NumInstances)
+	{
+		return;
+	}
+
+	const uint InstanceId = InstanceSceneDataOffset + Index;
+	const FInstanceSceneData InstanceData = GetInstanceSceneData(InstanceId);
+	const uint TrackIndex = InstanceData.SkinningData >> 1u;
+	if (TrackIndex >= NumTrackEntries)
+	{
+		return;
+	}
+
+	const FBoundsSequenceReference References = BoundsSequenceReferenceBuffer[ResultBaseOffset + TrackIndex];
+	if (References.NumReferences == 0 || References.NumReferences > ASTP_BOUNDS_MAX_SEQUENCE_REFERENCES)
+	{
+		return;
+	}
+
+	uint MinStore[3] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+	uint MaxStore[3] = { 0u, 0u, 0u };
+	for (uint ReferenceIndex = 0; ReferenceIndex < min(References.NumReferences, ASTP_BOUNDS_MAX_SEQUENCE_REFERENCES); ++ReferenceIndex)
+	{
+		const FBoundsSequenceData SequenceBounds = BoundsSequenceBuffer[GetBoundsSequenceReferenceIndex(References, ReferenceIndex)];
+		if (SequenceBounds.Valid == 0)
+		{
+			return;
+		}
+
+		MinStore[0] = min(MinStore[0], ~SequenceBounds.MinStore[0]);
+		MinStore[1] = min(MinStore[1], ~SequenceBounds.MinStore[1]);
+		MinStore[2] = min(MinStore[2], ~SequenceBounds.MinStore[2]);
+		MaxStore[0] = max(MaxStore[0], SequenceBounds.MaxStore[0]);
+		MaxStore[1] = max(MaxStore[1], SequenceBounds.MaxStore[1]);
+		MaxStore[2] = max(MaxStore[2], SequenceBounds.MaxStore[2]);
+	}
+
+	const float3 ResultMin = float3(
+		BoundsOrderedUintToFloat(MinStore[0]),
+		BoundsOrderedUintToFloat(MinStore[1]),
+		BoundsOrderedUintToFloat(MinStore[2]));
+
+	const float3 ResultMax = float3(
+		BoundsOrderedUintToFloat(MaxStore[0]),
+		BoundsOrderedUintToFloat(MaxStore[1]),
+		BoundsOrderedUintToFloat(MaxStore[2]));
+
+	if (any(ResultMax < ResultMin))
+	{
+		return;
+	}
+
+	const float3 Center = (ResultMin + ResultMax) * 0.5f;
+	const float3 Extent = (ResultMax - ResultMin) * 0.5f;
+	WriteInstanceLocalBounds(InstanceId, Center, Extent);
+}
+
+[numthreads(64, 1, 1)]
+void ApplyPerPoseBoundsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Index = DispatchThreadId.x;
+	if (Index >= NumInstances)
+	{
+		return;
+	}
+
+	const uint InstanceId = InstanceSceneDataOffset + Index;
+	const FInstanceSceneData InstanceData = GetInstanceSceneData(InstanceId);
+	const uint TrackIndex = InstanceData.SkinningData >> 1u;
+	if (TrackIndex >= NumTrackEntries)
+	{
+		return;
+	}
+
+	const FBoundsTrackResult Result = BoundsTrackResultBuffer[PerPoseResultBaseOffset + TrackIndex];
+	if (Result.Valid != 0)
+	{
+		const float3 BoundsMin = float3(Result.Min[0], Result.Min[1], Result.Min[2]);
+		const float3 BoundsMax = float3(Result.Max[0], Result.Max[1], Result.Max[2]);
+		const float3 BoundsCenter = (BoundsMin + BoundsMax) * 0.5f;
+		const float3 BoundsExtent = (BoundsMax - BoundsMin) * 0.5f;
+		WriteInstanceLocalBounds(InstanceId, BoundsCenter, BoundsExtent);
+	}
+}
+
+[numthreads(BONES_PER_GROUP, 1, 1)]
+void EvaluateConcatenateScatterCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint InstancesPerGroup = BONES_PER_GROUP / SlotsPerInstance;
+
+	const uint InstanceInGroup       = GroupIndex / SlotsPerInstance;
+	const uint BoneIndex             = GroupIndex % SlotsPerInstance;
+	const uint HeaderIndex           = min(GroupId.x * InstancesPerGroup + InstanceInGroup, NumTotalHeaders - 1);
+	const uint SharedTransformOffset = InstanceInGroup * SlotsPerInstance;
+
+	const bool bValidInstance = HeaderIndex < NumTotalHeaders;
+	const bool bActiveLane = bValidInstance && BoneIndex < NumCompactBones;
+	const uint SharedIndex = SharedTransformOffset + BoneIndex;
+
+	FBoneTransformWithUniformScale Result = MakeBoneTransformWithUniformScaleIdentity();
+
+	uint InvGlobalRefPoseTransformBufferOffset = 0;
+	uint BoneMapBufferOffset = 0;
+	uint DstTransformBufferOffset1 = 0;
+	uint DstTransformBufferOffset2 = 0;
+	uint BoneTransformIndex = 0;
+
+	uint BoneParentIndex = INVALID_BONE_INDEX;
+#if HAS_POSE_MIRRORING
+	uint PoseMirrorAxis = 0u;
+#endif
+
+#if SINGLE_LAYER
+	const uint LayerCount = 1;
+#else
+	const uint LayerCount = NumLayers;
+#endif
+
+	for (uint LayerIndex = 0; LayerIndex < LayerCount; LayerIndex++)
+	{
+		FEvaluateLayerHeader Header = LayerHeaderBuffer[HeaderBaseOffset + (HeaderIndex * LayerCount) + LayerIndex];
+
+		if (LayerIndex == 0)
+		{
+			BoneMapBufferOffset       = GetBoneMapBufferOffset(Header);
+			DstTransformBufferOffset1 = Header.DstTransformBufferOffset1;
+			DstTransformBufferOffset2 = Header.DstTransformBufferOffset2;
+			InvGlobalRefPoseTransformBufferOffset = GetInvGlobalRefPoseTransformBufferOffset(Header);
+#if HAS_POSE_MIRRORING
+			PoseMirrorAxis = IsPoseMirrored(Header) ? GetMirrorAxis(Header) : 0u;
+#endif
+
+			if (bActiveLane)
+			{
+				FBoneHierarchyData InitHierarchy = LoadBoneHierarchyData(BoneMapBuffer, BoneMapBufferOffset, BoneIndex);
+				BoneParentIndex = InitHierarchy.ParentIndex;
+				BoneTransformIndex = InitHierarchy.TransformIndex;
+			}
+		}
+
+#if SINGLE_LAYER
+		const bool  bMeshSpaceRotation = false;
+		const float LayerWeight = 1.0f;
+		const float EffectiveWeight = 1.0f;
+#else
+		const float LayerWeight        = Header.LayerWeight;
+		const uint  LayerMode          = (LayerModeMask >> (LayerIndex * ASTP_LAYER_MODE_BITS_PER_LAYER)) & ASTP_LAYER_MODE_MASK_PER_LAYER;
+		const bool  bMeshSpaceRotation = (MeshSpaceMask & (1u << LayerIndex)) != 0;
+		const bool  bMeshSpaceAdditive = bMeshSpaceRotation && (LayerMode == ASTP_LAYER_MODE_ADDITIVE);
+
+		float EffectiveWeight = LayerWeight;
+		if (EffectiveWeight > 0 && HasBoneMask(Header))
+		{
+			EffectiveWeight *= LoadBoneMaskWeight(Header, BoneIndex);
+		}
+#endif
+
+		FBoneTransformWithUniformScale LayerPose = MakeBoneTransformWithUniformScaleIdentity();
+
+		if (bActiveLane && (EffectiveWeight > 0 || (bMeshSpaceRotation && LayerWeight > 0)))
+		{
+			const uint SampleOffset = Header.SampleDataOffset;
+			const uint NumSourceSamples = GetNumSourceSamples(Header);
+			const uint NumTargetSamples = GetNumTargetSamples(Header);
+
+			LayerPose = EvaluateWeightedSamples(BoneIndex, SampleOffset, NumSourceSamples, Header);
+
+			if (NumTargetSamples > 0 && Header.BlendWeight > 0)
+			{
+				FBoneTransformWithUniformScale TargetPose = EvaluateWeightedSamples(
+					BoneIndex, SampleOffset + NumSourceSamples, NumTargetSamples, Header);
+				LayerPose = BlendBoneTransformsWithUniformScale(
+					LayerPose, TargetPose, Header.BlendWeight);
+			}
+
+#if SINGLE_LAYER
+			Result = LayerPose;
+#else
+			if (EffectiveWeight > 0 && !bMeshSpaceRotation)
+			{
+				if (LayerMode == ASTP_LAYER_MODE_OVERRIDE)
+				{
+					Result = BlendBoneTransformsWithUniformScale(Result, LayerPose, EffectiveWeight);
+				}
+				else
+				{
+					Result = ApplyAdditiveLocalSpace(Result, LayerPose, EffectiveWeight);
+				}
+			}
+#endif
+		}
+
+#if HAS_MESH_SPACE_LAYERS
+		if (bMeshSpaceRotation)
+		{
+			// Override layers store their local rotation and additive layers their delta, so children can blend their parent.
+			if (bActiveLane && LayerWeight > 0)
+			{
+				StoreSharedTransform(SharedIndex, Result, BoneParentIndex);
+				StoreMeshSpaceLayerRotation(SharedIndex, LayerPose.Rotation, BoneParentIndex);
+			}
+
+			GroupMemoryBarrierWithGroupSync();
+
+			if (bActiveLane && LayerWeight > 0)
+			{
+				Result.Rotation = BlendMeshSpaceRotation(Header, BoneIndex, SharedTransformOffset, LayerWeight, EffectiveWeight, bMeshSpaceAdditive);
+				if (bMeshSpaceAdditive)
+				{
+					Result.Location = Result.Location + LayerPose.Location * EffectiveWeight;
+					Result.Scale = Result.Scale * lerp(1.0, LayerPose.Scale, EffectiveWeight);
+				}
+				else
+				{
+					Result.Location = lerp(Result.Location, LayerPose.Location, EffectiveWeight);
+					Result.Scale = lerp(Result.Scale, LayerPose.Scale, EffectiveWeight);
+				}
+			}
+
+			GroupMemoryBarrierWithGroupSync();
+		}
+#endif
+	}
+	
+	if (bActiveLane)
+	{
+		StoreSharedTransform(SharedIndex, Result, BoneParentIndex);
+	}
+
+#if HAS_POSE_MIRRORING
+	// All local results must be visible before a lane reads its mirror partner.
+	GroupMemoryBarrierWithGroupSync();
+
+	const bool bPoseMirrored = bActiveLane && PoseMirrorAxis != 0u;
+	FBoneTransformWithUniformScale MirroredResult = Result;
+	if (bPoseMirrored)
+	{
+		const uint PartnerIndex = LoadMirrorBoneIndex(BoneMapBufferOffset + NumCompactBones * 4u, BoneIndex);
+
+		if (PartnerIndex != INVALID_BONE_INDEX)
+		{
+			MirroredResult = MirrorLocalTransform(
+				LoadSharedTransform(SharedTransformOffset + PartnerIndex),
+				PartnerIndex,
+				BoneIndex,
+				NumCompactBones,
+				BoneMapBufferOffset,
+				BoneMapBufferOffset + NumCompactBones * 4u,
+				PoseMirrorAxis);
+		}
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+
+	if (bPoseMirrored)
+	{
+		StoreSharedTransform(SharedIndex, MirroredResult, BoneParentIndex);
+	}
+#endif
+
+#if EVALUATE_BOUNDS
+	if (BoneIndex == 0)
+	{
+		const uint BoundsKeyOffset = InstanceInGroup * 6;
+		SharedBoundsKeys[BoundsKeyOffset + 0] = BOUNDS_MIN_KEY_INIT;
+		SharedBoundsKeys[BoundsKeyOffset + 1] = BOUNDS_MIN_KEY_INIT;
+		SharedBoundsKeys[BoundsKeyOffset + 2] = BOUNDS_MIN_KEY_INIT;
+		SharedBoundsKeys[BoundsKeyOffset + 3] = BOUNDS_MAX_KEY_INIT;
+		SharedBoundsKeys[BoundsKeyOffset + 4] = BOUNDS_MAX_KEY_INIT;
+		SharedBoundsKeys[BoundsKeyOffset + 5] = BOUNDS_MAX_KEY_INIT;
+	}
+#endif
+
+	GroupMemoryBarrierWithGroupSync();
+
+	FBoneTransformWithUniformScale ComponentTransform = MakeBoneTransformWithUniformScaleIdentity();
+	FBoneTransformWithUniformScale GlobalTransform = MakeBoneTransformWithUniformScaleIdentity();
+	if (bActiveLane)
+	{
+		ComponentTransform = ConcatenateToComponentSpace(BoneIndex, SharedTransformOffset);
+		GlobalTransform = ApplyInvRefPose(BoneIndex, ComponentTransform, InvGlobalRefPoseTransformBufferOffset);
+	}
+
+	if (bActiveLane && BoneTransformIndex != INVALID_BONE_INDEX)
+	{
+		ScatterGlobalSpaceTransform(
+			DstTransformBufferOffset1,
+			DstTransformBufferOffset2,
+			BoneTransformIndex, GlobalTransform);
+	}
+
+#if EVALUATE_BOUNDS
+	EvaluateDynamicBounds(HeaderIndex, InstanceInGroup, BoneIndex, ComponentTransform, bActiveLane, bValidInstance);
+#endif
+}

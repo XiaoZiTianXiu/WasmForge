@@ -1,0 +1,9 @@
+{
+ "about": "The web platform's own run fixtures, in the engine fixture table's shape (Engine/Extras/AgentTools/run/fixtures.json; this file wins key by key): webrun.py run --fixtures Engine/Platforms/Wasm/Build/Tools/web/web_fixtures.json --fixture <name>",
+ "fixtures": {
+  "rotate": {"about": "A phone turned during start-up: a 393x852 touch screen at 3 device pixels per CSS pixel turned to 852x393 0.5 s after the page loaded, before the engine starts; checked probes (run_page.py probe=<label>!) end the run as an abort when the canvas's drawing buffer is not its CSS size at the page's canvas scale, in landscape after READY, after a turn back to portrait and after a second turn to landscape; two taps record their engine coordinates (Wasm.InputLog) and two shots the picture. Steps count from the page load; a checked probe waits for READY, and the steps after it with it.",
+            "args": "-log {harness} {time_origin} {frame_log} {marker_log} -dpcvars=t.MaxFPS=60,Wasm.InputLog=1", "stop_after_ready": 40, "stop_after": 0,
+            "timeout": 300, "page": ["--touch", "--viewport", "393x852", "--dpr", "3", "--input", "0.5:viewport=852x393;1:probe=early;20:probe=landscape!;20.5:shot=rotate_landscape;22:viewport=393x852;25:probe=portrait!;27:viewport=852x393;30:probe=landscape_again!;31:touch=1:start:700,300;31.3:touch=1:end;32:touch=2:start:150,300;32.3:touch=2:end;33:shot=rotate_final"],
+            "expect": {"ready": true}, "frames": false, "net": "none"}
+ }
+}

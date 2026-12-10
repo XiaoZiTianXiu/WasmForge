@@ -1,0 +1,15 @@
+# Copyright Epic Games, Inc. All Rights Reserved.
+# Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+import os
+from ..linux import linux
+
+#-------------------------------------------------------------------------------
+class Platform(linux.PlatformBase):
+    def _read_env(self):
+        env_var = linux.PlatformBase.env_var
+        value = os.getenv(env_var)
+        if not value:
+            version = self.get_version()
+            value = f"{self.get_autosdk_name()}/{version}/"
+        yield env_var, value

@@ -1,0 +1,21 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+Buffer<float> {ParameterName}_SpectrumBuffer;
+int {ParameterName}_ChannelCount;
+int {ParameterName}_Resolution;
+
+void AudioSpectrum_{ParameterName}(float In_NormalizedPosition, int In_ChannelIndex, out float Out_Val)
+{
+	Out_Val = SamplePlanarFloatBuffer(
+		{ParameterName}_SpectrumBuffer,
+		{ParameterName}_ChannelCount,
+		{ParameterName}_Resolution,
+		In_NormalizedPosition,
+		In_ChannelIndex);
+}
+
+void GetNumChannels_{ParameterName}(out int Out_Val)
+{
+	Out_Val = {ParameterName}_ChannelCount;
+}

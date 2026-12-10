@@ -1,0 +1,33 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#if DEBUG_MODE
+	#include "../ShaderPrint.ush"
+#endif
+
+#if DEBUG_MODE
+	typedef FShaderPrintContext FDebugContext;
+#else
+	struct FDebugContext
+	{
+	};
+#endif
+
+FDebugContext InitDebugContext(bool bEnable, float2 StartPos)
+{
+	FDebugContext DebugContext;
+
+#if DEBUG_MODE
+	DebugContext = InitShaderPrintContext(bEnable, StartPos);
+
+	// Disable current frame debug drawing when previous frame data is locked, so that we don't overlay both versions on top of each other
+	if (DebugContext.IsDrawLocked())
+	{
+		DebugContext.bIsActive = false;
+	}
+#endif
+
+	return DebugContext;
+}

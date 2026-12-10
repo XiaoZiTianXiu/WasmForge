@@ -1,0 +1,25 @@
+{
+	"Description": "UE 5.9 trim profile: a client-only web game (Wasm). DesktopMinimal's set plus the switches the web build does not use: no ICU (the legacy text backend: English-style text only), no navmesh links (keep bCompileRecast unless the game has no navmesh), no accessibility. Opt in from a Target.cs: ApplyTrimProfile(\"WebMinimal\"); every value can be overridden on the next line. Check with the unreal-trim skill before shipping.",
+	"bAllowEnginePluginsEnabledByDefault": false,
+	"// EnablePlugins": "the base set every stock template needs: input bindings, animation compression of cooked animations, the gameplay state tree. Plugins the .uproject enables stay enabled (the character templates list ControlRig and FullBodyIK there); content that uses a plugin left out here needs it enabled (unreal-trim skill, code, plugin check 3)",
+	"EnablePlugins": [ "EnhancedInput", "ACLPlugin", "GameplayStateTree" ],
+	"bDisabledPluginsOverrideDependencies": true,
+	"bExcludeEngineTestModules": true,
+	"bCompileICU": false,
+	"bCompileCEF3": false,
+	"bWithServerCode": false,
+	"bCompileNavmeshSegmentLinks": false,
+	"bCompileNavmeshClusterLinks": false,
+	"bCompileChaosVisualDebuggerSupport": false,
+	"bCompileRewindDebuggerSupport": false,
+	"bWithPerfCounters": false,
+	"bCompileAsioSSLSupport": false,
+	"bCompileIoStoreOnDemand": false,
+	"bEnableTraceSecureConnection": false,
+	"bCompileWithAccessibilitySupport": false,
+	"Shipping": {
+		"bUseAdaptiveUnityBuild": false,
+		"bUseGameplayDebugger": false,
+		"GlobalDefinitions": [ "UE_WITH_CVAR_HELP_TEXT=0" ]
+	}
+}

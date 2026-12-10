@@ -1,0 +1,104 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CompositeColorEncoding.ush"
+
+struct FCompositeTextureSampling
+{
+	float2 Extent;
+	float2 ExtentInverse;
+	float4 UVBounds;
+	uint Encoding;
+	float Gamma;
+	uint bInvertedAlpha;
+};
+
+FCompositeTextureSampling MakeCompositeTextureSampling(
+	float2 Extent,
+	float4 UVBounds,
+	uint Encoding,
+	float Gamma,
+	uint bInvertedAlpha)
+{
+	FCompositeTextureSampling Parameters;
+	Parameters.Extent = Extent;
+	Parameters.ExtentInverse = rcp(Extent);
+	Parameters.UVBounds = UVBounds;
+	Parameters.Encoding = Encoding;
+	Parameters.Gamma = Gamma;
+	Parameters.bInvertedAlpha = bInvertedAlpha;
+
+	return Parameters;
+}
+
+float4 CompositeSampleDecoded(
+	Texture2D Texture,
+	SamplerState TextureSampler,
+	float2 UV,
+	FCompositeTextureSampling Parameters)
+{
+	float4 Color = Texture.SampleLevel(TextureSampler, clamp(UV, Parameters.UVBounds.xy, Parameters.UVBounds.zw), 0.0);
+	Color.rgb = CompositeDecode(Color.rgb, Parameters.Encoding, Parameters.Gamma);
+	Color.a = CompositeInvertAlpha(Color.a, Parameters.bInvertedAlpha);
+
+	return Color;
+}
+
+/**
+ * ReconstructionMask: 0 uses the supplied sampler; bits 0/1 reconstruct X/Y from decoded point taps.
+ * Reconstruction requires a point sampler. Unset axes must already land on texel centers.
+ * Hardware sRGB decoding is represented by Encoding=None and needs no manual reconstruction.
+ */
+float4 CompositeSampleTexture(
+	Texture2D Texture,
+	SamplerState TextureSampler,
+	float2 UV,
+	FCompositeTextureSampling Parameters,
+	uint ReconstructionMask)
+{
+	BRANCH
+	if (ReconstructionMask == 0)
+	{
+		return CompositeSampleDecoded(Texture, TextureSampler, UV, Parameters);
+	}
+
+	float2 Position = UV * Parameters.Extent - 0.5;
+	float2 Lower = floor(Position);
+	float2 Fraction = Position - Lower;
+	float2 BaseUV = (Lower + 0.5) * Parameters.ExtentInverse;
+
+	BRANCH
+	if (ReconstructionMask == 1)
+	{
+		BaseUV.y = UV.y;
+
+		return lerp(
+			CompositeSampleDecoded(Texture, TextureSampler, BaseUV, Parameters),
+			CompositeSampleDecoded(Texture, TextureSampler, BaseUV + float2(Parameters.ExtentInverse.x, 0.0), Parameters),
+			Fraction.x);
+	}
+	else if (ReconstructionMask == 2)
+	{
+		BaseUV.x = UV.x;
+
+		return lerp(
+			CompositeSampleDecoded(Texture, TextureSampler, BaseUV, Parameters),
+			CompositeSampleDecoded(Texture, TextureSampler, BaseUV + float2(0.0, Parameters.ExtentInverse.y), Parameters),
+			Fraction.y);
+	}
+
+	float4 Top = lerp(
+		CompositeSampleDecoded(Texture, TextureSampler, BaseUV, Parameters),
+		CompositeSampleDecoded(Texture, TextureSampler, BaseUV + float2(Parameters.ExtentInverse.x, 0.0), Parameters),
+		Fraction.x);
+
+	float4 Bottom = lerp(
+		CompositeSampleDecoded(Texture, TextureSampler, BaseUV + float2(0.0, Parameters.ExtentInverse.y), Parameters),
+		CompositeSampleDecoded(Texture, TextureSampler, BaseUV + Parameters.ExtentInverse, Parameters),
+		Fraction.x);
+
+	return lerp(Top, Bottom, Fraction.y);
+}
+

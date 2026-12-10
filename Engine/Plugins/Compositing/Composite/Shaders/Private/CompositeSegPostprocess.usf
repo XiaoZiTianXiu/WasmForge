@@ -1,0 +1,192 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+// ============================================================================
+// RF-DETR-Seg postprocess
+//
+// Model outputs:
+//   dets   [1, N, 4]                -- box cxcywh, normalized to model input
+//   labels [1, N, NumClasses]       -- classification logits
+//   masks  [1, N, MaskH, MaskW]    -- per-query mask logits
+// ============================================================================
+
+#if FILTER_PASS
+
+Buffer<float> LabelsBuffer;
+Buffer<uint> TargetClasses;
+RWBuffer<uint> RWAcceptedQueryIndices;
+RWBuffer<uint> RWAcceptedQueryCount;
+
+uint NumQueries;
+uint NumClasses;
+uint NumTargetClasses;
+uint MaxAcceptedQueries;
+float ConfThreshold;
+
+[numthreads(TILE_SIZE, 1, 1)]
+void FilterCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint QueryIndex = DispatchThreadId.x;
+	if (QueryIndex >= NumQueries || NumClasses == 0u || NumTargetClasses == 0u)
+	{
+		return;
+	}
+
+	uint LabelsElementCount;
+	uint TargetClassElementCount;
+	uint AcceptedQueryCapacity;
+	uint AcceptedQueryCountCapacity;
+	LabelsBuffer.GetDimensions(LabelsElementCount);
+	TargetClasses.GetDimensions(TargetClassElementCount);
+	RWAcceptedQueryIndices.GetDimensions(AcceptedQueryCapacity);
+	RWAcceptedQueryCount.GetDimensions(AcceptedQueryCountCapacity);
+
+	// Validate the complete buffer contract before computing any flattened index.
+	if (NumQueries > LabelsElementCount / NumClasses
+		|| NumTargetClasses > TargetClassElementCount
+		|| MaxAcceptedQueries > AcceptedQueryCapacity
+		|| AcceptedQueryCountCapacity == 0u)
+	{
+		return;
+	}
+
+	uint LabelBase = QueryIndex * NumClasses;
+	for (uint ClassIndex = 0u; ClassIndex < NumTargetClasses; ++ClassIndex)
+	{
+		uint TargetClass = TargetClasses[ClassIndex];
+		if (TargetClass >= NumClasses)
+		{
+			continue;
+		}
+
+		float Confidence = 1.0f / (1.0f + exp(-LabelsBuffer[LabelBase + TargetClass]));
+		if (Confidence > ConfThreshold)
+		{
+			uint Slot;
+			InterlockedAdd(RWAcceptedQueryCount[0], 1u, Slot);
+			if (Slot < MaxAcceptedQueries)
+			{
+				RWAcceptedQueryIndices[Slot] = QueryIndex;
+			}
+			return;
+		}
+	}
+}
+
+#endif // FILTER_PASS
+
+#if MASK_PASS
+
+Buffer<float> DetsBuffer;
+Buffer<float> MasksBuffer;
+Buffer<uint> AcceptedQueryIndices;
+Buffer<uint> AcceptedQueryCount;
+
+RWTexture2D<float> RWMaskTexture;
+
+uint2 OutputSize;
+uint2 MaskSize;
+uint2 ModelSize;
+uint2 InputViewSize;
+uint NumQueries;
+uint MaxAcceptedQueries;
+float MaskThreshold;
+float Scale;
+float2 Pad;
+
+[numthreads(TILE_SIZE, TILE_SIZE, 1)]
+void MaskCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint2 PixelPos = DispatchThreadId.xy;
+	if (any(PixelPos >= OutputSize))
+	{
+		return;
+	}
+
+	uint DetsElementCount;
+	uint MasksElementCount;
+	uint AcceptedQueryCapacity;
+	uint AcceptedQueryCountCapacity;
+	DetsBuffer.GetDimensions(DetsElementCount);
+	MasksBuffer.GetDimensions(MasksElementCount);
+	AcceptedQueryIndices.GetDimensions(AcceptedQueryCapacity);
+	AcceptedQueryCount.GetDimensions(AcceptedQueryCountCapacity);
+
+	// A complete mask plane must fit in the buffer. This also prevents overflow
+	// in the multiplication below without UINT_MAX / height, which can fail PSO
+	// creation in NVIDIA's shader compiler.
+	if (any(ModelSize == 0u) || any(MaskSize == 0u) || MaskSize.x > MasksElementCount / MaskSize.y)
+	{
+		RWMaskTexture[PixelPos] = 0.0f;
+		return;
+	}
+
+	uint MaskPlaneSize = MaskSize.x * MaskSize.y;
+	if (NumQueries > DetsElementCount / 4u
+		|| NumQueries > MasksElementCount / MaskPlaneSize
+		|| MaxAcceptedQueries > AcceptedQueryCapacity
+		|| AcceptedQueryCountCapacity == 0u)
+	{
+		RWMaskTexture[PixelPos] = 0.0f;
+		return;
+	}
+
+	// Map output pixel -> viewport UV -> input pixel -> model pixel -> mask coordinate.
+	float2 ViewportUV = (float2(PixelPos) + 0.5f) / float2(OutputSize);
+	float2 InputPixel = ViewportUV * float2(InputViewSize);
+	float2 ModelPixel = InputPixel * Scale + Pad;
+	float2 MaskCoord = ModelPixel * float2(MaskSize) / float2(ModelSize) - 0.5f;
+	int2 MaskBase = int2(floor(MaskCoord));
+	float2 Frac = MaskCoord - float2(MaskBase);
+
+	uint AcceptedCount = min(AcceptedQueryCount[0], MaxAcceptedQueries);
+	float MaxMask = 0.0f;
+
+	for (uint AcceptedIndex = 0u; AcceptedIndex < AcceptedCount; ++AcceptedIndex)
+	{
+		uint QueryIndex = AcceptedQueryIndices[AcceptedIndex];
+		if (QueryIndex >= NumQueries)
+		{
+			continue;
+		}
+
+		// Crop the mask to this query's bounding box to prevent stray activations.
+		float2 BoxCenter = float2(DetsBuffer[QueryIndex * 4u + 0u], DetsBuffer[QueryIndex * 4u + 1u]) * float2(ModelSize);
+		float2 BoxHalf = float2(DetsBuffer[QueryIndex * 4u + 2u], DetsBuffer[QueryIndex * 4u + 3u]) * float2(ModelSize) * 0.5f;
+		float2 BoxMin = BoxCenter - BoxHalf;
+		float2 BoxMax = BoxCenter + BoxHalf;
+		if (any(ModelPixel < BoxMin) || any(ModelPixel > BoxMax))
+		{
+			continue;
+		}
+
+		float MaskValue = 0.0f;
+		for (uint Dy = 0u; Dy < 2u; ++Dy)
+		{
+			for (uint Dx = 0u; Dx < 2u; ++Dx)
+			{
+				int2 SamplePos = MaskBase + int2(Dx, Dy);
+				SamplePos = clamp(SamplePos, int2(0, 0), int2(MaskSize) - 1);
+				uint MaskIndex = QueryIndex * MaskPlaneSize + SamplePos.y * MaskSize.x + SamplePos.x;
+				float Weight = (Dx == 0u ? (1.0f - Frac.x) : Frac.x)
+					* (Dy == 0u ? (1.0f - Frac.y) : Frac.y);
+				MaskValue += MasksBuffer[MaskIndex] * Weight;
+			}
+		}
+
+		MaskValue = 1.0f / (1.0f + exp(-MaskValue));
+		MaxMask = max(MaxMask, MaskValue);
+
+		// The output is binary, so one query above the threshold settles the pixel.
+		if (MaxMask > MaskThreshold)
+		{
+			break;
+		}
+	}
+
+	RWMaskTexture[PixelPos] = MaxMask > MaskThreshold ? 1.0f : 0.0f;
+}
+
+#endif // MASK_PASS

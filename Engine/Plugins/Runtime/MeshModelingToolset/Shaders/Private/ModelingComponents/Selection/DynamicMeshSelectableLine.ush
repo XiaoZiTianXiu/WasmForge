@@ -1,0 +1,182 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "DynamicMeshSelectionTriangleVisibility.ush"
+#include "DynamicMeshSelectableOcclusion.ush"
+
+struct FLineQuadVertex
+{
+	float4 Position;
+	float4 LineStartAndEndPixels;
+	float2 LineStartAndEndDepth;
+	float3 LineStartLocalPosition;
+	float3 LineEndLocalPosition;
+	float2 LineStartAndEndClipW;
+	float2 LineStartAndEndParameter;
+};
+
+struct FLineFragment
+{
+	float Coverage;
+	float LineParameter;
+	float2 LinePixelPosition;
+	float LineLocalParameter;
+	float3 LineLocalPosition;
+};
+
+float GetLineHalfPlaneCoverage(float InSignedDistancePixels, float2 InProjectedPixelSize)
+{
+	const float MaximumPixelWidth = max(max(InProjectedPixelSize.x, InProjectedPixelSize.y), 1e-5f);
+	const float MinimumPixelWidth = min(InProjectedPixelSize.x, InProjectedPixelSize.y);
+	const float DistancePixels = abs(InSignedDistancePixels);
+	if (DistancePixels <= (MaximumPixelWidth - MinimumPixelWidth) * 0.5f)
+	{
+		return saturate(0.5f + InSignedDistancePixels / MaximumPixelWidth);
+	}
+
+	const float CornerDistancePixels = max((MaximumPixelWidth + MinimumPixelWidth) * 0.5f - DistancePixels, 0.0f);
+	const float CornerCoverage = CornerDistancePixels * CornerDistancePixels
+		/ (2.0f * MaximumPixelWidth * max(MinimumPixelWidth, 1e-5f));
+	return InSignedDistancePixels < 0.0f ? CornerCoverage : 1.0f - CornerCoverage;
+}
+
+bool ClipLineToNearPlane(
+	inout float4 InOutStart, inout float4 InOutEnd, inout float3 InOutStartLocal, inout float3 InOutEndLocal,
+	out float2 OutStartAndEndParameter)
+{
+	OutStartAndEndParameter = float2(0.0f, 1.0f);
+
+	const float StartDistance = InOutStart.w - InOutStart.z;
+	const float EndDistance = InOutEnd.w - InOutEnd.z;
+	if (StartDistance < 0.0f && EndDistance < 0.0f)
+	{
+		return false;
+	}
+
+	if (StartDistance < 0.0f || EndDistance < 0.0f)
+	{
+		const float IntersectionParameter = StartDistance / (StartDistance - EndDistance);
+		const float4 Intersection = lerp(InOutStart, InOutEnd, IntersectionParameter);
+		const float3 IntersectionLocal = lerp(InOutStartLocal, InOutEndLocal, IntersectionParameter);
+		if (StartDistance < 0.0f)
+		{
+			InOutStart = Intersection;
+			InOutStartLocal = IntersectionLocal;
+			OutStartAndEndParameter.x = IntersectionParameter;
+		}
+		else
+		{
+			InOutEnd = Intersection;
+			InOutEndLocal = IntersectionLocal;
+			OutStartAndEndParameter.y = IntersectionParameter;
+		}
+	}
+
+	return true;
+}
+
+bool TryExpandLineQuadVertex(
+	uint InQuadVertexIndex,
+	float3 InLineStartPosition,
+	float3 InLineEndPosition,
+	float4x4 InLocalToClip,
+	float2 InViewSize,
+	float InLineWidthPixels,
+	out FLineQuadVertex OutVertex)
+{
+	OutVertex = (FLineQuadVertex)0;
+
+	float4 StartClip = mul(float4(InLineStartPosition, 1.0f), InLocalToClip);
+	float4 EndClip = mul(float4(InLineEndPosition, 1.0f), InLocalToClip);
+	float3 StartLocal = InLineStartPosition;
+	float3 EndLocal = InLineEndPosition;
+	float2 StartAndEndParameter;
+	if (!ClipLineToNearPlane(StartClip, EndClip, StartLocal, EndLocal, StartAndEndParameter))
+	{
+		return false;
+	}
+
+	const float2 StartPixels = ClipToViewPixelPosition(StartClip, InViewSize);
+	const float2 EndPixels = ClipToViewPixelPosition(EndClip, InViewSize);
+	const float2 LineDelta = EndPixels - StartPixels;
+	const float LineLengthSquared = dot(LineDelta, LineDelta);
+	const float2 LineDirection = LineLengthSquared > 1e-8f ? LineDelta * rsqrt(LineLengthSquared) : float2(1.0f, 0.0f);
+	const float2 AcrossLine = float2(-LineDirection.y, LineDirection.x);
+
+	const bool bEnd = (InQuadVertexIndex & 2u) != 0u;
+	const bool bPositiveSide = (InQuadVertexIndex & 1u) != 0u;
+	const float HalfSizePixels = InLineWidthPixels * 0.5f + 1.0f;
+	const float2 OffsetPixels = HalfSizePixels
+		* (LineDirection * (bEnd ? 1.0f : -1.0f) + AcrossLine * (bPositiveSide ? 1.0f : -1.0f));
+
+	OutVertex.Position = bEnd ? EndClip : StartClip;
+	OutVertex.Position.xy += OffsetPixels * float2(2.0f, -2.0f) / InViewSize * OutVertex.Position.w;
+	OutVertex.LineStartAndEndPixels = float4(StartPixels, EndPixels);
+	OutVertex.LineStartAndEndDepth = float2(StartClip.z / StartClip.w, EndClip.z / EndClip.w);
+	OutVertex.LineStartLocalPosition = StartLocal;
+	OutVertex.LineEndLocalPosition = EndLocal;
+	OutVertex.LineStartAndEndClipW = float2(StartClip.w, EndClip.w);
+	OutVertex.LineStartAndEndParameter = StartAndEndParameter;
+	return true;
+}
+
+FLineFragment EvaluateLineFragment(
+	float2 InFragmentPosition,
+	float4 InLineStartAndEndPixels,
+	float2 InLineStartAndEndClipW,
+	float3 InLineStartLocalPosition,
+	float3 InLineEndLocalPosition,
+	float InLineWidthPixels)
+{
+	const float2 StartPixels = InLineStartAndEndPixels.xy;
+	const float2 LineDelta = InLineStartAndEndPixels.zw - StartPixels;
+	const float LineLengthSquared = dot(LineDelta, LineDelta);
+	const float LineParameter = LineLengthSquared > 1e-8f
+		? saturate(dot(InFragmentPosition - StartPixels, LineDelta) / LineLengthSquared) : 0.0f;
+	const float2 LinePixelPosition = StartPixels + LineParameter * LineDelta;
+	const float DistancePixels = length(InFragmentPosition - LinePixelPosition);
+	const float HalfLineWidthPixels = InLineWidthPixels * 0.5f;
+	const float2 LineDirection = LineLengthSquared > 1e-8f ? LineDelta * rsqrt(LineLengthSquared) : float2(1.0f, 0.0f);
+	const float2 AcrossLine = float2(-LineDirection.y, LineDirection.x);
+	const bool bOnLineSegment = LineParameter > 0.0f && LineParameter < 1.0f;
+	const float2 DistanceDirection = bOnLineSegment || DistancePixels <= 1e-5f
+		? AcrossLine : (InFragmentPosition - LinePixelPosition) / DistancePixels;
+	const float2 ProjectedPixelSize = abs(DistanceDirection);
+
+	FLineFragment Fragment;
+	Fragment.Coverage = saturate(
+		GetLineHalfPlaneCoverage(HalfLineWidthPixels - DistancePixels, ProjectedPixelSize)
+		- GetLineHalfPlaneCoverage(-HalfLineWidthPixels - DistancePixels, ProjectedPixelSize));
+	Fragment.LineParameter = LineParameter;
+	Fragment.LinePixelPosition = LinePixelPosition;
+
+	const float2 ClipW = InLineStartAndEndClipW;
+	Fragment.LineLocalParameter = LineParameter * ClipW.x / max(LineParameter * ClipW.x + (1.0f - LineParameter) * ClipW.y, 1e-6f);
+	Fragment.LineLocalPosition = lerp(InLineStartLocalPosition, InLineEndLocalPosition, Fragment.LineLocalParameter);
+	return Fragment;
+}
+
+bool IsLineFragmentOccluded(
+	float2 InLinePixelPosition,
+	float3 InLineLocalPosition,
+	float2 InViewSize,
+	float2 InJitterPixels,
+	Texture2D<uint> InVisibilityTriangleIndex)
+{
+	const float2 PixelPosition = InLinePixelPosition - InJitterPixels;
+	const int2 SamplePosition = int2(floor(PixelPosition));
+	if (any(SamplePosition < 0) || any(SamplePosition >= int2(InViewSize)))
+	{
+		return false;
+	}
+
+	const uint TriangleIndex = UnpackTriangleIndex(InVisibilityTriangleIndex.Load(int3(SamplePosition, 0)));
+	if (TriangleIndex == NoTriangle)
+	{
+		return false;
+	}
+
+	return IsOccludedByTriangle(TriangleIndex, InLineLocalPosition, PixelPosition);
+}

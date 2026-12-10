@@ -1,0 +1,76 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "DynamicMeshSelectionTriangleVisibility.ush"
+#include "DynamicMeshSelectableSelectionMask.ush"
+#include "DynamicMeshSelectableLineOverlayAttributes.ush"
+
+uint NumLines;
+uint bSelectableIndexIsLineIndex;
+uint NumSelectablesPerLine;
+uint bRequireAllSelectablesPerLine;
+uint MaxVertexID;
+uint bUseFrontFacingLineMask;
+
+Buffer<uint> SelectablesPerLine;
+Buffer<uint> VertexIDPairPerLine;
+StructuredBuffer<float> SoftWeightPerVertexID;
+StructuredBuffer<uint> FrontFacingLineMask;
+
+RWBuffer<uint> OutLineOverlayAttributes;
+
+uint GetLineSelectionFlags(uint InLineIndex)
+{
+	if (bSelectableIndexIsLineIndex != 0u)
+	{
+		return (IsBitSet(SelectionMask, InLineIndex) ? LineSelectedFlag : 0u)
+			| (IsBitSet(HoverMask, InLineIndex) ? LineHoveredFlag : 0u);
+	}
+
+	if (NumSelectablesPerLine == 0u)
+	{
+		return 0u;
+	}
+
+	bool bAnySelected = false;
+	bool bAllSelected = true;
+	bool bAnyHovered = false;
+	bool bAllHovered = true;
+	for (uint SelectableSlot = 0u; SelectableSlot < NumSelectablesPerLine; ++SelectableSlot)
+	{
+		const uint SelectableIndex = SelectablesPerLine[InLineIndex * NumSelectablesPerLine + SelectableSlot];
+		const bool bSelected = IsBitSet(SelectionMask, SelectableIndex);
+		const bool bHovered = IsBitSet(HoverMask, SelectableIndex);
+		bAnySelected = bAnySelected || bSelected;
+		bAllSelected = bAllSelected && bSelected;
+		bAnyHovered = bAnyHovered || bHovered;
+		bAllHovered = bAllHovered && bHovered;
+	}
+
+	const bool bLineSelected = bRequireAllSelectablesPerLine != 0u ? bAllSelected : bAnySelected;
+	const bool bLineHovered = bRequireAllSelectablesPerLine != 0u ? bAllHovered : bAnyHovered;
+	return (bLineSelected ? LineSelectedFlag : 0u) | (bLineHovered ? LineHoveredFlag : 0u);
+}
+
+float LoadSoftWeight(uint InVertexID)
+{
+	return InVertexID < MaxVertexID ? SoftWeightPerVertexID[InVertexID] : 0.0f;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void DeriveLineOverlayAttributesCS(uint3 InDispatchThreadId : SV_DispatchThreadID)
+{
+	const uint LineIndex = InDispatchThreadId.x;
+	if (LineIndex >= NumLines)
+	{
+		return;
+	}
+
+	const uint LineVertexBase = LineIndex * 2u;
+	const uint AttributeBase = LineIndex * 3u;
+	const bool bBackFacing = !IsFrontFacing(bUseFrontFacingLineMask, FrontFacingLineMask, LineIndex);
+	OutLineOverlayAttributes[AttributeBase + 0u] = GetLineSelectionFlags(LineIndex) | (bBackFacing ? LineBackFacingFlag : 0u);
+	OutLineOverlayAttributes[AttributeBase + 1u] = asuint(LoadSoftWeight(VertexIDPairPerLine[LineVertexBase]));
+	OutLineOverlayAttributes[AttributeBase + 2u] = asuint(LoadSoftWeight(VertexIDPairPerLine[LineVertexBase + 1u]));
+}

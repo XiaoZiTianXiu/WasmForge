@@ -1,0 +1,184 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#ifndef INPUT_TYPE
+	#define INPUT_TYPE 0 // INPUT_TYPE_GBUFFER
+#endif
+
+#include "../RayTracing/RayTracingLightSampling.ush"
+#include "../ReflectionEnvironmentShared.ush"
+#include "../LightGridCommon.ush"
+#include "LumenPTRayTracing.ush"
+#include "LumenPTLightSampler.ush"
+#include "../MegaLights/MegaLightsMaterial.ush"
+#include "../MegaLights/MegaLightsShading.ush"
+
+float3 SampleSky(float3 Direction)
+{
+	float3 SkyRadiance = 0.0;
+
+	if (ReflectionStruct.SkyLightParameters.y > 0)
+	{
+		float SkyAverageBrightness = 1.0;
+		SkyRadiance = GetSkyLightReflection(Direction, /*Roughness*/ 0.0, SkyAverageBrightness);
+	}
+
+	return SkyRadiance;
+}
+
+float2 RayHitRayBias;
+float2 GBufferRayBias;
+
+#if !COMPUTESHADER
+FMegaLightsMaterial GetMegaLightsMaterialFromPayload(in FPackedMaterialClosestHitPayload Payload)
+{
+	// #LUMEN_PT_TODO: support Substrate-Adaptive
+	const FGBufferData GBuffer = GetGBufferDataFromPayload(Payload);
+	return LoadMaterialFromGBufferData(GBuffer, ConvertToDeviceZ(GBuffer.Depth));
+}
+#endif // !COMPUTESHADER
+
+/*
+ * Lighting wrapper, which returns lighting composited into scene color in pre-exposed space
+ * RGB: diffuse + specular lighting, A: scatterable lighting luminance for subsurface passes
+ */
+float4 LumenPTGetSceneLighting(
+	float3 TranslatedWorldPosition,
+	float3 CameraVector,
+	FMegaLightsMaterial Material,
+	FDeferredLightData LightData,
+	uint ForwardLightIndex)
+{
+	float AmbientOcclusion = 1.0;
+	float4 LightAttenuation = 1.0;
+	float Dither = 0.5;
+	uint2 ScreenCoord = 0;
+	float SurfaceShadow = 1.0;
+
+	FDeferredLightingSplit SplitLighting = GetMegaLightsSplitLighting(
+		TranslatedWorldPosition,
+		CameraVector,
+		Material,
+		AmbientOcclusion,
+		ForwardLightIndex,
+		LightData,
+		LightAttenuation,
+		Dither,
+		ScreenCoord,
+		SurfaceShadow);
+
+	float LightingScale = View.PreExposure;
+
+	if (LightData.IESAtlasIndex >= 0)
+	{
+		LightingScale *= ComputeLightProfileMultiplier(TranslatedWorldPosition, LightData.TranslatedWorldPosition, -LightData.Direction, LightData.Tangent, LightData.IESAtlasIndex);
+	}
+
+	FLightAccumulator LightAccumulator = (FLightAccumulator)0;
+	LightAccumulator_AddSplit(LightAccumulator, SplitLighting.DiffuseLighting.xyz, SplitLighting.SpecularLighting.xyz, /*ScatterableLight*/ SplitLighting.DiffuseLighting.xyz, /*CommonMultiplier*/ LightingScale, Material.bNeedsSeparateSubsurfaceLightAccumulation);
+	return LightAccumulator_GetResult(LightAccumulator);
+}
+
+float3 SampleDirectLighting(
+	RaytracingAccelerationStructure TLAS,
+	StructuredBuffer<FHitGroupRootConstants> HitGroupData,
+	StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata,
+	RWStructuredBuffer<uint> RWInstanceHitCountBuffer,
+	bool bGBufferRay,
+	float3 ViewDirection,
+	float3 TranslatedWorldPosition,
+	float3 GeometryWorldNormal,
+	FMegaLightsMaterial Material,
+	inout FRandomSequence RandSequence)
+{
+	float3 CameraVector = -ViewDirection;
+
+	FCulledWorldLightList CullData = GetCulledWorldLightList(TranslatedWorldPosition);
+
+	FLightSampler LightSampler = InitLightSampler(RandSequence.Get1D());
+
+	// Local lights
+	FLocalLightIterator LocalLightIterator = InitLocalLightIterator(CullData.NumLights, RandSequence.Get1D());
+	while (LocalLightIterator.HasNext())
+	{
+		const uint LightIndex = CullData.GetForwardLightIndex(LocalLightIterator.GetIndex());
+		const FDeferredLightData LightData = GetRayTracedLightData(LightIndex, /*bApplyIndirectLightScale*/ !bGBufferRay);
+
+		if (PassesLightGridEnergyCull(LightData, TranslatedWorldPosition, ForwardLightStruct.LightCullingMinSampleWeightEstimate))
+		{
+			const float4 SceneLighting = LumenPTGetSceneLighting(TranslatedWorldPosition, CameraVector, Material, LightData, LightIndex);
+			AddLightSample(LightSampler, LightIndex, LocalLightIterator.GetInvProbability(), SceneLighting, ForwardLightStruct.LightCullingMinSampleWeight);
+		}
+
+		LocalLightIterator.Next();
+	}
+
+	// Directional lights
+	for (uint DirectionalLightIndex = 0; DirectionalLightIndex < ForwardLightStruct.NumDirectionalLights; ++DirectionalLightIndex)
+	{
+		const uint LightIndex = ForwardLightStruct.DirectionalLightIndices[DirectionalLightIndex];
+		const FDeferredLightData LightData = GetRayTracedDirectionalLightData(LightIndex, /*bApplyIndirectLightScale*/ !bGBufferRay);
+
+		const float4 SceneLighting = LumenPTGetSceneLighting(TranslatedWorldPosition, CameraVector, Material, LightData, LightIndex);
+		AddLightSample(LightSampler, LightIndex, /*InvCandidateProbability*/ 1.0, SceneLighting, ForwardLightStruct.LightCullingMinSampleWeight);
+	}
+
+	float3 DirectLighting = 0.0;
+
+	FLightCandidateSample CandidateSample = LightSampler.GetCandidateSample();
+	if (CandidateSample.IsValid())
+	{
+		const FDeferredLightData LightData = GetRayTracedLightData(CandidateSample.LightIndex, /*bApplyIndirectLightScale*/ !bGBufferRay);
+
+		bool bRayHit = false;
+
+		if (LightData.bCastShadows)
+		{
+			float2 LightSampleUV = RandSequence.Get2D();
+
+			FShadowRay ShadowRay = SampleAreaLightDirection(
+				LightData,
+				TranslatedWorldPosition,
+				LightSampleUV);
+
+			FRayDesc Ray = (FRayDesc)0;
+			Ray.Origin = TranslatedWorldPosition;
+			Ray.Direction = ShadowRay.Direction;
+			Ray.TMin = 0.0;
+			Ray.TMax = max(ShadowRay.Distance - UnpackLightRayEndBias(GetForwardLightData(CandidateSample.LightIndex, /*EyeIndex*/ 0)), 0.0);
+
+			ApplyRayBias(Ray, GeometryWorldNormal, bGBufferRay ? GBufferRayBias : RayHitRayBias);
+
+			FRayCone RayCone = (FRayCone)0;
+
+			FRayTracedLightingContext RayContext = CreateRayTracedLightingContext(
+				RayCone,
+				uint2(0, 0),
+				0,
+				RAY_FLAG_NONE,
+				LUMEN_PT_MAX_TRAVERSAL_ITERATIONS,
+				/*bMeshSectionVisibilityTest*/ true);
+
+			RayContext.bAcceptFirstHitAndEndSearch = true;
+			RayContext.InstanceMask = RAY_TRACING_MASK_OPAQUE_SHADOW;
+			RayContext.bIsShadowRay = true;
+			RayContext.bForceOpaque = true;
+
+			RayContext.HitGroupData = HitGroupData;
+			RayContext.RayTracingSceneMetadata = RayTracingSceneMetadata;
+			RayContext.RWInstanceHitCountBuffer = RWInstanceHitCountBuffer;
+
+			FHitObjectRayResult TraceResult = TraceHitObject(TLAS, Ray, RayContext);
+			bRayHit = TraceResult.bHit;
+		}
+
+		if (!bRayHit)
+		{
+			DirectLighting += CandidateSample.Lighting.xyz * (LightSampler.WeightSum / CandidateSample.Weight);
+		}
+	}
+
+	return DirectLighting;
+}

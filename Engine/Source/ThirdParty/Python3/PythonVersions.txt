@@ -1,0 +1,17 @@
+# Python versions checked in under Engine/Source/ThirdParty/Python3 and Engine/Binaries/ThirdParty/Python3.
+# Read by Python3.Build.cs, PythonVersions.bat and python_versions.sh; CheckPythonVersions.py checks them against the tree.
+# Format: KEY=VALUE lines, no spaces or quotes. Lines starting with # are comments.
+#   DIR_<ver>      Folder under Python3 that holds <platform>/ for that version. "." is the unversioned folder.
+#   ABI_<ver>      How engine code links that version: versioned (python3XY) or stable (python3).
+#   DEFAULT        Version used when none is asked for.
+#   DEFAULT_<plat> Overrides DEFAULT for one platform: Win64, WinArm64, Mac or Linux.
+# Library and executable names aren't listed; they follow CPython's naming for the version.
+DIR_3.13=3.13
+ABI_3.13=versioned
+DEFAULT=3.13
+# Per-platform defaults, kept as markers for the next side-by-side upgrade: uncomment one and point it at the new
+# version to switch that platform first.
+#DEFAULT_Win64=3.13
+#DEFAULT_WinArm64=3.13
+#DEFAULT_Linux=3.13
+#DEFAULT_Mac=3.13

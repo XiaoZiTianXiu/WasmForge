@@ -1,0 +1,21 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "SceneData.ush"
+
+uint2 GetMeshPaintTextureDescriptor(FPrimitiveSceneData PrimitiveData)
+{
+	return PrimitiveData.MeshPaintTextureDescriptor;
+}
+
+uint GetMeshPaintTextureCoordinateIndex(FPrimitiveSceneData PrimitiveData)
+{
+	return GetMeshPaintTextureDescriptor(PrimitiveData).y >> 30;
+}
+
+bool GetMeshPaintTextureDescriptorIsValid(FPrimitiveSceneData PrimitiveData)
+{
+	return GetMeshPaintTextureDescriptor(PrimitiveData).x != 0;
+}

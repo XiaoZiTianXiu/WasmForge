@@ -1,0 +1,114 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================================
+	RayTracingInstanceCopy.usf: Build ray tracing instances in the GPU 
+===============================================================================================*/
+
+#include "RayTracingInstanceBufferCommon.ush"
+
+uint BaseGroupDescriptorIndex;
+uint BaseInstanceDescriptorIndex;
+
+ByteAddressBuffer AccelerationStructureAddresses;
+// Transforms are float3x4 row-major matrices stored as 3 float4
+// because of FXC matrix packing issues when using StructuredBuffer<float3x4>
+StructuredBuffer<float4> InstanceTransforms;
+
+void ProcessInstance(FRayTracingInstanceDescriptor InputDesc)
+{
+	bool bCulled = false;
+
+#if USE_GPUSCENE
+	FInstanceSceneData InstanceSceneData = GetInstanceSceneData(InputDesc.GPUSceneInstanceOrTransformIndex);
+	FPrimitiveSceneData PrimitiveData = GetPrimitiveData(InstanceSceneData.PrimitiveId);
+
+	float4x4 LocalToTranslatedWorld4x4 = DFFastToTranslatedWorld(InstanceSceneData.LocalToWorld, GetRayTracingPreViewTranslation());
+
+#if GPU_CULLING
+	bCulled = CullInstance(InstanceSceneData, PrimitiveData, LocalToTranslatedWorld4x4);
+#endif // GPU_CULLING
+
+	const float3x4 LocalToTranslatedWorld = MakeRayTracingInstanceTransform(LocalToTranslatedWorld4x4);
+#else // !USE_GPUSCENE
+	float3x4 LocalToTranslatedWorld;
+	LocalToTranslatedWorld[0] = InstanceTransforms[InputDesc.GPUSceneInstanceOrTransformIndex * 3 + 0];
+	LocalToTranslatedWorld[1] = InstanceTransforms[InputDesc.GPUSceneInstanceOrTransformIndex * 3 + 1];
+	LocalToTranslatedWorld[2] = InstanceTransforms[InputDesc.GPUSceneInstanceOrTransformIndex * 3 + 2];
+#endif // !USE_GPUSCENE
+
+	if (bCulled)
+	{
+#	if COMPACT_OUTPUT
+		// when using compaction don't need to write inactive instances
+		return;
+#	endif
+	}
+	else
+	{
+		AllocateRayTracingInstanceOutputSlot(InputDesc);
+	}
+
+	if (InputDesc.OutputDescriptorIndex >= MaxNumInstances)
+	{
+		return;
+	}
+
+	uint2 BlasAddress = 0;
+
+	if (!bCulled)
+	{
+		BlasAddress = AccelerationStructureAddresses.Load2(InputDesc.AccelerationStructureIndex * 8);
+	}
+
+#if USE_GPUSCENE
+	const bool bGPUScene = true;
+#else
+	const bool bGPUScene = false;
+#endif
+	WriteRayTracingInstance(InputDesc, LocalToTranslatedWorld, BlasAddress, bCulled, bGPUScene);
+}
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void RayTracingBuildInstanceBufferCS(uint GroupThreadIndex : SV_GroupIndex, uint3 GroupId : SV_GroupID)
+{
+	const uint GroupIndex = GetUnWrappedDispatchGroupId(GroupId);
+	const uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE);
+
+#if SUPPORT_INSTANCE_GROUPS
+	if (GroupIndex >= NumGroups)
+	{
+		return;
+	}
+
+	const FRayTracingInstanceGroupDesc Group = LoadRayTracingInstanceGroup(BaseGroupDescriptorIndex + GroupIndex);
+
+	uint InstanceDescIndex = Group.BaseInstanceDescriptorIndex;
+
+	if (!Group.bIsRLEPacked)
+	{
+		InstanceDescIndex += GroupThreadIndex;
+	}
+
+	if (InstanceDescIndex >= NumInstanceDescriptors)
+	{
+		return;
+	}
+
+	FRayTracingInstanceDescriptor InputDesc = InstanceDescriptors[BaseInstanceDescriptorIndex + InstanceDescIndex];
+	ApplyRayTracingInstanceGroupOffset(InputDesc, Group, GroupThreadIndex);
+	ApplyOutputDescriptorOffset(InputDesc);
+
+	ProcessInstance(InputDesc);
+#else
+	if (Index >= NumInstanceDescriptors)
+	{
+		return;
+	}
+
+	FRayTracingInstanceDescriptor InputDesc = InstanceDescriptors[BaseInstanceDescriptorIndex + Index];
+	ApplyOutputDescriptorOffset(InputDesc);
+
+	ProcessInstance(InputDesc);
+#endif
+}

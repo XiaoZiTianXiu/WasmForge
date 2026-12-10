@@ -1,0 +1,24 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "riglogic/riglogic/Configuration.h"
+
+#include <cstdint>
+
+namespace rl4 {
+
+struct Stats {
+    CalculationType calculationType;
+    FloatingPointType floatingPointType;
+    std::uint16_t rbfSolverCount;
+    std::uint16_t mlOperationCount;
+    std::uint16_t psdCount;
+    std::uint16_t blendShapeChannelCount;
+    std::uint16_t animatedMapCount;
+    std::uint16_t jointCount;
+    std::uint32_t jointDeltaValueCount;
+};
+
+}  // namespace rl4

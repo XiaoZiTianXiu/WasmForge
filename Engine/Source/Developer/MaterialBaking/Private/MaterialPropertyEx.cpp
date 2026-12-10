@@ -1,0 +1,22 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "MaterialPropertyEx.h"
+#include "UObject/NameTypes.h"
+
+const FMaterialPropertyEx FMaterialPropertyEx::ClearCoatBottomNormal(TEXT("ClearCoatBottomNormal"));
+const FMaterialPropertyEx FMaterialPropertyEx::TransmittanceColor(TEXT("TransmittanceColor"));
+
+FString FMaterialPropertyEx::ToString() const
+{
+	if (!IsCustomOutput())
+	{
+		const UEnum* Enum = StaticEnum<EMaterialProperty>();
+		FName Name = Enum->GetNameByValue(Type);
+		FString TrimmedName = Name.ToString();
+		TrimmedName.RemoveFromStart(TEXT("MP_"), ESearchCase::CaseSensitive);
+		return TrimmedName;
+	}
+
+	return CustomOutput.ToString();
+}

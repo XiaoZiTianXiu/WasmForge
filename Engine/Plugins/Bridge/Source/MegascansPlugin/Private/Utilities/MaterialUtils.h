@@ -1,0 +1,20 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+#pragma once
+
+#include "Containers/Array.h"
+
+class AStaticMeshActor;
+class UMaterialInstanceConstant;
+struct FUAssetMeta;
+
+class FMaterialUtils
+{
+public:
+	static UMaterialInstanceConstant* CreateInstanceMaterial(const FString& MasterMaterialPath, const FString& InstanceDestination, const FString& AssetName);
+	static bool ShouldOverrideMaterial(const FString& AssetType);
+	static TArray<AStaticMeshActor*> ApplyMaterialToSelection(const FString& InstancePath );
+	static UMaterialInstanceConstant* CreateMaterialOverride(FUAssetMeta AssetMetaData);
+	static void ApplyMaterialInstance(FUAssetMeta AssetMetaData, UMaterialInstanceConstant* MaterialInstance);	
+
+};

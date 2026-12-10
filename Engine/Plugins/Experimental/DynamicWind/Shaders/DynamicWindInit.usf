@@ -1,0 +1,134 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#include "/Plugin/DynamicWind/Shared/DynamicWindCommon.h"
+
+#ifndef DYNAMIC_WIND_DEBUG_PIPELINE
+#define DYNAMIC_WIND_DEBUG_PIPELINE 0
+#endif
+
+///////////////////////////////////////////////////////////////////////////////
+
+RWStructuredBuffer<uint>	SlotBitmapBuffer;
+uint						SlotBitmapBaseOffset;
+uint						SlotBitmapNumWords;
+
+[numthreads(64, 1, 1)]
+void SlotBitmapClearMain(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Idx = DispatchThreadId.x;
+	if (Idx >= SlotBitmapNumWords)
+	{
+		return;
+	}
+
+	SlotBitmapBuffer[SlotBitmapBaseOffset + Idx] = 0u;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Persistent TrackSlots buffer can carry stale state across re-registration
+// (e.g. recreate-render-state). Reset the asset's range to EMPTY on registration.
+
+RWStructuredBuffer<FDynamicWindTrackSlot>	TrackSlotsBuffer;
+uint										SlotClearStart;
+uint										SlotClearCount;
+
+[numthreads(64, 1, 1)]
+void SlotClearInitMain(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Idx = DispatchThreadId.x;
+	if (Idx >= SlotClearCount)
+	{
+		return;
+	}
+
+	FDynamicWindTrackSlot Empty = (FDynamicWindTrackSlot)0;
+	Empty.SkinningDataOffset = 0xFFFFFFFFu; // INVALID_INSTANCE_PAYLOAD_OFFSET
+	TrackSlotsBuffer[SlotClearStart + Idx] = Empty;
+}
+
+// =============================================================================
+
+RWStructuredBuffer<FDynamicWindHashEntry>	HashTableBuffer;
+uint										NumHashEntries;
+
+[numthreads(64, 1, 1)]
+void HashClearMain(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Idx = DispatchThreadId.x;
+	if (Idx >= NumHashEntries)
+	{
+		return;
+	}
+
+	HashTableBuffer[Idx].Key  = DYNAMIC_WIND_HASH_EMPTY;
+	HashTableBuffer[Idx].Slot = DYNAMIC_WIND_INVALID_SLOT;
+}
+
+// =============================================================================
+// Per-asset high-water for elastic trim. One thread per asset: scan the occupancy bitmap and write
+// the highest occupied relative slot + 1 into the demand buffer's HIGHWATER slot (read back with
+// UNMET). No per-slot atomics. Runs after Reconcile/Sweep, so the bitmap is final for the frame.
+// =============================================================================
+StructuredBuffer<FDynamicWindAssetInfo> HighWaterAssetInfos;
+StructuredBuffer<uint>                  HighWaterBitmap;
+RWBuffer<uint>                          HighWaterOut;
+uint                                    HighWaterNumAssets;
+
+#if DYNAMIC_WIND_DEBUG_PIPELINE
+// Per-asset occupancy audit: a set bit whose slot is not ALIVE is a leaked slot the allocator can never hand out.
+StructuredBuffer<FDynamicWindTrackSlot> HighWaterTrackSlots;
+RWBuffer<uint>                          DebugCounters;
+#endif
+
+[numthreads(64, 1, 1)]
+void HighWaterMain(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint AssetIndex = DispatchThreadId.x;
+	if (AssetIndex >= HighWaterNumAssets)
+	{
+		return;
+	}
+
+	const FDynamicWindAssetInfo Asset = HighWaterAssetInfos[AssetIndex];
+	const uint NumWords = (Asset.NumCommittedSlots + 31u) / 32u;
+
+	uint High = 0u;
+#if DYNAMIC_WIND_DEBUG_PIPELINE
+	uint OccupiedBits = 0u;
+	uint LeakedBits = 0u;
+#endif
+	for (uint Word = 0u; Word < NumWords; ++Word)
+	{
+		const uint Bits = HighWaterBitmap[Asset.SlotBitmapBaseOffset + Word];
+		if (Bits != 0u)
+		{
+			High = Word * 32u + firstbithigh(Bits) + 1u;
+		}
+
+#if DYNAMIC_WIND_DEBUG_PIPELINE
+		OccupiedBits += countbits(Bits);
+		uint RemainingBits = Bits;
+		while (RemainingBits != 0u)
+		{
+			const uint Bit = firstbitlow(RemainingBits);
+			RemainingBits &= RemainingBits - 1u;
+			const FDynamicWindTrackSlot Slot = HighWaterTrackSlots[Asset.SlotPoolBaseOffset + Word * 32u + Bit];
+			if ((Slot.Flags & DYNAMIC_WIND_SLOT_FLAG_ALIVE) == 0u)
+			{
+				++LeakedBits;
+			}
+		}
+#endif
+	}
+
+	HighWaterOut[AssetIndex * DYNAMIC_WIND_PER_ASSET_DEMAND_STRIDE + DYNAMIC_WIND_PER_ASSET_DEMAND_HIGHWATER] = High;
+
+#if DYNAMIC_WIND_DEBUG_PIPELINE
+	const uint DebugAssetBase = DYNAMIC_WIND_DEBUG_NUM_COUNTERS + AssetIndex * DYNAMIC_WIND_DEBUG_ASSET_STRIDE;
+	DebugCounters[DebugAssetBase + DYNAMIC_WIND_DEBUG_ASSET_OCCUPIED_BITS] = OccupiedBits;
+	DebugCounters[DebugAssetBase + DYNAMIC_WIND_DEBUG_ASSET_LEAKED_BITS] = LeakedBits;
+#endif
+}

@@ -1,0 +1,105 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "RayTracingDirectionalLight.ush"
+#include "RayTracingRectLight.ush"
+#include "RayTracingSphereLight.ush"
+#include "RayTracingCapsuleLight.ush"
+
+struct FShadowRay
+{
+	float3 Direction;
+	float Distance;
+	bool bValid;		// Invalid rays fallback to tracing to the center of the area light
+};
+
+FShadowRay SampleAreaLightDirection(
+	FDeferredLightData LightData,
+	float3 TranslatedWorldPosition,
+	float2 LightSampleUV)
+{
+	// Unused - can set it to 0
+	float3 WorldNormal = float3(0, 0, 0);
+
+	float3 RayOrigin = TranslatedWorldPosition;
+	float RayTMin = 0.0;
+	float RayPdf = 0.0;
+
+	FShadowRay ShadowRay;
+	ShadowRay.bValid = false;
+	ShadowRay.Direction = float3(0, 0, 0);
+	ShadowRay.Distance = 0.0;
+
+	const FLightShaderParameters LightParameters = ConvertToLightShaderParameters(LightData);
+
+	if (LightData.bRectLight)
+	{
+		ShadowRay.bValid = GenerateRectLightOcclusionRay(
+			LightParameters,
+			TranslatedWorldPosition, 
+			WorldNormal,
+			LightSampleUV,
+			/*out*/ RayOrigin,
+			/*out*/ ShadowRay.Direction,
+			/*out*/ RayTMin,
+			/*out*/ ShadowRay.Distance,
+			/*out*/ RayPdf);
+	}
+	else if (!LightData.bRadialLight)
+	{
+		GenerateDirectionalLightOcclusionRay(
+			LightParameters,
+			TranslatedWorldPosition, 
+			WorldNormal,
+			LightSampleUV,
+			/*out*/ RayOrigin,
+			/*out*/ ShadowRay.Direction,
+			/*out*/ RayTMin,
+			/*out*/ ShadowRay.Distance);
+
+		ShadowRay.bValid = true;
+	}
+	else if (LightParameters.SourceLength > 0.0) // point or spot light
+	{
+		ShadowRay.bValid = GenerateCapsuleLightOcclusionRayWithSolidAngleSampling(
+			LightParameters,
+			TranslatedWorldPosition, 
+			WorldNormal,
+			LightSampleUV,
+			/*out*/ RayOrigin,
+			/*out*/ ShadowRay.Direction,
+			/*out*/ RayTMin,
+			/*out*/ ShadowRay.Distance,
+			/*out*/ RayPdf);
+	}
+	else
+	{
+		ShadowRay.bValid = GenerateSphereLightOcclusionRayWithSolidAngleSampling(
+			LightParameters,
+			TranslatedWorldPosition, 
+			WorldNormal,
+			LightSampleUV,
+			/*out*/ RayOrigin,
+			/*out*/ ShadowRay.Direction,
+			/*out*/ RayTMin,
+			/*out*/ ShadowRay.Distance,
+			/*out*/ RayPdf);
+	}
+
+	if (!ShadowRay.bValid)
+	{
+		// Ray tracing pipeline is not really set up to handle invalid samples.
+		// Replace what we got with a valid sample so that the rest of the code can
+		// still estimate a valid shadow fraction. Forcing the sample to be always
+		// occluded would add noise in unshadowed regions, and forcing the sample to
+		// count as un-occluded would add light leaks in occluded regions.
+		// This seems like the simplest workaround for now.
+		float3 ToLight = LightParameters.TranslatedWorldPosition - TranslatedWorldPosition;
+		ShadowRay.Distance = length(ToLight);
+		ShadowRay.Direction = ToLight * rcp(ShadowRay.Distance);
+	}
+
+	return ShadowRay;
+}

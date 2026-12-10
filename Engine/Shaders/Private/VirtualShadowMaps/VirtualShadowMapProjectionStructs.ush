@@ -1,0 +1,240 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "../LargeWorldCoordinates.ush"
+#include "../ByteBuffer.ush"
+#include "/Engine/Shared/VirtualShadowMapDefinitions.h"
+#include "VirtualShadowMapHandle.ush"
+
+// Fast path for loading from constant buffer. See FVSMProjectionDataUniformBuffer
+#ifndef VSM_PROJECTION_DATA_UB
+#define VSM_PROJECTION_DATA_UB 0
+#endif
+
+#define VSM_PSD_OFFSET_RESOLUTION_LOD_BIAS 252 // todo: should use structuredbuffer or improvised offsetof instead
+#define VSM_PSD_OFFSET_LIGHT_TYPE 220
+
+// Rougly the same structure as in VirtualShadowMapArray.h, with some logic around LWC values
+struct FVirtualShadowMapProjectionShaderData
+{
+	float4x4 ShadowViewToClipMatrix;
+	float4x4 TranslatedWorldToShadowUVMatrix;
+	float4x4 ShadowUVToTranslatedWorldMatrix;
+	float4x4 TranslatedWorldToShadowUVNormalMatrix;
+
+	float3 LightDirection;
+	uint LightType;		// Matches ELightComponentType via defines in SSDDefinitions.ush
+
+	FDFVector3 PreViewTranslation;
+	float LightRadius;
+	float ResolutionLodBias;
+
+	float3 ClipmapWorldOriginOffset; // Clipmap origin, in shadow translated world
+
+	int2 ClipmapCornerRelativeOffset;
+	int ClipmapLevel;					// "Absolute" level, can be negative
+	int ClipmapLevelCountRemaining;		// Remaining levels, relative to this one
+	uint ClipmapLevelIndex;				// Level index, relative to the base level
+
+	uint Flags;
+	float ClipmapLevelWPODistanceDisabledThresholdSquared;
+	float LightSourceRadius;
+	float TexelDitherScale; // Per-light additional dither filtering
+	uint MinMipLevel; // Minimum mip level that is used for this mip chain (only valid for local lights)
+
+	int SceneRendererPrimaryViewId;
+	int PersistentViewId;
+
+	int LightId;
+
+	float2 DynamicDepthCullRange;
+
+	// Derived data for convenience when passing the structure around
+	FVirtualShadowMapHandle VirtualShadowMapHandle;
+	bool bUnCached; // see VSM_PROJ_FLAG_UNCACHED
+	bool bUnreferenced; // see VSM_PROJ_FLAG_UNREFERENCED
+	bool bIsCoarseClipLevel; // see VSM_PROJ_FLAG_IS_COARSE_CLIP_LEVEL
+	bool bHasPrefilteredDistant; // see VSM_PROJ_FLAG_HAS_PREFILTERED_DISTANT;
+	bool bUseReceiverMask; // see VSM_PROJ_FLAG_USE_RECEIVER_MASK
+	bool bForceCacheDynamicCoarse; // see VSM_PROJ_FLAG_FORCE_CACHE_DYNAMIC_COARSE
+};
+
+
+#if COMPILER_SUPPORTS_HLSL2021
+struct FByteAddressBufferReader
+{
+	ByteAddressBuffer Buffer;
+	uint EntryOffset;
+};
+uint  Load (FByteAddressBufferReader Reader, uint EntryOffset, uint FieldOffset) { return Reader.Buffer.Load (EntryOffset + FieldOffset); }
+uint2 Load2(FByteAddressBufferReader Reader, uint EntryOffset, uint FieldOffset) { return Reader.Buffer.Load2(EntryOffset + FieldOffset); }
+uint3 Load3(FByteAddressBufferReader Reader, uint EntryOffset, uint FieldOffset) { return Reader.Buffer.Load3(EntryOffset + FieldOffset); }
+uint4 Load4(FByteAddressBufferReader Reader, uint EntryOffset, uint FieldOffset) { return Reader.Buffer.Load4(EntryOffset + FieldOffset); }
+DEFINE_BUFFER_READER(FByteAddressBufferReader)
+
+FByteAddressBufferReader MakeProjectionDataBufferReader(ByteAddressBuffer Buffer, FVirtualShadowMapHandle VirtualShadowMapHandle)
+{
+	FByteAddressBufferReader Reader;
+	Reader.Buffer = Buffer;
+	Reader.EntryOffset = VirtualShadowMapHandle.GetDataIndex() * VSM_PSD_STRIDE;
+	return Reader;
+}
+#endif
+
+#if COMPILER_SUPPORTS_HLSL2021
+// Can load from any entry reader that implements LoadAndIncrementOffset. (see DEFINE_BUFFER_READER)
+template<typename TReader>
+FVirtualShadowMapProjectionShaderData DecodeVirtualShadowMapProjectionData(TReader ProjectionData, FVirtualShadowMapHandle VirtualShadowMapHandle)
+#else
+FVirtualShadowMapProjectionShaderData DecodeVirtualShadowMapProjectionData(ByteAddressBuffer ProjectionData, FVirtualShadowMapHandle VirtualShadowMapHandle)
+#endif
+{
+	FVirtualShadowMapProjectionShaderData Result;
+	Result.VirtualShadowMapHandle = VirtualShadowMapHandle;
+
+#if COMPILER_SUPPORTS_HLSL2021
+	const uint VSMOffset = ProjectionData.EntryOffset;
+#else
+	const uint VSMOffset = VirtualShadowMapHandle.GetDataIndex() * VSM_PSD_STRIDE;
+#endif
+
+	uint FieldOffset = 0;
+	LoadAndIncrementOffset(Result.ShadowViewToClipMatrix, ProjectionData, VSMOffset, FieldOffset);
+	LoadAndIncrementOffset(Result.TranslatedWorldToShadowUVMatrix, ProjectionData, VSMOffset, FieldOffset);
+	LoadAndIncrementOffset(Result.ShadowUVToTranslatedWorldMatrix, ProjectionData, VSMOffset, FieldOffset);
+	LoadAndIncrementOffset(Result.TranslatedWorldToShadowUVNormalMatrix, ProjectionData, VSMOffset, FieldOffset);
+
+	// NOTE: Stick with struct-element-sized loads for the moment since we may only be using subsets
+	// of the data in the calling code and we want to ensure the compiler has simple DCE options.
+	LoadAndIncrementOffset(Result.LightDirection, ProjectionData, VSMOffset, FieldOffset);
+	LoadAndIncrementOffset(Result.LightType, ProjectionData, VSMOffset, FieldOffset);
+	checkSlow(VSM_PSD_OFFSET_LIGHT_TYPE == FieldOffset);
+		 
+	float3 PreViewTranslationHigh;
+	LoadAndIncrementOffset(PreViewTranslationHigh, ProjectionData, VSMOffset, FieldOffset);
+	LoadAndIncrementOffset(Result.LightRadius, ProjectionData, VSMOffset, FieldOffset);
+
+	float3 PreViewTranslationLow;
+	LoadAndIncrementOffset(PreViewTranslationLow, ProjectionData, VSMOffset, FieldOffset);
+	checkSlow(VSM_PSD_OFFSET_RESOLUTION_LOD_BIAS == FieldOffset);
+	LoadAndIncrementOffset(Result.ResolutionLodBias, ProjectionData, VSMOffset, FieldOffset);
+
+	LoadAndIncrementOffset(Result.ClipmapWorldOriginOffset, ProjectionData, VSMOffset, FieldOffset);
+	LoadAndIncrementOffset(Result.LightSourceRadius, ProjectionData, VSMOffset, FieldOffset);
+	
+	LoadAndIncrementOffset(Result.ClipmapCornerRelativeOffset, ProjectionData, VSMOffset, FieldOffset);
+
+	uint ClipmapLevel_ClipmapLevelCountRemaining = 0;
+	LoadAndIncrementOffset(ClipmapLevel_ClipmapLevelCountRemaining, ProjectionData, VSMOffset, FieldOffset);
+	if (int(ClipmapLevel_ClipmapLevelCountRemaining) != -1)
+	{
+		Result.ClipmapLevel						= int(ClipmapLevel_ClipmapLevelCountRemaining >> 16u) - VSM_PACKED_CLIP_LEVEL_BIAS;
+		Result.ClipmapLevelCountRemaining		= int(ClipmapLevel_ClipmapLevelCountRemaining & 0xFFu);
+		Result.ClipmapLevelIndex				= (ClipmapLevel_ClipmapLevelCountRemaining >> 8u) & 0xFFu;
+	}
+	else
+	{
+		Result.ClipmapLevel						= VSM_PACKED_CLIP_LEVEL_BIAS;
+		Result.ClipmapLevelCountRemaining		= -1;
+		Result.ClipmapLevelIndex				= 0;
+	}
+	uint PackedCullingViewId;
+	LoadAndIncrementOffset(PackedCullingViewId, ProjectionData, VSMOffset, FieldOffset);
+
+	Result.SceneRendererPrimaryViewId = int(PackedCullingViewId >> 16u) - 1;
+	Result.PersistentViewId = int(PackedCullingViewId & 0xFFFFu) - 1;
+
+	LoadAndIncrementOffset(Result.Flags, ProjectionData, VSMOffset, FieldOffset);
+	LoadAndIncrementOffset(Result.ClipmapLevelWPODistanceDisabledThresholdSquared, ProjectionData, VSMOffset, FieldOffset);
+	
+	LoadAndIncrementOffset(Result.TexelDitherScale, ProjectionData, VSMOffset, FieldOffset);
+	LoadAndIncrementOffset(Result.MinMipLevel, ProjectionData, VSMOffset, FieldOffset);
+
+	LoadAndIncrementOffset(Result.LightId, ProjectionData, VSMOffset, FieldOffset);
+
+	LoadAndIncrementOffset(Result.DynamicDepthCullRange, ProjectionData, VSMOffset, FieldOffset);
+
+	// Computed data
+	Result.PreViewTranslation				= MakeDFVector3(PreViewTranslationHigh, PreViewTranslationLow);
+
+	Result.bUnCached = (Result.Flags & VSM_PROJ_FLAG_UNCACHED) != 0u;
+	Result.bUnreferenced = (Result.Flags & VSM_PROJ_FLAG_UNREFERENCED) != 0u;
+	Result.bIsCoarseClipLevel = (Result.Flags & VSM_PROJ_FLAG_IS_COARSE_CLIP_LEVEL) != 0u;
+	Result.bHasPrefilteredDistant = (Result.Flags & VSM_PROJ_FLAG_HAS_PREFILTERED_DISTANT) != 0U;
+	Result.bUseReceiverMask = (Result.Flags & VSM_PROJ_FLAG_USE_RECEIVER_MASK) != 0u;
+	Result.bForceCacheDynamicCoarse = (Result.Flags & VSM_PROJ_FLAG_FORCE_CACHE_DYNAMIC_COARSE) != 0;
+	
+	return Result;
+}
+
+FVirtualShadowMapProjectionShaderData GetVirtualShadowMapProjectionData(FVirtualShadowMapHandle VirtualShadowMapHandle, ByteAddressBuffer ProjectionDataBuffer)
+{
+#if COMPILER_SUPPORTS_HLSL2021
+	return DecodeVirtualShadowMapProjectionData(MakeProjectionDataBufferReader(ProjectionDataBuffer, VirtualShadowMapHandle), VirtualShadowMapHandle);
+#else
+	return DecodeVirtualShadowMapProjectionData(ProjectionDataBuffer, VirtualShadowMapHandle);
+#endif
+}
+
+
+#if VSM_PROJECTION_DATA_UB
+
+#if !COMPILER_SUPPORTS_HLSL2021
+#error HLSL 2021 required
+#endif
+
+uint ProjectionDataUBBaseId;
+uint ProjectionDataUBNumEntries;
+
+// Reader for projection data packed into uint4 rows of ProjectionDataUB.Data. Entries are row-aligned
+// (VSM_PSD_STRIDE is a whole number of rows), so EntryOffset is a row index rather than a byte offset.
+// FieldOffset is a literal after inlining, so the row offset and component fold to constants.
+struct FProjectionDataUniformBufferReader
+{
+	uint EntryOffset;
+};
+
+uint Load(FProjectionDataUniformBufferReader Reader, uint EntryOffset, uint FieldOffset)
+{
+	return ProjectionDataUB.Data[EntryOffset + (FieldOffset / 16u)][(FieldOffset / 4u) % 4u];
+}
+
+uint2 Load2(FProjectionDataUniformBufferReader Reader, uint EntryOffset, uint FieldOffset)
+{
+	return uint2(Load(Reader, EntryOffset, FieldOffset), Load(Reader, EntryOffset, FieldOffset + 4u));
+}
+
+uint3 Load3(FProjectionDataUniformBufferReader Reader, uint EntryOffset, uint FieldOffset)
+{
+	return uint3(Load2(Reader, EntryOffset, FieldOffset), Load(Reader, EntryOffset, FieldOffset + 8u));
+}
+
+uint4 Load4(FProjectionDataUniformBufferReader Reader, uint EntryOffset, uint FieldOffset)
+{
+	return uint4(Load3(Reader, EntryOffset, FieldOffset), Load(Reader, EntryOffset, FieldOffset + 12u));
+}
+DEFINE_BUFFER_READER(FProjectionDataUniformBufferReader)
+
+// Load from a uniform buffer. (see FVSMProjectionDataUniformBuffer)
+FVirtualShadowMapProjectionShaderData GetVirtualShadowMapProjectionDataFromUB(FVirtualShadowMapHandle VirtualShadowMapHandle)
+{
+	checkSlow(VirtualShadowMapHandle.GetDataIndex() >= ProjectionDataUBBaseId);
+	checkSlow(VirtualShadowMapHandle.GetDataIndex() < ProjectionDataUBBaseId + ProjectionDataUBNumEntries);
+	
+	FProjectionDataUniformBufferReader Reader;
+	Reader.EntryOffset = (VirtualShadowMapHandle.GetDataIndex() - ProjectionDataUBBaseId) * VSM_PSD_VEC4_STRIDE;
+	return DecodeVirtualShadowMapProjectionData(Reader, VirtualShadowMapHandle);
+}
+#endif // VSM_PROJECTION_DATA_UB
+
+FVirtualShadowMapProjectionShaderData GetVirtualShadowMapProjectionData(FVirtualShadowMapHandle VirtualShadowMapHandle)
+{
+#if VSM_PROJECTION_DATA_UB
+	return GetVirtualShadowMapProjectionDataFromUB(VirtualShadowMapHandle);
+#else
+	return GetVirtualShadowMapProjectionData(VirtualShadowMapHandle, VirtualShadowMap.ProjectionData);
+#endif
+}
+

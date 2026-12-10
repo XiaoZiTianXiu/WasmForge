@@ -1,0 +1,20 @@
+{
+    "Plugins": [
+        {
+            "Info": {
+                "Types": {
+                   "Hio_AVIFImage" : {
+                        "bases": ["HioImage"],
+                        "imageTypes": ["avif"],
+                        "precedence": 30
+                    }
+                }
+            },
+            "LibraryPath": "../../../../../Source/ThirdParty/USD/3.13/Mac/lib/hioAvif.dylib",
+            "Name": "hioAvif",
+            "ResourcePath": "resources",
+            "Root": "..",
+            "Type": "library"
+        }
+    ]
+}

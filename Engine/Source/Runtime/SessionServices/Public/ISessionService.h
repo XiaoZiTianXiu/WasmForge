@@ -1,0 +1,42 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CoreMinimal.h"
+
+/**
+ * Interface for application session services.
+ */
+class ISessionService
+{
+public:
+
+	/**
+	 * Checks whether the service is running.
+	 *
+	 * @return true if the service is running, false otherwise.
+	 * @see Start, Stop
+	 */
+	virtual bool IsRunning() = 0;
+
+	/**
+	 * Starts the service.
+	 *
+	 * @return true if the service was started, false otherwise.
+	 * @see IsRunning, Stop
+	 */
+	virtual bool Start() = 0;
+
+	/**
+	 * Stops the service.
+	 *
+	 * @see IsRunning, Start
+	 */
+	virtual void Stop() = 0;
+
+public:
+
+	/** Virtual destructor. */
+	virtual ~ISessionService() = default;
+};

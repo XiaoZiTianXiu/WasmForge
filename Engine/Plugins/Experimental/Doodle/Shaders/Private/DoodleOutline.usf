@@ -1,0 +1,36 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+Texture2D MaskTexture;
+SamplerState MaskSampler;
+float4 OutlineColor;
+int OutlineThickness;
+float2 TexelSize;
+float DisplayGamma;
+
+void MainPS(in noperspective float4 InUVAndScreenPos : TEXCOORD0, out float4 OutColor : SV_Target0)
+{
+	const float2 UV = InUVAndScreenPos.xy;
+	const float Value = MaskTexture.SampleLevel(MaskSampler, UV, 0).r;
+
+	float MaxNeighborValue = 0.0;
+
+	[loop]
+	for (int OffsetY = -OutlineThickness; OffsetY <= OutlineThickness; ++OffsetY)
+	{
+		[loop]
+		for (int OffsetX = -OutlineThickness; OffsetX <= OutlineThickness; ++OffsetX)
+		{
+			const float2 Offset = float2(OffsetX, OffsetY) * TexelSize;
+			MaxNeighborValue = max(MaxNeighborValue, MaskTexture.SampleLevel(MaskSampler, UV + Offset, 0).r);
+		}
+	}
+
+	const float Outline = saturate(MaxNeighborValue) * saturate(1.0 - Value);
+	const float3 Color = pow(OutlineColor.rgb, 1.0 / max(DisplayGamma, 1e-6)); // Apply gamma correction
+
+	const float Alpha = OutlineColor.a * Outline;
+	OutColor = float4(Color * Alpha, Alpha);
+}

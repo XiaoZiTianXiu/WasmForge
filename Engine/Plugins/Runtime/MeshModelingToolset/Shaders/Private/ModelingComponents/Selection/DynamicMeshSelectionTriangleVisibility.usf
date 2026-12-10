@@ -1,0 +1,73 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef THREAD_GROUP_SIZE
+#define THREAD_GROUP_SIZE 1
+#endif
+
+#include "DynamicMeshSelectionTriangleVisibility.ush"
+#include "DynamicMeshSelectableOcclusion.ush"
+
+float4x4 LocalToClip;
+
+float FrontFaceSign;
+uint bShowBackFaces;
+
+uint NumTriangles;
+uint NumSlotsPerTriangle;
+uint bElementIndexIsTriangleIndex;
+uint NumElements;
+
+Buffer<uint> ElementPerTriangleSlot;
+
+RWStructuredBuffer<uint> OutFrontFacingMask;
+
+void TriangleVisibilityVS(
+	in float3 InPosition : ATTRIBUTE0,
+	in uint InVertexID : SV_VertexID,
+	out nointerpolation uint OutTriangleIndex : TEXCOORD0,
+	out float4 OutPosition : SV_POSITION)
+{
+	OutTriangleIndex = InVertexID / 3u;
+	OutPosition = mul(float4(InPosition, 1.0f), LocalToClip);
+}
+
+void TriangleVisibilityPS(
+	in nointerpolation uint InTriangleIndex : TEXCOORD0,
+	in float4 InPosition : SV_POSITION,
+	in bool bInIsFrontFace : SV_IsFrontFace,
+	out uint OutTriangleIndex : SV_Target0,
+	out float2 OutDepthGradient : SV_Target1)
+{
+	const bool bFrontFacing = FrontFaceSign >= 0.0f ? bInIsFrontFace : !bInIsFrontFace;
+	if (bShowBackFaces == 0u && !bFrontFacing)
+	{
+		discard;
+	}
+
+	OutTriangleIndex = InTriangleIndex | (bFrontFacing ? 0u : BackFaceFlag);
+	OutDepthGradient = float2(ddx(InPosition.z), ddy(InPosition.z));
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SelectableFrontFacingCS(uint3 InDispatchThreadId : SV_DispatchThreadID)
+{
+	const uint TriangleIndex = InDispatchThreadId.x;
+	if (TriangleIndex >= NumTriangles || !IsTriangleFrontFacing(TriangleIndex))
+	{
+		return;
+	}
+
+	for (uint Slot = 0u; Slot < NumSlotsPerTriangle; ++Slot)
+	{
+		const uint ElementIndex = bElementIndexIsTriangleIndex != 0u
+			? TriangleIndex
+			: ElementPerTriangleSlot[TriangleIndex * NumSlotsPerTriangle + Slot];
+		if (ElementIndex < NumElements)
+		{
+			InterlockedOr(OutFrontFacingMask[ElementIndex >> 5u], 1u << (ElementIndex & 31u));
+		}
+	}
+}

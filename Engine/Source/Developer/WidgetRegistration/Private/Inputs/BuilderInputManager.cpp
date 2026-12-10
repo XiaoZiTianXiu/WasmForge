@@ -1,0 +1,28 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Inputs/BuilderInputManager.h"
+#include "BuilderCommandCreationManager.h"
+#include "Framework/Commands/UICommandInfo.h"
+
+FBuilderInputManager& FBuilderInputManager::Get()
+{
+	static FBuilderInputManager Manager;
+	return Manager;
+}
+
+void FBuilderInputManager::Initialize()
+{
+	FBuilderCommandCreationManager::Register();
+}
+
+void FBuilderInputManager::Shutdown()
+{
+	FBuilderCommandCreationManager::Unregister();
+}
+
+const FBuilderCommandCreationManager& FBuilderInputManager::GetCommandManager()
+{
+	static const FBuilderCommandCreationManager& CommandManager = FBuilderCommandCreationManager::Get();
+	return CommandManager;
+}

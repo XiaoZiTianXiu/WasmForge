@@ -1,0 +1,35 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+using HordeServer.Acls;
+using Microsoft.Extensions.Logging;
+
+namespace HordeServer.Plugins
+{
+	/// <summary>
+	/// Interface for plugin extensions to the global config object
+	/// </summary>
+	public interface IPluginConfig
+	{
+		/// <summary>
+		/// Called to fixup a plugin's configuration after deserialization
+		/// </summary>
+		/// <param name="configOptions">Options for configuring the plugin</param>
+		void PostLoad(PluginConfigOptions configOptions);
+	}
+
+	/// <summary>
+	/// Options passed to <see cref="IPluginConfig.PostLoad(PluginConfigOptions)"/>
+	/// </summary>
+	public record class PluginConfigOptions(ConfigVersion Version, IEnumerable<IPluginConfig> Plugins, AclConfig ParentAcl, ILogger? Logger = null);
+
+	/// <summary>
+	/// Empty implementation of <see cref="IPluginConfig"/>
+	/// </summary>
+	public sealed class EmptyPluginConfig : IPluginConfig
+	{
+		/// <inheritdoc/>
+		public void PostLoad(PluginConfigOptions configOptions)
+		{ }
+	}
+}

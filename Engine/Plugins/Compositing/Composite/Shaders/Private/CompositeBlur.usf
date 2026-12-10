@@ -1,0 +1,81 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Public/Platform.ush"
+
+#include "/Plugin/CompositeCore/Public/CompositeTextureSampling.ush"
+
+// See https://www.rastergrid.com/blog/2010/09/efficient-gaussian-blur-with-linear-sampling/
+
+Texture2D Input_Texture;
+SamplerState Input_Sampler;
+FScreenTransform SvPositionToInputTextureUV;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+uint SampleCount;
+float CenterWeight;
+float4 Samples[MAX_BLUR_RADIUS];
+
+// Decode before filtering and encode after; intermediates remain linear.
+uint WriteEncoding;
+float2 DisplayGamma;
+// Set when decoded input is written linear into an FP16 target.
+uint bClampToHalf;
+
+#if ALPHA_ONLY
+	#define BLUR_TYPE float
+	#define TO_BLUR_TYPE(x) (x).a
+#else
+	#define BLUR_TYPE float4
+	#define TO_BLUR_TYPE(x) (x)
+#endif
+
+float4 SampleInputTexture(float2 UV)
+{
+	// Normalized linear weights preserve the stored alpha convention.
+	FCompositeTextureSampling Sampling = MakeCompositeTextureSampling(
+		Input_Extent, float4(Input_UVViewportBilinearMin, Input_UVViewportBilinearMax),
+		READ_ENCODING, DisplayGamma.x, 0);
+
+	return CompositeSampleTexture(Input_Texture, Input_Sampler, UV, Sampling, RECONSTRUCTION_MASK);
+}
+
+BLUR_TYPE GaussianBlur(float2 UV)
+{
+	BLUR_TYPE Accum = TO_BLUR_TYPE(SampleInputTexture(UV)) * CenterWeight;
+
+	LOOP
+	for (uint Index = 0; Index < SampleCount; ++Index)
+	{
+		float4 Sample = Samples[Index];
+
+		Accum += TO_BLUR_TYPE(SampleInputTexture(UV + Sample.xy)) * Sample.z;
+		Accum += TO_BLUR_TYPE(SampleInputTexture(UV - Sample.xy)) * Sample.z;
+	}
+
+	return Accum;
+}
+
+void MainPS(
+	float4 SvPosition : SV_POSITION,
+	out float4 OutColor : SV_Target0
+	)
+{
+	float2 InputUV = ApplyScreenTransform(SvPosition.xy, SvPositionToInputTextureUV);
+
+	BLUR_TYPE Blurred = GaussianBlur(InputUV);
+
+#if ALPHA_ONLY
+	OutColor = float4(SampleInputTexture(InputUV).rgb, Blurred);
+#else
+	OutColor = Blurred;
+#endif
+
+	if (bClampToHalf != 0)
+	{
+		OutColor.rgb = CompositeClampToHalf(OutColor.rgb);
+	}
+
+	OutColor.rgb = CompositeEncode(OutColor.rgb, WriteEncoding, DisplayGamma.y);
+}
+

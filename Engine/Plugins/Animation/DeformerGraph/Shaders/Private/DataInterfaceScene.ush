@@ -1,0 +1,21 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+float {DataInterfaceName}_GameTime;
+float {DataInterfaceName}_GameTimeDelta;
+uint {DataInterfaceName}_FrameNumber;
+
+float ReadGameTime_{DataInterfaceName}()
+{
+	return {DataInterfaceName}_GameTime;
+}
+
+float ReadGameTimeDelta_{DataInterfaceName}()
+{
+	return {DataInterfaceName}_GameTimeDelta;
+}
+
+float ReadFrameNumber_{DataInterfaceName}()
+{
+	return {DataInterfaceName}_FrameNumber;
+}

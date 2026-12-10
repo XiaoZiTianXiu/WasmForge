@@ -1,0 +1,27 @@
+{
+    "Plugins": [
+        {
+            "Info": {
+                "Validators": {
+                    "CompositionErrorTest": {
+                        "doc": "Validator aims at providing all composition errors, which were generated while composing the stage."
+                    }, 
+                    "StageMetadataChecker": {
+                        "doc": "Stages that can be consumed as referenceable assets must have a valid 'defaultPrim' specified."
+                    },
+                    "AttributeTypeMismatch": {
+                        "doc": "Validator that checks for attribute type mismatch with the schema definition."
+                    },
+                    "keywords": [
+                        "UsdCoreValidators"
+                    ]
+                }
+            }, 
+            "LibraryPath": "../../../../../../Source/ThirdParty/USD/3.13/Unix/x86_64-unknown-linux-gnu/lib/libusd_usdValidation.so", 
+            "Name": "usdValidation", 
+            "ResourcePath": "resources", 
+            "Root": "..", 
+            "Type": "library"
+        }
+    ]
+}

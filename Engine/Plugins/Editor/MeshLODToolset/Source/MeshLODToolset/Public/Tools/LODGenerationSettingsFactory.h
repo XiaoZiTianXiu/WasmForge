@@ -1,0 +1,25 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Factories/Factory.h"
+#include "LODGenerationSettingsFactory.generated.h"
+
+/**
+ * Asset Factory for UStaticMeshLODGenerationSettings, which is used to save settings for
+ * the AutoLOD Tool/Process as an Asset in the Editor
+ */
+UCLASS(MinimalAPI, hidecategories = Object)
+class UStaticMeshLODGenerationSettingsFactory : public UFactory
+{
+	GENERATED_UCLASS_BODY()
+
+	//~ Begin UFactory Interface
+	virtual UObject* FactoryCreateNew(UClass* Class, UObject* InParent, FName Name, EObjectFlags Flags, UObject* Context, FFeedbackContext* Warn) override;
+	virtual uint32 GetMenuCategories() const override;
+	virtual FText GetDisplayName() const override;
+	virtual FString GetDefaultNewAssetName() const override;
+	virtual bool ShouldShowInNewMenu() const override { return true; }
+	//~ Begin UFactory Interface	
+};

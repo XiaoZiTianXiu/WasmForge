@@ -1,0 +1,42 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+using UnrealBuildTool;
+public class PhysicsControlUncookedOnly : ModuleRules
+{
+	public PhysicsControlUncookedOnly(ReadOnlyTargetRules Target) : base(Target)
+	{
+		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
+		CppCompileWarningSettings.UnsafeTypeCastWarningLevel = WarningLevel.Error;
+
+		PrivateDependencyModuleNames.AddRange(
+			new string[]
+			{
+				"AnimationCore",
+				"AnimGraphRuntime",
+				"Core",
+				"CoreUObject",
+				"Engine",
+				"Persona",
+				"PhysicsControl",
+				"Slate",
+				"SlateCore",
+			}
+			);
+
+		if (Target.bBuildEditor == true)
+		{
+			PrivateDependencyModuleNames.AddRange(
+				new string[]
+				{
+						"AnimationEditor",
+						"AnimGraph",
+						"BlueprintGraph",
+						"EditorFramework",
+						"Kismet",
+						"UnrealEd",
+				}
+			);
+		}
+	}
+}

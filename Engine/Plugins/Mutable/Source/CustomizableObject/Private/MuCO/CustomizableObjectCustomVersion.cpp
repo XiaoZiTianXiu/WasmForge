@@ -1,0 +1,11 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "MuCO/CustomizableObjectCustomVersion.h"
+
+#include "Serialization/CustomVersion.h"
+
+const FGuid FCustomizableObjectCustomVersion::GUID(0xC1270312, 0xAB730B1E, 0x0B1EC745, 0x71C70F73);
+
+// Register the custom version with core
+FCustomVersionRegistration GRegisterCustomizableObjectCustomVersion(FCustomizableObjectCustomVersion::GUID, FCustomizableObjectCustomVersion::LatestVersion, TEXT("CustomizableObjectVer"));

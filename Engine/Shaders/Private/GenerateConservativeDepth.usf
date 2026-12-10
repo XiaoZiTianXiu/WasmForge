@@ -1,0 +1,31 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	GenerateConservativeDepth.usf
+=============================================================================*/
+
+#include "Common.ush"
+#include "Definitions.usf"
+
+#include "Froxel/FroxelGridCull.ush"
+
+RWTexture2D<float> ConservativeDepthTextureUAV;
+
+// Size of the view-grid sub-rect to fill
+int2 ConservativeDepthFillSize;
+int DestinationPixelSizeAtFullRes;
+
+[numthreads(8, 8, 1)]
+void GenerateConservativeDepthBufferCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (all(DispatchThreadId.xy < uint2(ConservativeDepthFillSize)))
+	{
+		const float FootprintMargin = 0.5f;
+		FScreenRect ScreenRect = ComputeFroxelGridCullRectXY((uint)DestinationPixelSizeAtFullRes, /*GridCoordinate*/ DispatchThreadId.xy, FootprintMargin);
+
+		ConservativeDepthTextureUAV[DispatchThreadId.xy] = GetMinDepthFromHZB(ScreenRect, true);
+	}
+}
+
+

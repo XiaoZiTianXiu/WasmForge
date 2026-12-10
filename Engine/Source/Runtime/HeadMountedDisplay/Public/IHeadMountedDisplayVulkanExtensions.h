@@ -1,0 +1,26 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Containers/Array.h"
+
+/**
+* Query Vulkan extensions required by the HMD.
+*
+* Knowledge of these extensions is required during Vulkan RHI initialization.
+*/
+class IHeadMountedDisplayVulkanExtensions
+{
+public:
+	virtual ~IHeadMountedDisplayVulkanExtensions() = default;
+
+	virtual bool GetVulkanInstanceExtensionsRequired(TArray<const ANSICHAR*>& Out) = 0;
+	virtual bool GetVulkanDeviceExtensionsRequired(struct VkPhysicalDevice_T *pPhysicalDevice, TArray<const ANSICHAR*>& Out) = 0;
+
+	/**
+	* If true and VK_PRESENT_MODE_MAILBOX_KHR is not available, VK_PRESENT_MODE_IMMEDIATE_KHR will be preferred over VK_PRESENT_MODE_FIFO_KHR
+	* when creating the swap chain for the spectator window.
+	*/
+	HEADMOUNTEDDISPLAY_API virtual bool ShouldDisableVulkanVSync() const;
+};

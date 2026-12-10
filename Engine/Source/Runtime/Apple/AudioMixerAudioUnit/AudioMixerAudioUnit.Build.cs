@@ -1,0 +1,61 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+using UnrealBuildTool;
+
+public class AudioMixerAudioUnit : ModuleRules
+{
+	public AudioMixerAudioUnit(ReadOnlyTargetRules Target) : base(Target)
+	{
+		bRequiresPlatformSDK = true;
+		PrivateIncludePathModuleNames.Add("TargetPlatform");
+		PublicIncludePaths.Add("Runtime/AudioMixer/Public");
+		PrivateIncludePaths.Add("Runtime/AudioMixer/Private");
+
+		PrivateDependencyModuleNames.AddRange(
+			new string[] {
+				"Core",
+				"CoreUObject",
+				"AudioMixerCore"
+			}
+			);
+
+		PrecompileForTargets = PrecompileTargetsType.None;
+
+        if (Target.bCompileAgainstEngine)
+        {
+			// Engine module is required for CompressedAudioInfo implementations.
+			PrivateDependencyModuleNames.AddRange(
+				new string[]
+				{
+					"Engine",
+				}
+			);
+
+			AddEngineThirdPartyPrivateStaticDependencies(Target,
+                "UEOgg",
+                "Vorbis",
+                "VorbisFile"
+            );
+        }
+
+		PublicFrameworks.AddRange(new string[]
+		{
+			"AudioToolbox",
+			"CoreAudio"
+		});
+		
+		if (Target.Platform == UnrealTargetPlatform.IOS)
+		{
+			PublicFrameworks.Add("AVFoundation");
+		}
+
+
+		PublicDefinitions.Add("WITH_OGGVORBIS=1");
+
+		if (Target.IsInPlatformGroup(UnrealPlatformGroup.IOS))
+		{
+			PrecompileForTargets = PrecompileTargetsType.Any;
+		}
+	}
+}

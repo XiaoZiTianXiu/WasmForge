@@ -1,0 +1,209 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*
+	Shared math for Adaptive Voxel-Based OIT.
+
+	"Adaptive Voxel-Based Order Independent Transparency" [Drobot 2025, Advances in Real-Time Rendering, SIGGRAPH 2025].
+
+	Coordinate spaces used throughout:
+	- "Virtual Slice"  FV in [0, VirtualSliceCount): continuous coordinate on the logarithmic depth curve, before adaptive compaction.
+	- "Physical Slice" W in [0, PhysicalSliceCount): continuous coordinate into the froxel volume after the 1D depth-warp LUT removed 
+      empty virtual slices. Cell p covers [P, P+1).
+
+	The integrated transmittance LUT stores, at texel P, the transmittance from the camera to the NEAR side of physical slice P, i.e.
+    through slices 0..P-1 and excluding P's own extinction. Texel 0 is always 1 and the integral through the last slice is never
+    stored. Sampling with a linear filter at texel centred coordinate (W + 0.5) / PhysicalSliceCount returns
+    lerp(LUT[P], LUT[P+1], frac(W)): the occluders in front of W, plus frac(W) of those sharing its slice. A surface splats into the
+    slice it sits in, so excluding that slice is what lets it sample its own position without occluding itself, and the sample needs
+    no bias to step clear of itself. See AVBOITIntegrate.usf for the build side.
+*/
+
+#pragma once
+
+#include "/Engine/Private/Common.ush"
+
+// 8-bit fixed point extinction: a single fully opaque event saturates one word.
+// Stored value 255 decodes to extinction log(255), i.e. transmittance 1/255.
+#define AVBOIT_EXTINCTION_SCALE     (5.54126354516f) // log(255)
+#define AVBOIT_INV_EXTINCTION_SCALE (0.18046416097f) // 1 / log(255)
+#define AVBOIT_MIN_TRANSMITTANCE    (1.0f / 255.0f)
+
+// Warp LUT entry layout and flag bits shared with C++.
+#include "/Engine/Shared/AVBOITDefinitions.h"
+
+// Written to the zero-transmittance slice texture when a column never saturates.
+#define AVBOIT_NO_ZERO_SLICE        0xFFFFFFFFu
+
+// The including pass defines AVBOIT_PARAMETERS to the scope holding an
+// FAVBOITParameters struct (e.g. TranslucentBasePass.AVBOIT), or defines
+// AVBOIT_PARAMETERS_LOOSE to only pull in the pure math helpers (compute
+// passes that bind loose parameters).
+#if !defined(AVBOIT_PARAMETERS) && !defined(AVBOIT_PARAMETERS_LOOSE)
+#define AVBOIT_PARAMETERS TranslucentBasePass.AVBOIT
+#endif
+
+#ifndef AVBOIT_PARAMETERS_LOOSE
+
+#define AVBOITGridSize             (AVBOIT_PARAMETERS.GridSize)             // XY = Froxel Grid, Z = Physical Slices, W = Virtual slices
+#define AVBOITDepthCurve           (AVBOIT_PARAMETERS.DepthCurve)           // XYZ = (B, O, S) of FV = log2(Z*B + O) * S, W = Far Plane
+#define AVBOITSVPositionToGridUV   (AVBOIT_PARAMETERS.SVPositionToGridUV)   // XY = Scale, ZW = Bias (Full-res SvPosition -> Grid UV)
+#define AVBOITSampleBias           (AVBOIT_PARAMETERS.SampleBias)           // Physical slices, Negative = Towards camera
+#define AVBOITFlags                (AVBOIT_PARAMETERS.Flags)
+#define AVBOITDepthWarpLUT         (AVBOIT_PARAMETERS.DepthWarpLUT)
+#define AVBOITTransmittanceLUT     (AVBOIT_PARAMETERS.TransmittanceLUT)
+#define AVBOITTransmittanceSampler (AVBOIT_PARAMETERS.TransmittanceSampler)
+
+bool AVBOITIsEnabled()
+{
+	return (AVBOITFlags & AVBOIT_FLAG_ENABLED) != 0;
+}
+
+#endif
+
+// Continuous virtual slice coordinate for a view-space depth. Matches the
+// engine froxel convention (ComputeZSliceFromDepth) so CPU and GPU agree.
+float AVBOITVirtualSliceFromDepth(float SceneDepth, float4 DepthCurve, uint VirtualSliceCount)
+{
+	// Guard the log2 argument like the CPU mirror (VirtualSliceFromDepth in AVBOIT.cpp): depths in front of the
+	// depth-curve origin make the argument <= 0, and a resulting NaN would escape the clamp() below and corrupt
+	// the slice/word/LUT indices it feeds. -INF (from a positive-but-tiny argument) is absorbed by the clamp.
+	float Slice = log2(max(SceneDepth * DepthCurve.x + DepthCurve.y, 1e-8f)) * DepthCurve.z;
+	return clamp(Slice, 0.0f, float(VirtualSliceCount) - 0.001f);
+}
+
+float AVBOITDepthFromVirtualSlice(float VirtualSlice, float4 DepthCurve)
+{
+	return (exp2(VirtualSlice / DepthCurve.z) - DepthCurve.y) / DepthCurve.x;
+}
+
+// Warp a continuous virtual slice coordinate to a continuous physical slice
+// coordinate. Occupied slices map 1:1 into their compacted cell; empty slices
+// collapse onto the boundary after the previous occupied cell so that a linear
+// sample returns the (constant) integral value of the last occupied slice.
+// With a GPU-built LUT one physical cell spans 2^shift finest virtual slices,
+// so the fractional position is recomputed within that group (shift 0 for
+// CPU-built LUTs makes this the identity).
+float AVBOITWarpVirtualToPhysical(float VirtualSlice, Buffer<uint> DepthWarpLUT)
+{
+	const uint  V      = uint(VirtualSlice);
+	const uint  Packed = DepthWarpLUT[V];
+	const float PhysBase = float(Packed & AVBOIT_WARP_PHYS_MASK);
+	const bool  bOccupied = (Packed & AVBOIT_WARP_OCCUPIED_BIT) != 0;
+	const uint  Shift = (Packed >> AVBOIT_WARP_SHIFT_OFFSET) & AVBOIT_WARP_SHIFT_MASK;
+	const float GroupFrac = (float(V & ((1u << Shift) - 1u)) + frac(VirtualSlice)) / float(1u << Shift);
+	return bOccupied ? (PhysBase + GroupFrac) : PhysBase;
+}
+
+#ifndef AVBOIT_PARAMETERS_LOOSE
+
+// Full depth -> physical slice mapping used by both splatting and sampling.
+float AVBOITPhysicalSliceFromDepth(float SceneDepth)
+{
+	const float VirtualSlice = AVBOITVirtualSliceFromDepth(SceneDepth, AVBOITDepthCurve, uint(AVBOITGridSize.w));
+	if (AVBOITFlags & AVBOIT_FLAG_ADAPTIVE)
+	{
+		return AVBOITWarpVirtualToPhysical(VirtualSlice, AVBOITDepthWarpLUT);
+	}
+	// Non-adaptive: virtual and physical resolutions are identical by construction.
+	return VirtualSlice;
+}
+
+// Grid-plane UV for a full-resolution SvPosition.
+float2 AVBOITGridUVFromSVPosition(float4 SvPosition)
+{
+	return SvPosition.xy * AVBOITSVPositionToGridUV.xy + AVBOITSVPositionToGridUV.zw;
+}
+
+// Per-channel transmittance integral from the camera to SceneDepth: the paper's weight W(Z). The paper biases the
+// sample -2 slices to clear the surface's own splat, which also skips the occluders a slice or two in front; the
+// LUT excludes the sampled slice instead, so no bias is needed. What the linear z filter still picks up of the
+// surface's own splat is left in: it is at most frac*(1-frac) of its extinction and it only darkens. Dividing it
+// back out needs the exact value the splat deposited, which this pass cannot reconstruct - the splat applies no
+// fog and collapses to luminance without the RGB volume.
+float3 AVBOITSampleTransmittance(float4 SvPosition, float SceneDepth)
+{
+	// Neutral weight when the view has no AVBOIT resources this frame.
+	if (!AVBOITIsEnabled())
+	{
+		return 1.0f;
+	}
+
+	const float BiasedSlice = AVBOITPhysicalSliceFromDepth(SceneDepth) + AVBOITSampleBias;
+	if (BiasedSlice <= 0.0f)
+	{
+		return 1.0f;
+	}
+
+	// Point mode snaps to the texel centre, zeroing the z filter weight: no own-cell contribution, but the weight
+	// then steps at cell boundaries. Linear keeps the occluders sharing the cell. XY stays filtered either way.
+	const float SampleSlice = (AVBOITFlags & AVBOIT_FLAG_SAMPLE_POINT_Z) ? floor(BiasedSlice) : BiasedSlice;
+
+	const float2 GridUV = AVBOITGridUVFromSVPosition(SvPosition);
+	const float W = (SampleSlice + 0.5f) / float(AVBOITGridSize.z);
+
+	const float3 Transmittance = Texture3DSampleLevel(AVBOITTransmittanceLUT, View.SharedBilinearClampedSampler, float3(GridUV, W), 0).rgb;
+
+	// Floor at the 8-bit LUT's smallest step: if every layer of a pixel read 0, the resolve could not normalize (black).
+	return max(Transmittance, AVBOIT_MIN_TRANSMITTANCE);
+}
+
+#endif // !AVBOIT_PARAMETERS_LOOSE
+
+// ---------------------------------------------------------------------------
+// Splatting helpers
+// ---------------------------------------------------------------------------
+
+// Normalized 8-bit extinction from a per-channel transmittance multiplier.
+// Transmittance 1 -> 0, transmittance <= 1/255 -> 255 (word saturated).
+uint AVBOITPackExtinction8(float TransmittanceMul)
+{
+	const float Extinction = -log(max(TransmittanceMul, AVBOIT_MIN_TRANSMITTANCE));
+	return uint(saturate(Extinction * AVBOIT_INV_EXTINCTION_SCALE) * 255.0f + 0.5f);
+}
+
+float AVBOITUnpackExtinction8(uint Packed8)
+{
+	return (float(Packed8) / 255.0f) * AVBOIT_EXTINCTION_SCALE;
+}
+
+// Scalar volume: 4 slices per uint32, 8 bits each, ordered along +Z so that
+// overflow carry only corrupts data *behind* the overflow point - which the
+// overflow-min-slice saturation makes irrelevant [Paper: packed 8-bit atomics].
+void AVBOITScalarWordCoord(
+	float PhysicalSlice,
+	out uint3 TexelCoord0, out uint Shift0,
+	out uint3 TexelCoord1, out uint Shift1,
+	out float Weight1, uint2 GridCoord
+)
+{
+	const uint  Slice0  = uint(PhysicalSlice);
+	const uint  Slice1  = Slice0 + 1;
+	Weight1 = frac(PhysicalSlice);
+
+	TexelCoord0 = uint3(GridCoord, Slice0 >> 2);
+	Shift0      = (Slice0 & 3) * 8;
+	TexelCoord1 = uint3(GridCoord, Slice1 >> 2);
+	Shift1      = (Slice1 & 3) * 8;
+}
+
+// RGB volume: one uint32 per slice, 10 bits per channel holding an 8-bit value.
+// The 2 spare bits absorb overflow carry between channels.
+// [Paper: pack 8-bit values in 10-bit fields].
+uint AVBOITPackRGB(uint3 Extinction8)
+{
+	return (min(Extinction8.r, 255u)) | (min(Extinction8.g, 255u) << 10) | (min(Extinction8.b, 255u) << 20);
+}
+
+uint3 AVBOITUnpackRGB(uint Packed)
+{
+	// Read the full 10-bit fields so accumulated sums below the overflow point
+	// are preserved, then clamp to the 8-bit range during decode.
+	return uint3(Packed & 0x3FFu, (Packed >> 10) & 0x3FFu, (Packed >> 20) & 0x3FFu);
+}
+
+float3 AVBOITUnpackExtinctionRGB(uint Packed)
+{
+	const uint3 Fields = min(AVBOITUnpackRGB(Packed), 255u);
+	return (float3(Fields) / 255.0f) * AVBOIT_EXTINCTION_SCALE;
+}

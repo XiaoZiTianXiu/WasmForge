@@ -1,0 +1,33 @@
+{
+	"FileVersion": 3,
+	"FriendlyName": "Modular Test Framework Self-Tests",
+	"Description": "Companion plugin that smoke-tests the Modular Test Framework itself.",
+	"Category": "Testing",
+	"IsExperimentalVersion": true,
+	"CanContainContent": true,
+	"EnabledByDefault": false,
+	"ExplicitlyLoaded": true,
+	"TestPlugin": true,
+	"Modules": [
+		{
+			"Name": "ModularTestFrameworkTests",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"TargetConfigurationDenyList": [ "Shipping" ]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ModularTestFramework",
+			"Enabled": true
+		},
+		{
+			"Name": "ModularTestResolver",
+			"Enabled": true
+		},
+		{
+			"Name": "ControlFlows",
+			"Enabled": true
+		}
+	]
+}

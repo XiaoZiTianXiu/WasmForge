@@ -1,0 +1,124 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+//
+// Builds the occupancy pyramid for one external velocity volume.
+//
+// PackMain writes level 0. An 8x8x4 thread group covers exactly 2x2x2 blocks and groups tile the volume
+// without overlap, so each block has a single owning group and the writes need no atomics.
+//
+// FoldMain reduces level L-1 into level L. An output uint's 32 cells have their children entirely inside
+// the 2x2x2 child blocks beneath it, so it costs 8 loads and one write. Levels above 0 total a small
+// fraction of level 0, so one group folds the whole chain, synchronising between levels with a barrier.
+
+#include "/Engine/Private/Common.ush"
+#include "/Plugin/DynamicWind/DynamicWindOccupancyCommon.ush"
+
+Texture3D<float4>        VelocityTexture;
+RWStructuredBuffer<uint> PackedOccupancy;
+uint3                    Resolution;
+uint4                    LevelInfo[DYNAMIC_WIND_OCCUPANCY_MAX_LEVELS];
+uint                     NumLevels;
+float                    SpeedThreshold;
+
+groupshared uint GroupBlocks[8];
+
+[numthreads(8, 8, 4)]
+void PackMain(uint3 DispatchThreadId : SV_DispatchThreadID, uint GroupIndex : SV_GroupIndex)
+{
+	if (GroupIndex < 8u)
+	{
+		GroupBlocks[GroupIndex] = 0u;
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+
+	if (all(DispatchThreadId < Resolution))
+	{
+		const float3 Velocity = VelocityTexture.Load(int4((int3)DispatchThreadId, 0)).xyz;
+		if (dot(Velocity, Velocity) >= (SpeedThreshold * SpeedThreshold))
+		{
+			const uint3 Block = DynamicWindOccupancyBlockCoord(DispatchThreadId);
+			const uint GroupSlot = (Block.x & 1u)
+				| ((Block.y & 1u) << 1u)
+				| ((Block.z & 1u) << 2u);
+			InterlockedOr(GroupBlocks[GroupSlot], 1u << DynamicWindOccupancyBitIndex(DispatchThreadId));
+		}
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+
+	if (GroupIndex < 8u)
+	{
+		const uint3 GroupOriginCell = DispatchThreadId - uint3(DispatchThreadId.x & 7u, DispatchThreadId.y & 7u, DispatchThreadId.z & 3u);
+		const uint3 OriginBlock = DynamicWindOccupancyBlockCoord(GroupOriginCell);
+		const uint3 Block = OriginBlock + uint3(
+			GroupIndex & 1u,
+			(GroupIndex >> 1u) & 1u,
+			(GroupIndex >> 2u) & 1u);
+
+		if (all(Block < LevelInfo[0].xyz))
+		{
+			PackedOccupancy[LevelInfo[0].w + DynamicWindOccupancyBlockIndex(Block, LevelInfo[0].xyz)] = GroupBlocks[GroupIndex];
+		}
+	}
+}
+
+[numthreads(64, 1, 1)]
+void FoldMain(uint GroupIndex : SV_GroupIndex)
+{
+	LOOP for (uint Level = 1u; Level < NumLevels; ++Level)
+	{
+		const uint4 Info      = LevelInfo[Level];
+		const uint4 ChildInfo = LevelInfo[Level - 1u];
+		const uint  NumBlocks = Info.x * Info.y * Info.z;
+
+		LOOP for (uint BlockIndex = GroupIndex; BlockIndex < NumBlocks; BlockIndex += 64u)
+		{
+			const uint3 BlockCoord = uint3(
+				BlockIndex % Info.x,
+				(BlockIndex / Info.x) % Info.y,
+				BlockIndex / (Info.x * Info.y));
+
+			uint ChildBlocks[8];
+			UNROLL for (uint ChildBlock = 0u; ChildBlock < 8u; ++ChildBlock)
+			{
+				const uint3 ChildBlockCoord = BlockCoord * 2u
+					+ uint3(ChildBlock & 1u, (ChildBlock >> 1u) & 1u, (ChildBlock >> 2u) & 1u);
+
+				ChildBlocks[ChildBlock] = all(ChildBlockCoord < ChildInfo.xyz)
+					? PackedOccupancy[ChildInfo.w + DynamicWindOccupancyBlockIndex(ChildBlockCoord, ChildInfo.xyz)]
+					: 0u;
+			}
+
+			uint Packed = 0u;
+			UNROLL for (uint Bit = 0u; Bit < 32u; ++Bit)
+			{
+				const uint3 LocalCell = uint3(
+					Bit % DYNAMIC_WIND_OCCUPANCY_BLOCK_X,
+					(Bit / DYNAMIC_WIND_OCCUPANCY_BLOCK_X) % DYNAMIC_WIND_OCCUPANCY_BLOCK_Y,
+					Bit / (DYNAMIC_WIND_OCCUPANCY_BLOCK_X * DYNAMIC_WIND_OCCUPANCY_BLOCK_Y));
+
+				uint ChildBits = 0u;
+				UNROLL for (uint Child = 0u; Child < 8u; ++Child)
+				{
+					const uint3 ChildCell = (LocalCell * 2u)
+						+ uint3(Child & 1u, (Child >> 1u) & 1u, (Child >> 2u) & 1u);
+
+					const uint ChildBlockSlot = (ChildCell.x / DYNAMIC_WIND_OCCUPANCY_BLOCK_X)
+						| ((ChildCell.y / DYNAMIC_WIND_OCCUPANCY_BLOCK_Y) << 1u)
+						| ((ChildCell.z / DYNAMIC_WIND_OCCUPANCY_BLOCK_Z) << 2u);
+					ChildBits |= (ChildBlocks[ChildBlockSlot] >> DynamicWindOccupancyBitIndex(ChildCell)) & 1u;
+				}
+
+				if (ChildBits != 0u)
+				{
+					Packed |= 1u << Bit;
+				}
+			}
+
+			PackedOccupancy[Info.w + BlockIndex] = Packed;
+		}
+
+		AllMemoryBarrierWithGroupSync();
+	}
+}

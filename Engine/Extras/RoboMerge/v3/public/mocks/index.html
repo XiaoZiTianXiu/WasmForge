@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<html>
+<head>
+	<title>ROBOMERGE (mock)</title>
+
+	<link rel="icon" href="/img/robo-r.png" type="image/png">
+	<link rel="stylesheet" href="/css/bootstrap.min.css">
+	<link rel="stylesheet" href="/css/table.css">
+	<link rel="stylesheet" href="/css/main.css">
+	<link rel="stylesheet" href="/css/darkmode.css">
+	<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+
+	<script>
+		// Surface any runtime errors so the mock page never silently shows a
+		// blank screen. The diagnostic banner is created lazily on first error.
+		window.__mockErrors = [];
+		function __mockReportError(msg, src) {
+			window.__mockErrors.push({ msg: String(msg), src: src || '' });
+			try {
+				let panel = document.getElementById('mock-error-panel');
+				if (!panel) {
+					panel = document.createElement('div');
+					panel.id = 'mock-error-panel';
+					panel.style.cssText = 'position:sticky;top:2em;z-index:1100;margin:0;padding:0.6em 1em;background:#5c2a2a;color:#ffd0d0;border-bottom:2px solid #ff6b6b;font-family:ui-monospace,monospace;font-size:0.85rem;white-space:pre-wrap;';
+					panel.innerHTML = '<strong>MOCK error:</strong> ';
+					(document.body || document.documentElement).insertBefore(panel, (document.body || document.documentElement).firstChild);
+				}
+				const line = document.createElement('div');
+				line.textContent = (src ? '[' + src + '] ' : '') + msg;
+				panel.appendChild(line);
+			} catch (_) { /* ignore — at least it's in console */ }
+			console.error('[mock]', src || '', msg);
+		}
+		window.onerror = function (msg, url, line, col, err) {
+			__mockReportError((err && err.stack) || (msg + ' at ' + url + ':' + line + ':' + col), 'onerror');
+		};
+	</script>
+
+	<script src="/js/dark-mode.js"></script>
+	<script src="/js/jquery-3.4.1.min.js"></script>
+	<script src="/js/bootstrap.bundle.min.js"></script>
+
+	<!-- Mock data must load before boilerplate.js so the AJAX shim is in place
+	     before any /api/branches call is fired. -->
+	<script src="/mocks/mock-data.js"></script>
+	<script>
+		// Intercept AJAX requests to the live API and serve canned mock data.
+		// Anything not in the routing table falls through to a real request,
+		// so /helpPageURL and similar still work against the dev server.
+		(function () {
+			const origAjax = $.ajax.bind($);
+			$.ajax = function (settings) {
+				if (typeof settings === 'string') settings = { url: settings };
+				const url = settings.url || '';
+				const reply = (data) => {
+					const success = settings.success;
+					try {
+						if (typeof success === 'function') success(data);
+						else if (Array.isArray(success)) success.forEach(fn => { if (fn) fn(data); });
+					} catch (err) {
+						__mockReportError((err && err.stack) || err, 'success-callback ' + url);
+						throw err;
+					}
+					return $.Deferred().resolve(data).promise();
+				};
+				if (url === '/api/branches') {
+					console.log('[mock] /api/branches → returning fixture');
+					return reply(window.__mockBranchData);
+				}
+				if (url.includes('/op/submit_shelf')) {
+					console.log('[mock] submit_shelf → queued');
+					return reply('Shelf is queued to submit');
+				}
+				return origAjax(settings);
+			};
+		})();
+	</script>
+
+	<script src="/js/ui-helpers.js"></script>
+	<script src="/js/boilerplate.js"></script>
+	<script src="/js/viz-global.js"></script>
+	<script src="/js/flow.graph.js"></script>
+	<script src="/js/flow.js"></script>
+	<script src="/js/main.js"></script>
+
+	<script>
+		// Don't auto-refresh on the mock page — the fixture is static.
+		let pauseRefresh = false
+		function refreshAll() {}
+		function pauseAutoRefresh() {}
+		function resumeAutoRefresh() {}
+	</script>
+</head>
+<body>
+	<div class="mock-banner">
+		<strong>MOCK DASHBOARD</strong>
+		<span>— static fixture from <code>/mocks/mock-data.js</code>; no server state required.</span>
+		<a href="/mocks/allbots.html">allbots</a>
+		<a href="/mocks/stomp.html">stomp</a>
+		<a href="/mocks/approve.html">approve</a>
+		<a href="/mocks/backout.html">backout</a>
+		<a href="/mocks/skip.html">skip</a>
+		<a href="/mocks/trackchange.html">trackchange</a>
+		<a href="/mocks/admin.html">admin</a>
+		<a href="/mocks/logs.html">logs</a>
+		<a href="/mocks/seasonal.html">seasonal</a>
+	</div>
+
+	<div id="branchList"></div>
+
+	<div id="graph-key-template" class="graph-key initiallyHidden">Branch paths
+		<table>
+			<tr><td class="arrow auto-merge-arrow"></td><td class="arrow-label">Auto merge</td></tr>
+			<tr><td class="arrow gated-auto-merge-arrow"></td><td class="arrow-label">Gated auto merge</td></tr>
+			<tr><td class="arrow on-request-arrow"></td><td class="arrow-label">Merge on request</td></tr>
+			<tr><td class="arrow block-assets-arrow"></td><td class="arrow-label">Block assets</td></tr>
+			<tr><td class="arrow default-flow-arrow"></td><td class="arrow-label">Default flow</td></tr>
+		</table>
+	</div>
+
+	<ul id="context-menu" class="dropdown-menu">
+		<li><a href="#">Select all</a></li>
+	</ul>
+
+	<div id="error" class="alert alert-danger"></div>
+
+	<script>
+		try {
+			updateBranchList();
+		} catch (err) {
+			__mockReportError((err && err.stack) || err, 'updateBranchList');
+		}
+	</script>
+
+	<style>
+		.mock-banner {
+			position: sticky;
+			top: 0;
+			z-index: 1050;
+			padding: 0.4em 1em;
+			background: #ffeeba;
+			color: #856404;
+			border-bottom: 2px solid #f0ad4e;
+			font-size: 0.9rem;
+		}
+		.mock-banner a {
+			margin-left: 0.75em;
+			color: inherit;
+			text-decoration: underline;
+		}
+		html.dark .mock-banner {
+			background: #4a3a1f;
+			color: #ffeeba;
+			border-bottom-color: #6a5a2f;
+		}
+	</style>
+</body>
+</html>

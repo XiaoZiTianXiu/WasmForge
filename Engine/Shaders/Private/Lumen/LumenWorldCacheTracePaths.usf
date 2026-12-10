@@ -1,0 +1,623 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#define SUBSTRATE_SSS_MATERIAL_OVERRIDE 0
+#define SUBSTRATE_COMPLEXSPECIALPATH 0
+#define SUBSTRATE_GLINTS_ALLOWED 0
+
+#if SUBSTRATE_ENABLED && SUBSTRATE_GBUFFER_FORMAT == 0
+	#define SUBSTRATE_LOAD_FROM_MATERIALCONTAINER 0
+#endif
+
+#include "/Engine/Shared/RayTracingTypes.h"
+#include "../Common.ush"
+#include "../MonteCarlo.ush"
+#include "../BlueNoise.ush"
+#include "../SceneTextureParameters.ush"
+#include "../RayTracing/RayTracingCommon.ush"
+#if !COMPUTESHADER
+	#include "../RayTracing/RayTracingDeferredShadingCommon.ush"
+	#include "../RayTracing/RayTracingLightSampling.ush"
+	#include "../LightGridCommon.ush"
+	#include "LumenMaterial.ush"
+	#include "LumenReflectionsCombine.ush"
+#endif
+#include "../PathTracing/Utilities/PathTracingRandomSequence.ush"
+#include "LumenHardwareRayTracingPayloadCommon.ush"
+#include "LumenHardwareRayTracingCommon.ush"
+#define LUMEN_WORLD_CACHE_RW 1
+#include "LumenWorldCache.ush"
+#include "../LumenPT/LumenPTLightSampler.ush"
+#include "LumenDebug.ush"
+
+#define MIN_ROUGHNESS 0.01f
+
+RaytracingAccelerationStructure TLAS;
+RaytracingAccelerationStructure FarFieldTLAS;
+
+StructuredBuffer<FHitGroupRootConstants> HitGroupData;
+StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata;
+RWStructuredBuffer<uint> RWInstanceHitCountBuffer;
+
+uint MaxTraversalIterations;
+uint MeshSectionVisibilityTest;
+uint PathDownsampleFactor;
+uint2 NumPathTiles;
+uint BounceIndex;
+float LumenWorldCacheMaxTraceDistance;
+uint LumenWorldCacheMaxBounces;
+uint RussianRoulette;
+uint TraceReflectionRays;
+float2 GBufferRayBias;
+float2 RayHitRayBias;
+
+#define LUMEN_WORLD_CACHE_PATH_THROUGHPUT_INACTIVE	(-1.0)
+#define LUMEN_WORLD_CACHE_PATH_THROUGHPUT_WAITING	(0.0)
+
+struct FWorldCachePathState
+{
+	float3 RayOrigin;
+	float3 RayDirection;
+	float PathThroughput;
+
+	uint PreviousVertexHashTableIndex;
+	float3 PreviousVertexAlbedo;
+};
+
+RWTexture2D<uint4> RWPathStateRay;
+RWTexture2D<uint> RWPathStateVertex;
+RWTexture2D<float4> RWPathStateThroughput;
+
+FWorldCachePathState InitPathState()
+{
+	FWorldCachePathState PathState;
+	PathState.RayOrigin = 0.0;
+	PathState.RayDirection = float3(0.0, 0.0, 1.0);
+	PathState.PreviousVertexHashTableIndex = LUMEN_WORLD_CACHE_INVALID_ENTRY_INDEX;
+	PathState.PreviousVertexAlbedo = 0.0;
+	PathState.PathThroughput = LUMEN_WORLD_CACHE_PATH_THROUGHPUT_INACTIVE;
+	return PathState;
+}
+
+bool IsPathActive(FWorldCachePathState PathState)
+{
+	return PathState.PathThroughput >= LUMEN_WORLD_CACHE_PATH_THROUGHPUT_WAITING;
+}
+
+bool IsPathWaitingForLastBounce(FWorldCachePathState PathState)
+{
+	return PathState.PathThroughput == LUMEN_WORLD_CACHE_PATH_THROUGHPUT_WAITING;
+}
+
+bool IsPathTracingBounces(FWorldCachePathState PathState)
+{
+	return PathState.PathThroughput > LUMEN_WORLD_CACHE_PATH_THROUGHPUT_WAITING;
+}
+
+void StorePathState(uint2 TileCoord, FWorldCachePathState PathState)
+{
+	uint4 RayData;
+	RayData.xyz = asuint(PathState.RayOrigin);
+	RayData.w = PackSnorm2x16(UnitVectorToOctahedron(PathState.RayDirection));
+
+	RWPathStateRay[TileCoord] = RayData;
+	RWPathStateVertex[TileCoord] = PathState.PreviousVertexHashTableIndex;
+	RWPathStateThroughput[TileCoord] = float4(PathState.PreviousVertexAlbedo, PathState.PathThroughput);
+}
+
+FWorldCachePathState LoadPathState(uint2 TileCoord)
+{
+	const uint4 RayData = RWPathStateRay[TileCoord];
+	const float4 Throughput = RWPathStateThroughput[TileCoord];
+
+	FWorldCachePathState PathState;
+	PathState.RayOrigin = asfloat(RayData.xyz);
+	PathState.RayDirection = OctahedronToUnitVector(UnpackSnorm2x16(RayData.w));
+	PathState.PreviousVertexHashTableIndex = RWPathStateVertex[TileCoord];
+	PathState.PreviousVertexAlbedo = Throughput.xyz;
+	PathState.PathThroughput = Throughput.w;
+	return PathState;
+}
+
+FRayDesc GetPathStateRay(FWorldCachePathState PathState)
+{
+	FRayDesc Ray;
+	Ray.Origin = PathState.RayOrigin;
+	Ray.Direction = PathState.RayDirection;
+	Ray.TMin = max(0.0f, RayHitRayBias.x);
+	Ray.TMax = LumenWorldCacheMaxTraceDistance;
+	return Ray;
+}
+
+FRayTracedLightingContext CreateRayContext(uint2 TraceCoord, uint LinearCoord)
+{
+	FRayCone RayCone = (FRayCone)0;
+	FRayTracedLightingContext Context = CreateRayTracedLightingContext(
+		RayCone,
+		TraceCoord,
+		LinearCoord,
+		RAY_FLAG_NONE,
+		MaxTraversalIterations,
+		MeshSectionVisibilityTest != 0);
+
+	Context.HitGroupData = HitGroupData;
+	Context.RayTracingSceneMetadata = RayTracingSceneMetadata;
+	Context.RWInstanceHitCountBuffer = RWInstanceHitCountBuffer;
+	Context.InstanceMask = RAY_TRACING_MASK_OPAQUE_GI;
+
+	return Context;
+}
+
+float3 EvaluateContinuationRaySkyRadiance(FRayDesc Ray)
+{
+	// 3.0 matches LumenRadiosity on default settings
+	const float3 SkyRadiance = EvaluateSkyRadiance(Ray.Direction, /*PrefilterCubemapResolution*/ 3.0);
+	return SkyRadiance;
+}
+
+void AddPreviousVertexIndirectLighting(FWorldCachePathState PathState, float3 ContinuationRayRadiance)
+{
+	if (PathState.PreviousVertexHashTableIndex != LUMEN_WORLD_CACHE_INVALID_ENTRY_INDEX)
+	{
+		AccumulateWorldCacheLighting(PathState.PreviousVertexHashTableIndex, PathState.PreviousVertexAlbedo * ContinuationRayRadiance, /*Weight*/ 0);
+	}
+}
+
+FDebugContext InitWorldCacheDebugContext(uint2 TileCoord)
+{
+	const int2 CursorPosition = all(View.CursorPosition >= 0) ? int2(View.CursorPosition * View.ViewResolutionFraction) - int2(View.ViewRectMinAndSize.xy) : -1;
+	const bool bDebugPath = all(CursorPosition >= 0) && all(TileCoord == uint2(CursorPosition) / PathDownsampleFactor);
+	return InitDebugContext(bDebugPath, float2(0.05, 0.05));
+}
+
+void AddDebugSegment(FDebugContext DebugContext, FRayDesc Ray, bool bHit, bool bValidHit, bool bCompleted, float HitT)
+{
+#if DEBUG_MODE
+	if (DebugContext.bIsActive)
+	{
+		const float DebugSelfIntersectionDistance = 10.0f;
+
+		if (bHit && HitT < DebugSelfIntersectionDistance)
+		{
+			AddLineTWS(DebugContext, Ray.Origin, Ray.Origin + Ray.Direction * DebugSelfIntersectionDistance, ColorMagenta);
+		}
+		else
+		{
+			const bool bSky = !bHit && bCompleted;
+			AddLineTWS(DebugContext, Ray.Origin, Ray.Origin + Ray.Direction * (bHit ? HitT : Ray.TMax), bSky ? ColorBlue : ColorRed);
+		}
+
+		if (bHit)
+		{
+			AddCrossTWS(DebugContext, Ray.Origin + Ray.Direction * HitT, 2.0f, bValidHit ? ColorSilver : ColorRed);
+		}
+	}
+#endif
+}
+
+void AddDebugVertex(FDebugContext DebugContext, float3 TranslatedWorldPosition, float3 WorldNormal, uint HashTableIndex)
+{
+#if DEBUG_MODE
+	if (DebugContext.bIsActive)
+	{
+		const float3 BiasedTranslatedWorldPosition = TranslatedWorldPosition + LUMEN_WORLD_CACHE_POSITION_BIAS;
+		const uint ClipmapIndex = GetWorldCacheClipmapIndex(BiasedTranslatedWorldPosition + LumenWorldCacheOriginOffset);
+		const uint3 CellCoord = GetWorldCacheCellCoord(BiasedTranslatedWorldPosition - LumenWorldCacheSnappedCameraTranslatedWorldPosition, ClipmapIndex);
+		const float CellSize = GetWorldCacheCellSize(ClipmapIndex);
+		const float3 CellMin = GetWorldCacheCellSnappedCameraRelativePosition(CellCoord, ClipmapIndex) + LumenWorldCacheSnappedCameraTranslatedWorldPosition - LUMEN_WORLD_CACHE_POSITION_BIAS;
+
+		const float4 CellColor = HashTableIndex != LUMEN_WORLD_CACHE_INVALID_ENTRY_INDEX ? ColorGreen : ColorRed;
+
+		AddCrossTWS(DebugContext, TranslatedWorldPosition, 0.25f * CellSize, CellColor);
+		AddLineTWS(DebugContext, TranslatedWorldPosition, TranslatedWorldPosition + 0.5f * CellSize * WorldNormal, ColorCyan);
+		AddAABBTWS(DebugContext, CellMin, CellMin + CellSize, CellColor);
+	}
+#endif
+}
+
+#if !COMPUTESHADER
+
+FRayDesc CreatePathRay(inout FRandomSequence RandSequence, float3 TranslatedWorldPosition, float3 WorldNormal, float2 RayBias)
+{
+	const float4 HemisphereSample = CosineSampleHemisphereConcentric(RandSequence.Get2D());
+
+	FRayDesc Ray;
+	Ray.Origin = TranslatedWorldPosition;
+	Ray.Direction = mul(HemisphereSample.xyz, GetTangentBasis(WorldNormal));
+	Ray.TMin = 0.0;
+	Ray.TMax = LumenWorldCacheMaxTraceDistance;
+
+	ApplyRayBias(Ray, WorldNormal, RayBias);
+	return Ray;
+}
+
+float3 GetBackfaceDiffuseColor(FLumenMaterialData Material)
+{
+#if SUBSTRATE_GBUFFER_FORMAT == 0 && !FRONT_LAYER_TRANSLUCENCY
+	return ExtractSubsurfaceColor(Material.GBufferData);
+#else
+	return Material.DiffuseColor;
+#endif
+}
+
+// First bounce from the GBuffer, following LumenScreenProbeGather and LumenReflection
+FRayDesc CreateGBufferRay(inout FRandomSequence RandSequence, FLumenMaterialData Material, float3 TranslatedWorldPosition)
+{
+	const float3 CameraVector = GetCameraVectorFromTranslatedWorldPosition(TranslatedWorldPosition);
+	const float TopLayerRoughness = max(ApplyLumenReflectionsSmoothBias(Material.TopLayerRoughness), MIN_ROUGHNESS);
+	const bool bHasBackfaceDiffuse = HasBackfaceDiffuse(Material);
+
+	const bool bTraceReflections = TraceReflectionRays != 0
+		&& NeedsLumenReflections(TopLayerRoughness, TopLayerRoughness, bHasBackfaceDiffuse, IsClearCoat(Material));
+
+	const float NoV = saturate(dot(Material.WorldNormal, -CameraVector));
+	const FBxDFEnergyTerms SpecEnergyTerms = ComputeGGXSpecEnergyTerms(TopLayerRoughness, NoV, Material.SpecularColor);
+	const float SpecularWeight = Luminance(SpecEnergyTerms.E);
+
+	// Reflections only replace the specular of screen probe gather up to the roughness fade
+	const float ReflectionsAlpha = bTraceReflections ? LumenCombineReflectionsAlpha(TopLayerRoughness, bHasBackfaceDiffuse) : 0.0f;
+
+	const float ReflectionWeight = SpecularWeight * ReflectionsAlpha;
+	const float DiffuseWeight = Luminance(Material.DiffuseColor) * ComputeEnergyPreservation(SpecEnergyTerms) + SpecularWeight * (1.0f - ReflectionsAlpha);
+	const float BackfaceDiffuseWeight = bHasBackfaceDiffuse ? Luminance(GetBackfaceDiffuseColor(Material)) : 0.0f;
+
+	const float WeightSum = ReflectionWeight + DiffuseWeight + BackfaceDiffuseWeight;
+	const float ReflectionProbability = WeightSum > 0.0f ? ReflectionWeight / WeightSum : 0.0f;
+	const float BackfaceDiffuseProbability = WeightSum > 0.0f ? BackfaceDiffuseWeight / WeightSum : 0.0f;
+
+	const float LobeRand = RandSequence.Get1D();
+
+	FRayDesc Ray;
+
+	if (LobeRand < ReflectionProbability)
+	{
+		const float2 E = RandSequence.Get2D();
+
+		Ray.Origin = TranslatedWorldPosition;
+		Ray.TMin = 0.0;
+		Ray.TMax = LumenWorldCacheMaxTraceDistance;
+
+		const float3x3 TangentBasis = GetTangentBasis(Material);
+		const float3 TangentV = mul(TangentBasis, -CameraVector);
+
+		float2 Alpha = Pow2(TopLayerRoughness).xx;
+
+		if (HasAnisotropy(Material))
+		{
+			GetAnisotropicRoughness(Alpha.x, Material.Anisotropy, Alpha.x, Alpha.y);
+		}
+
+		const float4 GGXSample = ImportanceSampleVisibleGGX(E, Alpha, TangentV);
+		const float3 WorldH = mul(GGXSample.xyz, TangentBasis);
+		Ray.Direction = reflect(CameraVector, WorldH);
+
+		ApplyRayBias(Ray, Material.WorldNormal, GBufferRayBias);
+	}
+	else
+	{
+		// Screen probes of surfaces with backface diffuse trace the whole sphere, so these rays go through the back side
+		const bool bBackfaceDiffuse = LobeRand < ReflectionProbability + BackfaceDiffuseProbability;
+		const float3 WorldNormal = bBackfaceDiffuse ? -Material.WorldNormal : Material.WorldNormal;
+
+		Ray = CreatePathRay(RandSequence, TranslatedWorldPosition, WorldNormal, GBufferRayBias);
+	}
+
+	return Ray;
+}
+
+FPackedMaterialClosestHitPayload TraceWorldCacheMaterialRay(FRayDesc Ray)
+{
+	FPackedMaterialClosestHitPayload Payload = (FPackedMaterialClosestHitPayload)0;
+	Payload.SetLumenPayload();
+	Payload.SetIgnoreTranslucentMaterials();
+	Payload.SetIndirectLightingRay();
+	Payload.SetRandom(0.5f);
+
+	TraceLumenShadingRay(TLAS, RAY_FLAG_FORCE_OPAQUE, RAY_TRACING_MASK_OPAQUE_GI, RAY_TRACING_SHADER_SLOT_MATERIAL, RAY_TRACING_NUM_SHADER_SLOTS, 0, Ray.GetNativeDesc(), Payload);
+
+	return Payload;
+}
+
+bool IsValidHit(FPackedMaterialClosestHitPayload Payload)
+{
+	return Payload.IsHit() && (Payload.IsFrontFace() || Payload.IsTwoSided());
+}
+
+// Radiance arriving along a material ray, read from the cache at its hit point
+float3 GetMaterialRayRadiance(FRayDesc Ray, FPackedMaterialClosestHitPayload Payload)
+{
+	float3 RayRadiance = 0.0;
+
+	if (Payload.IsHit())
+	{
+		if (IsValidHit(Payload))
+		{
+			const FWorldCacheSample WorldCacheSample = SampleWorldCache(Ray.Origin + Ray.Direction * Payload.HitT, Payload.GetGeometryNormal(), /*Random*/ 0.5f);
+			RayRadiance = WorldCacheSample.Lighting;
+		}
+	}
+	else
+	{
+		RayRadiance = EvaluateContinuationRaySkyRadiance(Ray);
+	}
+
+	return RayRadiance;
+}
+
+float3 EvaluateLightIrradiance(FDeferredLightData LightData, float3 WorldNormal, float3 TranslatedWorldPosition)
+{
+	float3 Irradiance = GetIrradianceForLight(LightData, WorldNormal, TranslatedWorldPosition, /*bSupportRectLight*/ true);
+
+	#if USE_LIGHT_FUNCTION_ATLAS
+	{
+		Irradiance *= GetLocalLightFunctionCommon(TranslatedWorldPosition, LightData.LightFunctionAtlasLightIndex);
+	}
+	#endif
+
+	if (LightData.IESAtlasIndex >= 0)
+	{
+		Irradiance *= ComputeLightProfileMultiplier(TranslatedWorldPosition, LightData.TranslatedWorldPosition, -LightData.Direction, LightData.Tangent, LightData.IESAtlasIndex);
+	}
+
+	return Irradiance;
+}
+
+float3 SampleDirectIrradiance(inout FRandomSequence RandSequence, float3 TranslatedWorldPosition, float3 WorldNormal, uint2 TraceCoord, uint LinearCoord, FDebugContext DebugContext)
+{
+	const FCulledWorldLightList CullData = GetCulledWorldLightList(TranslatedWorldPosition);
+
+	FLightSampler LightSampler = InitLightSampler(RandSequence.Get1D());
+
+	FLocalLightIterator LocalLightIterator = InitLocalLightIterator(CullData.NumLights, RandSequence.Get1D());
+	while (LocalLightIterator.HasNext())
+	{
+		const uint LightIndex = CullData.GetForwardLightIndex(LocalLightIterator.GetIndex());
+		const FDeferredLightData LightData = GetRayTracedLightData(LightIndex, /*bApplyIndirectLightScale*/ true);
+
+		if (PassesLightGridEnergyCull(LightData, TranslatedWorldPosition, ForwardLightStruct.LightCullingMinSampleWeightEstimate))
+		{
+			const float3 Irradiance = EvaluateLightIrradiance(LightData, WorldNormal, TranslatedWorldPosition) * View.PreExposure;
+			AddLightSample(LightSampler, LightIndex, LocalLightIterator.GetInvProbability(), float4(Irradiance, 0.0), ForwardLightStruct.LightCullingMinSampleWeightIrradiance);
+		}
+
+		LocalLightIterator.Next();
+	}
+
+	for (uint DirectionalLightIndex = 0; DirectionalLightIndex < ForwardLightStruct.NumDirectionalLights; ++DirectionalLightIndex)
+	{
+		const uint LightIndex = ForwardLightStruct.DirectionalLightIndices[DirectionalLightIndex];
+		const FDeferredLightData LightData = GetRayTracedDirectionalLightData(LightIndex, /*bApplyIndirectLightScale*/ true);
+
+		const float3 Irradiance = EvaluateLightIrradiance(LightData, WorldNormal, TranslatedWorldPosition) * View.PreExposure;
+		AddLightSample(LightSampler, LightIndex, /*InvCandidateProbability*/ 1.0, float4(Irradiance, 0.0), ForwardLightStruct.LightCullingMinSampleWeightIrradiance);
+	}
+
+	float3 DirectIrradiance = 0.0;
+
+	const FLightCandidateSample CandidateSample = LightSampler.GetCandidateSample();
+
+	if (CandidateSample.IsValid())
+	{
+		const FDeferredLightData LightData = GetRayTracedLightData(CandidateSample.LightIndex, /*bApplyIndirectLightScale*/ true);
+
+		const FShadowRay ShadowRay = SampleAreaLightDirection(LightData, TranslatedWorldPosition, RandSequence.Get2D());
+
+		FRayDesc Ray = (FRayDesc)0;
+		Ray.Origin = TranslatedWorldPosition;
+		Ray.Direction = ShadowRay.Direction;
+		Ray.TMin = 0.0;
+		Ray.TMax = max(ShadowRay.Distance - UnpackLightRayEndBias(GetForwardLightData(CandidateSample.LightIndex, /*EyeIndex*/ 0)), 0.0);
+
+		ApplyRayBias(Ray, WorldNormal, RayHitRayBias);
+
+		bool bRayHit = false;
+		float RayHitT = Ray.TMax;
+
+		if (LightData.bCastShadows)
+		{
+			FRayTracedLightingContext Context = CreateRayContext(TraceCoord, LinearCoord);
+			Context.bAcceptFirstHitAndEndSearch = true;
+			Context.InstanceMask = RAY_TRACING_MASK_OPAQUE_SHADOW;
+			Context.bIsShadowRay = true;
+
+			const FLumenMinimalRayResult RayResult = TraceLumenMinimalRay(TLAS, Ray, Context);
+			bRayHit = RayResult.bHit;
+			RayHitT = RayResult.bHit ? RayResult.HitT : Ray.TMax;
+		}
+
+		if (!bRayHit)
+		{
+			DirectIrradiance = CandidateSample.Lighting.xyz * (LightSampler.WeightSum / CandidateSample.Weight) * View.OneOverPreExposure;
+		}
+
+		#if DEBUG_MODE
+		if (DebugContext.bIsActive)
+		{
+			const float MaxIrradiance = max3(DirectIrradiance.x, DirectIrradiance.y, DirectIrradiance.z);
+			const float3 RayColor = MaxIrradiance > 0.0 ? DirectIrradiance / MaxIrradiance : 0.0;
+			AddLineTWS(DebugContext, Ray.Origin, Ray.Origin + Ray.Direction * RayHitT, float4(RayColor, 1.0));
+		}
+		#endif
+	}
+
+	return DirectIrradiance;
+}
+
+/**
+ * Runs one thread per bounce
+ * Traces raygen to evaluate material at hit, stochastically samples direct lighting and updates current path state
+*/
+LUMEN_HARDWARE_RAY_TRACING_ENTRY(LumenWorldCacheTracePaths)
+{
+	const uint2 TileCoord = DispatchThreadIndex.xy;
+	if (any(TileCoord >= NumPathTiles))
+	{
+		return;
+	}
+
+	const uint PathIndex = TileCoord.y * NumPathTiles.x + TileCoord.x;
+	const FDebugContext DebugContext = InitWorldCacheDebugContext(TileCoord);
+
+	FRandomSequence RandSequence = RandomSequenceCreate(PathIndex + BounceIndex * NumPathTiles.x * NumPathTiles.y, LumenWorldCacheFrameIndex);
+
+	FWorldCachePathState PathState = InitPathState();
+	FRayDesc Ray;
+
+	if (BounceIndex == 0)
+	{
+		// First bounce from GBuffer
+		const float2 PixelInTileE = BlueNoiseVec2(TileCoord, LumenWorldCacheFrameIndex);
+		const uint2 PixelInTile = min(uint2(PixelInTileE * PathDownsampleFactor), PathDownsampleFactor - 1);
+		const uint2 ScreenCoord = (uint2)View.ViewRectMinAndSize.xy + min(TileCoord * PathDownsampleFactor + PixelInTile, (uint2)View.ViewRectMinAndSize.zw - 1);
+		const float2 ScreenUV = (ScreenCoord + 0.5f) * View.BufferSizeAndInvSize.zw;
+
+		const FLumenMaterialData Material = ReadMaterialData(GetLumenMaterialCoord(ScreenCoord, /*InClosureIndex*/ 0), MaxRoughnessToTrace);
+
+		if (!IsValid(Material))
+		{
+			StorePathState(TileCoord, PathState);
+			return;
+		}
+
+		const float3 PixelTranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(ScreenUV, Material.SceneDepth);
+		Ray = CreateGBufferRay(RandSequence, Material, PixelTranslatedWorldPosition);
+
+		PathState.PathThroughput = 1.0f;
+	}
+	else
+	{
+		// N+1 bounces assume a fully diffuse surface
+		PathState = LoadPathState(TileCoord);
+
+		if (!IsPathTracingBounces(PathState))
+		{
+			return;
+		}
+
+		Ray = GetPathStateRay(PathState);
+	}
+
+	const FPackedMaterialClosestHitPayload Payload = TraceWorldCacheMaterialRay(Ray);
+
+	AddDebugSegment(DebugContext, Ray, Payload.IsHit(), IsValidHit(Payload), /*bCompleted*/ true, Payload.HitT);
+
+	// Backpropagate indirect lighting to the previous vertex
+	if (PathState.PreviousVertexHashTableIndex != LUMEN_WORLD_CACHE_INVALID_ENTRY_INDEX)
+	{
+		AddPreviousVertexIndirectLighting(PathState, GetMaterialRayRadiance(Ray, Payload));
+	}
+
+	FWorldCachePathState NextPathState = InitPathState();
+
+	if (IsValidHit(Payload))
+	{
+		const float3 HitTranslatedWorldPosition = Ray.Origin + Ray.Direction * Payload.HitT;
+		const float3 HitGeometryNormal = Payload.GetGeometryNormal();
+		const float3 HitNormal = Payload.GetWorldNormal();
+
+		const uint HashTableIndex = InsertWorldCacheEntry(HitTranslatedWorldPosition, HitGeometryNormal);
+
+		AddDebugVertex(DebugContext, HitTranslatedWorldPosition, HitGeometryNormal, HashTableIndex);
+
+		float PathThroughput = PathState.PathThroughput;
+
+		if (HashTableIndex != LUMEN_WORLD_CACHE_INVALID_ENTRY_INDEX)
+		{
+		#if RT_SIMPLIFIED_MATERIAL_PAYLOAD
+			const float3 Albedo = ApplyDiffuseColorBoost(Payload.GetAlbedo(), DiffuseColorBoost);
+		#else
+			const FRayTracedLightingContext Context = CreateRayContext(TileCoord, PathIndex);
+			const FLumenHitLightingMaterial LumenMaterial = GetLumenHitLightingMaterial(Context, Payload, Ray);
+			const float3 Albedo = LumenMaterial.ApproxFullyRoughDiffuseColor;
+		#endif
+
+			float3 Lighting = Payload.GetRadiance();
+			Lighting += Albedo * (1.0f / PI) * SampleDirectIrradiance(RandSequence, HitTranslatedWorldPosition, HitNormal, TileCoord, PathIndex, DebugContext);
+
+			// First accumulate direct lighting and emissive, next bounce will accumulate indirect for this vertex
+			AccumulateWorldCacheLighting(HashTableIndex, Lighting, /*Weight*/ 1);
+
+			if (BounceIndex + 1 < LumenWorldCacheMaxBounces)
+			{
+				// Stochastically stop material bounces based on path throughput (Russian roulette)
+				// Stopped paths still trace their continuation ray using simplified last bounce shader
+				// sqrt is used here to reduce noise on the first bounce
+				if (RussianRoulette != 0)
+				{
+					PathThroughput *= Luminance(Albedo);
+					const float ContinuationProbability = saturate(sqrt(PathThroughput));
+
+					if (RandSequence.Get1D() < ContinuationProbability)
+					{
+						PathThroughput *= 1.0 / ContinuationProbability;
+					}
+					else
+					{
+						PathThroughput = LUMEN_WORLD_CACHE_PATH_THROUGHPUT_WAITING;
+					}
+				}
+
+				NextPathState.PreviousVertexHashTableIndex = HashTableIndex;
+				NextPathState.PreviousVertexAlbedo = Albedo;
+			}
+		}
+
+		const FRayDesc NextRay = CreatePathRay(RandSequence, HitTranslatedWorldPosition, HitNormal, RayHitRayBias);
+
+		NextPathState.RayOrigin = NextRay.Origin;
+		NextPathState.RayDirection = NextRay.Direction;
+		NextPathState.PathThroughput = PathThroughput;
+	}
+
+	StorePathState(TileCoord, NextPathState);
+}
+
+#else // !COMPUTESHADER
+
+/**
+ * Runs one thread per last path bounce
+ * Traces single indirect ray and looks up previous frame WorldCache without any material or direct lighting evaluation
+*/
+LUMEN_HARDWARE_RAY_TRACING_ENTRY(LumenWorldCacheTraceLastBounce)
+{
+	const uint2 TileCoord = DispatchThreadIndex.xy;
+	if (any(TileCoord >= NumPathTiles))
+	{
+		return;
+	}
+
+	const uint PathIndex = TileCoord.y * NumPathTiles.x + TileCoord.x;
+	FDebugContext DebugContext = InitWorldCacheDebugContext(TileCoord);
+	FWorldCachePathState PathState = LoadPathState(TileCoord);
+
+	if (IsPathActive(PathState) && PathState.PreviousVertexHashTableIndex != LUMEN_WORLD_CACHE_INVALID_ENTRY_INDEX)
+	{
+		const FRayDesc Ray = GetPathStateRay(PathState);
+		FRayTracedLightingContext Context = CreateRayContext(TileCoord, PathIndex);
+		const FLumenMinimalRayResult RayResult = TraceLumenMinimalRay(TLAS, Ray, Context);
+
+		AddDebugSegment(DebugContext, Ray, RayResult.bHit, RayResult.bFrontFace || RayResult.bTwoSided, RayResult.bCompleted, RayResult.HitT);
+
+		float3 Radiance = 0.0;
+
+		if (RayResult.bHit)
+		{
+			if (RayResult.bFrontFace || RayResult.bTwoSided)
+			{
+				const float3 HitTranslatedWorldPosition = Ray.Origin + Ray.Direction * RayResult.HitT;
+				const FWorldCacheSample WorldCacheSample = SampleWorldCache(HitTranslatedWorldPosition, RayResult.HitNormal, /*Random*/ 0.5f);
+				Radiance = WorldCacheSample.Lighting;
+
+				AddDebugVertex(DebugContext, HitTranslatedWorldPosition, RayResult.HitNormal, WorldCacheSample.HashTableIndex);
+			}
+		}
+		else if (RayResult.bCompleted)
+		{
+			Radiance = EvaluateContinuationRaySkyRadiance(Ray);
+		}
+
+		AddPreviousVertexIndirectLighting(PathState, Radiance);
+	}
+}
+
+#endif // !COMPUTESHADER

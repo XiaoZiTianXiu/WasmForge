@@ -1,0 +1,59 @@
+{
+    "groups": [
+        {
+            "name": "Engine",
+            "items": [
+                { "name": "GEngine", "expression": "GEngine", "module": "Engine" },
+                { "name": "GFrameCounter", "expression": "GFrameCounter", "module": "Core" },
+                { "name": "GFrameNumber", "expression": "GFrameNumber", "module": "Core" },
+                { "name": "GAverageFPS", "expression": "GAverageFPS", "module": "Engine" },
+				{ "name": "PrintScriptCallstack", "expression": "PrintScriptCallstack()", "module": "Core" }
+            ]
+        },
+		{
+            "name": "Editor",
+            "items": [
+                { "name": "GIsEditor", "expression": "GIsEditor", "module": "Core" },
+				{ "name": "GCurrentLevelEditingViewportClient", "expression": "GCurrentLevelEditingViewportClient", "module": "UnrealEd" },
+				{ "name": "GPlayInEditorContextString", "expression": "GPlayInEditorContextString", "module": "Engine" }
+            ]
+        },
+        {
+            "name": "World",
+            "items": [
+                { "name": "GWorld", "expression": "GWorld", "module": "Engine" },
+                { "name": "World Name", "expression": "GWorld->GetName()", "module": "Engine" },
+                { "name": "World Type", "expression": "GWorld->WorldType", "module": "Engine" },
+                { "name": "Game Instance", "expression": "GWorld->GetGameInstance()", "module": "Engine" },
+                { "name": "Game Mode", "expression": "GWorld->GetAuthGameMode()", "module": "Engine" },
+                { "name": "Game State", "expression": "GWorld->GetGameState()", "module": "Engine" },
+                { "name": "Time Seconds", "expression": "GWorld->TimeSeconds", "module": "Engine" },
+                { "name": "Delta Time Seconds", "expression": "GWorld->DeltaTimeSeconds", "module": "Engine" }
+            ]
+        },
+        {
+            "name": "Player",
+            "items": [
+                { "name": "Player Controller", "expression": "GWorld->GetFirstPlayerController()", "module": "Engine" },
+                { "name": "Player State", "expression": "GWorld->GetFirstPlayerController()->PlayerState", "module": "Engine" },
+                { "name": "Player Pawn", "expression": "GWorld->GetFirstPlayerController()->GetPawn()", "module": "Engine" },
+                { "name": "Camera Manager", "expression": "GWorld->GetFirstPlayerController()->PlayerCameraManager", "module": "Engine" },
+                { "name": "Input Component", "expression": "GWorld->GetFirstPlayerController()->InputComponent", "module": "Engine" }
+            ]
+        },
+        {
+            "name": "Rendering",
+            "items": [
+                { "name": "GMaxRHIFeatureLevel", "expression": "GMaxRHIFeatureLevel", "module": "RHI" },
+                { "name": "GMaxRHIShaderPlatform", "expression": "GMaxRHIShaderPlatform", "module": "RHI" }
+            ]
+        }
+    ],
+	"configSuffixes": [
+		{ "configuration": "Shipping", "suffix": "-Win64-Shipping" },
+		{ "configuration": "Test", "suffix": "-Win64-Test" },
+		{ "configuration": "Debug", "suffix": "-Win64-Debug" },
+		{ "configuration": "Development", "suffix": "" },
+		{ "configuration": "DebugGame", "suffix": "" }
+    ]
+}

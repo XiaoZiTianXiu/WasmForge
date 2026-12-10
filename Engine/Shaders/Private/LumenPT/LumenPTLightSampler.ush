@@ -1,0 +1,160 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "../Common.ush"
+#include "../RayTracing/RayTracingCommon.ush"
+#include "../LightCulling.ush"
+
+void ApplyRayBias(inout FRayDesc Ray, float3 GeometryNormal, float2 RayBias)
+{
+	Ray.TMin = max(Ray.TMin, RayBias.x);
+	Ray.Origin += GeometryNormal * (1.0 - saturate(dot(GeometryNormal, Ray.Direction))) * RayBias.y;
+}
+
+#define LIGHT_CANDIDATE_SAMPLE_INVALID_INDEX 0xFFFF
+
+struct FLightCandidateSample
+{
+	uint LightIndex;
+	float Weight;
+	float4 Lighting;
+
+	bool IsValid()
+	{
+		return LightIndex != LIGHT_CANDIDATE_SAMPLE_INVALID_INDEX;
+	}
+};
+
+struct FLightSampler
+{
+	uint PackedLightCandidateSample;
+	uint2 PackedLightCandidateLighting;
+	float LightIndexRandom;
+	float WeightSum;
+
+	FLightCandidateSample GetCandidateSample()
+	{
+		FLightCandidateSample CandidateSample;
+
+		CandidateSample.LightIndex = BitFieldExtractU32(PackedLightCandidateSample, 16, 0);
+		CandidateSample.Weight = f16tof32(BitFieldExtractU32(PackedLightCandidateSample, 16, 16));
+
+		CandidateSample.Lighting.x = f16tof32(BitFieldExtractU32(PackedLightCandidateLighting.x, 16, 0));
+		CandidateSample.Lighting.y = f16tof32(BitFieldExtractU32(PackedLightCandidateLighting.x, 16, 16));
+		CandidateSample.Lighting.z = f16tof32(BitFieldExtractU32(PackedLightCandidateLighting.y, 16, 0));
+		CandidateSample.Lighting.w = f16tof32(BitFieldExtractU32(PackedLightCandidateLighting.y, 16, 16));
+
+		return CandidateSample;
+	}
+
+	void SetCandidateSample(FLightCandidateSample CandidateSample)
+	{
+		CandidateSample.Lighting = min(CandidateSample.Lighting, MaxHalfFloat);
+		CandidateSample.Weight = min(CandidateSample.Weight, MaxHalfFloat);
+
+		uint Packed = 0;
+		BitFieldSetU32(Packed, CandidateSample.LightIndex, 16, 0);
+		BitFieldSetU32(Packed, f32tof16(CandidateSample.Weight), 16, 16);
+		PackedLightCandidateSample = Packed;
+
+		uint Packed0 = 0;
+		BitFieldSetU32(Packed0, f32tof16(CandidateSample.Lighting.x), 16, 0);
+		BitFieldSetU32(Packed0, f32tof16(CandidateSample.Lighting.y), 16, 16);
+
+		uint Packed1 = 0;
+		BitFieldSetU32(Packed1, f32tof16(CandidateSample.Lighting.z), 16, 0);
+		BitFieldSetU32(Packed1, f32tof16(CandidateSample.Lighting.w), 16, 16);
+
+		PackedLightCandidateLighting = uint2(Packed0, Packed1);
+	}
+};
+
+FLightSampler InitLightSampler(float Random)
+{
+	FLightSampler LightSampler;
+	LightSampler.PackedLightCandidateSample = LIGHT_CANDIDATE_SAMPLE_INVALID_INDEX;
+	LightSampler.PackedLightCandidateLighting = 0;
+	LightSampler.LightIndexRandom = Random;
+	LightSampler.WeightSum = 0.0;
+	return LightSampler;
+}
+
+// Weighted reservoir sampling
+void AddLightSample(inout FLightSampler LightSampler, uint LightIndex, float InvCandidateProbability, float4 Lighting, float MinSampleWeight)
+{
+	Lighting *= SmoothFalloffMask(Luminance(Lighting.xyz), MinSampleWeight);
+
+	// Perceptual weighting reduces noise in areas with very strong hidden lights
+	float SampleWeight = log2(Luminance(Lighting.xyz) + 1.0);
+
+	// Prevent weights from being flushed to 0 when stored as Float16
+	if (SampleWeight > 0.0001)
+	{
+		const float ReservoirWeight = SampleWeight * InvCandidateProbability;
+		float Tau = LightSampler.WeightSum / (LightSampler.WeightSum + ReservoirWeight);
+		LightSampler.WeightSum += ReservoirWeight;
+
+		if (LightSampler.LightIndexRandom < Tau)
+		{
+			LightSampler.LightIndexRandom /= Tau;
+		}
+		else
+		{
+			// Select this sample
+			FLightCandidateSample CandidateSample;
+			CandidateSample.LightIndex = LightIndex;
+			CandidateSample.Weight = SampleWeight;
+			CandidateSample.Lighting = Lighting;
+			LightSampler.SetCandidateSample(CandidateSample);
+
+			LightSampler.LightIndexRandom = (LightSampler.LightIndexRandom - Tau) / (1.0 - Tau);
+		}
+
+		LightSampler.LightIndexRandom = clamp(LightSampler.LightIndexRandom, 0.0, FLOAT_ONE_MINUS_EPS);
+	}
+}
+
+uint MaxLocalLightCandidateSamples;
+
+// Iterates over at most MaxLocalLightCandidateSamples local lights
+struct FLocalLightIterator
+{
+	float Index;
+	float Stride;
+	float NumLights;
+
+	bool HasNext()
+	{
+		return Index < NumLights;
+	}
+
+	uint GetIndex()
+	{
+		return (uint)Index;
+	}
+
+	void Next()
+	{
+		Index += Stride;
+	}
+
+	float GetInvProbability()
+	{
+		return Stride;
+	}
+};
+
+FLocalLightIterator InitLocalLightIterator(uint NumLights, float Random)
+{
+	const uint NumCandidateSamples = min(NumLights, MaxLocalLightCandidateSamples);
+	const float InvNumCandidateSamples = 1.0 / max(NumCandidateSamples, 1.0);
+	const float CandidateOffset = floor(min(Random * NumLights, max(NumLights - 1.0, 0.0)));
+
+	FLocalLightIterator Iterator;
+	Iterator.Index = (CandidateOffset + 0.5) * InvNumCandidateSamples;
+	Iterator.Stride = NumLights * InvNumCandidateSamples;
+	Iterator.NumLights = NumCandidateSamples > 0 ? NumLights : 0;
+	return Iterator;
+}

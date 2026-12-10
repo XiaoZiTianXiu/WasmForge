@@ -1,0 +1,5 @@
+playwright==1.64.1
+# optional, for native memory samples (native_run.py)
+# psutil
+# optional, for the Brotli copies prewarm_pack.py install writes (without it a pack is served uncompressed)
+# brotli

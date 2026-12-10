@@ -1,0 +1,162 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/UnrealCanvasAnnotationsCapture/UnrealCanvasCommon.ush"
+
+Texture2D<uint2>     InputStencil;
+Texture2D<float>     CustomDepth;
+Texture2D<float>     SceneDepth;
+RWTexture2D<float4>  OutputMatte;
+
+uint OutputWidth;
+uint OutputHeight;
+uint InputStencilWidth;
+uint InputStencilHeight;
+uint InputStencilOffsetX;
+uint InputStencilOffsetY;
+
+float4 StencilColorMap[32];
+uint   StencilGroupCount;
+uint   VisibilityMask;
+
+uint2 StencilSrcCoord(uint2 OutPixel)
+{
+    uint SrcX = (uint)(((float)OutPixel.x + 0.5f) * (float)InputStencilWidth  / (float)OutputWidth);
+    uint SrcY = (uint)(((float)OutPixel.y + 0.5f) * (float)InputStencilHeight / (float)OutputHeight);
+    SrcX = clamp(SrcX, 0u, max(InputStencilWidth,  1u) - 1u) + InputStencilOffsetX;
+    SrcY = clamp(SrcY, 0u, max(InputStencilHeight, 1u) - 1u) + InputStencilOffsetY;
+    return uint2(SrcX, SrcY);
+}
+
+struct StencilMatch
+{
+    bool   Matched;
+    float3 GroupRGB;
+    uint   Index;
+};
+
+StencilMatch MatchStencilGroup(uint StencilVal)
+{
+    StencilMatch Match;
+    Match.Matched  = false;
+    Match.GroupRGB = float3(0.0f, 0.0f, 0.0f);
+    Match.Index    = 0u;
+    for (uint GroupIndex = 0u; GroupIndex < StencilGroupCount; ++GroupIndex)
+    {
+        if (StencilVal == (uint)StencilColorMap[GroupIndex].x &&
+            (VisibilityMask & (1u << GroupIndex)) != 0u)
+        {
+            Match.Matched  = true;
+            Match.GroupRGB = float3(StencilColorMap[GroupIndex].y,
+                                StencilColorMap[GroupIndex].z,
+                                StencilColorMap[GroupIndex].w) * (1.0f / 255.0f);
+            Match.Index    = GroupIndex;
+            break;
+        }
+    }
+    return Match;
+}
+
+float2 StencilJitter;
+uint   AlwaysOnTopMask;
+uint   StencilAARadius;
+float4 GroupParams[32];
+
+uint2 StencilSrcCoordJittered(float2 OutPix)
+{
+    float SrcFx = (OutPix.x + 0.5f) * (float)InputStencilWidth  / (float)OutputWidth  + StencilJitter.x;
+    float SrcFy = (OutPix.y + 0.5f) * (float)InputStencilHeight / (float)OutputHeight + StencilJitter.y;
+    int SrcX = clamp((int)SrcFx, 0, (int)max(InputStencilWidth,  1u) - 1) + (int)InputStencilOffsetX;
+    int SrcY = clamp((int)SrcFy, 0, (int)max(InputStencilHeight, 1u) - 1) + (int)InputStencilOffsetY;
+    return uint2(SrcX, SrcY);
+}
+
+void OverlayPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+    OutColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    const float2 OutPix = SvPosition.xy;
+    if (OutPix.x >= (float)OutputWidth || OutPix.y >= (float)OutputHeight)
+    {
+        return;
+    }
+
+    const uint2 Center = StencilSrcCoordJittered(OutPix);
+    const int   Radius = (int)StencilAARadius;
+    const int   MinX   = (int)InputStencilOffsetX;
+    const int   MinY   = (int)InputStencilOffsetY;
+    const int   MaxX   = MinX + (int)max(InputStencilWidth,  1u) - 1;
+    const int   MaxY   = MinY + (int)max(InputStencilHeight, 1u) - 1;
+
+    float3 AccumPremul = float3(0.0f, 0.0f, 0.0f);
+    float  AccumA      = 0.0f;
+    uint   Coverage    = 0u;
+    uint   Total       = 0u;
+    [loop] for (int DeltaY = -Radius; DeltaY <= Radius; ++DeltaY)
+    {
+        [loop] for (int DeltaX = -Radius; DeltaX <= Radius; ++DeltaX)
+        {
+            ++Total;
+            const int  SampleX = clamp((int)Center.x + DeltaX, MinX, MaxX);
+            const int  SampleY = clamp((int)Center.y + DeltaY, MinY, MaxY);
+            const uint StencilVal = InputStencil.Load(int3(SampleX, SampleY, 0)) STENCIL_COMPONENT_SWIZZLE;
+            if (StencilVal == 0u) { continue; }
+            const StencilMatch Match = MatchStencilGroup(StencilVal);
+            if (!Match.Matched) { continue; }
+            const bool bOnTop = (AlwaysOnTopMask & (1u << Match.Index)) != 0u;
+            if (!bOnTop)
+            {
+                const float CustomZ = CustomDepth.Load(int3(SampleX, SampleY, 0));
+                const float SceneZ  = SceneDepth.Load(int3(SampleX, SampleY, 0));
+                if (UnrealCanvasStencilOccluded(CustomZ, SceneZ)) { continue; }
+            }
+            const float Opacity = GroupParams[Match.Index].x;
+            AccumPremul += Match.GroupRGB * Opacity;
+            AccumA      += Opacity;
+            ++Coverage;
+        }
+    }
+    if (Coverage == 0u)
+    {
+        return;
+    }
+    const float InvTotal = 1.0f / (float)Total;
+    OutColor = float4(AccumPremul * InvTotal, AccumA * InvTotal);
+}
+
+[numthreads(8, 8, 1)]
+void StencilCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    if (DispatchThreadId.x >= OutputWidth || DispatchThreadId.y >= OutputHeight)
+    {
+        return;
+    }
+
+    const uint2 Src = StencilSrcCoord(DispatchThreadId.xy);
+    const uint  StencilVal = InputStencil.Load(int3(Src, 0)) STENCIL_COMPONENT_SWIZZLE;
+
+    // Most matte pixels are unstencilled, so skip ahead of MatchStencilGroup's 32-entry scan.
+    if (StencilVal == 0)
+    {
+        OutputMatte[DispatchThreadId.xy] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    // Occlusion-tested unless the group is always-on-top, so this agrees with OverlayPS.
+    const StencilMatch Match = MatchStencilGroup(StencilVal);
+    const bool bOnTop = Match.Matched && (AlwaysOnTopMask & (1u << Match.Index)) != 0u;
+    if (!bOnTop)
+    {
+        const float CustomZ = CustomDepth.Load(int3(Src, 0));
+        const float SceneZ  = SceneDepth.Load(int3(Src, 0));
+        if (UnrealCanvasStencilOccluded(CustomZ, SceneZ))
+        {
+            OutputMatte[DispatchThreadId.xy] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            return;
+        }
+    }
+
+    // Flat group colour (GroupColorSRGB/255); an unmatched group stays black, as the skip path is.
+    OutputMatte[DispatchThreadId.xy] = float4(Match.GroupRGB, 1.0f);
+}

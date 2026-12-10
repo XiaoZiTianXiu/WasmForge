@@ -1,0 +1,240 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*
+	AVBOIT transmittance integration and zero-transmittance early-out quad generation.
+
+	IntegrateCS walks each froxel column front to back, merging the scalar and RGB extinction volumes into
+	a per-channel transmittance integral LUT. The LUT texel at slice p stores the transmittance from the
+	camera to the NEAR side of physical slice p, i.e. through slices 0..p-1, excluding p's own extinction -
+	texel 0 is always 1 and the integral through the last slice is never stored. A surface splats into the
+	slice it sits in, so this lets it sample its own slice without occluding itself, and the sample needs no
+	bias to step clear of itself (see AVBOITCommon.ush for the matching sample convention).
+
+	EarlyOutSpawnCS conservatively reduces the zero-transmittance slice over 16x16 pixel screen tiles and 
+	emits one quad per fully-extinct tile. EarlyOutDepthVS expands them so the quads write scene depth at the
+	zero-transmittance plane, letting HiZ cull all translucent work behind fully opaque smoke.
+*/
+
+#include "../Common.ush"
+
+// Compute passes bind loose parameters rather than a named struct.
+#define AVBOIT_PARAMETERS_LOOSE 1
+#define AVBOIT_PARAMETERS UnusedScope
+#include "AVBOITCommon.ush"
+
+int4 GridSize; // XY = Froxel Grid, Z = Physical Slices, W = Virtual Slices
+
+#ifdef IntegrateCS
+
+float EarlyOutThreshold;
+Texture3D<uint> ScalarExtinction;
+Texture3D<uint> RGBExtinction;
+Texture2DArray<uint> OverflowSlice;
+RWTexture3D<float4> RWTransmittanceLUT;
+RWTexture2D<uint> RWZeroTransmittanceSlice;
+
+[numthreads(8, 8, 1)]
+void IntegrateCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint2 GridCoord = DispatchThreadId.xy;
+	if (any(GridCoord >= uint2(GridSize.xy)))
+	{
+		return;
+	}
+
+	const uint PhysicalSliceCount = uint(GridSize.z);
+
+	const uint ScalarOverflowSlice = OverflowSlice[uint3(GridCoord, 0)];
+	uint3 RGBOverflowSlice = uint3(AVBOIT_NO_ZERO_SLICE, AVBOIT_NO_ZERO_SLICE, AVBOIT_NO_ZERO_SLICE);
+#if PERMUTATION_RGB
+	RGBOverflowSlice = uint3(
+		OverflowSlice[uint3(GridCoord, 1)],
+		OverflowSlice[uint3(GridCoord, 2)],
+		OverflowSlice[uint3(GridCoord, 3)]);
+#endif
+
+	float ScalarSum = 0.0f;
+	float3 RGBSum = 0.0f;
+	uint ZeroSlice = AVBOIT_NO_ZERO_SLICE;
+
+	uint ScalarWord = 0;
+
+	// Transmittance reaching the near side of the current slice, i.e. the integral over every slice before it.
+	float3 TransmittanceBeforeSlice = 1.0f;
+
+	LOOP
+	for (uint Slice = 0; Slice < PhysicalSliceCount; ++Slice)
+	{
+		// Integral to the NEAR side of the slice, not through it: a surface splats into the slice it sits in, so
+		// this excludes it from its own visibility. A sample bias large enough to do that also skips real occluders.
+		RWTransmittanceLUT[uint3(GridCoord, Slice)] = float4(TransmittanceBeforeSlice, Luminance(TransmittanceBeforeSlice));
+
+		if ((Slice & 3) == 0)
+		{
+			ScalarWord = ScalarExtinction[uint3(GridCoord, Slice >> 2)];
+		}
+		ScalarSum += AVBOITUnpackExtinction8((ScalarWord >> ((Slice & 3) * 8)) & 0xFFu);
+
+	#if PERMUTATION_RGB
+		RGBSum += AVBOITUnpackExtinctionRGB(RGBExtinction[uint3(GridCoord, Slice)]);
+	#endif
+
+		// Genuine camera-to-slice transmittance from the accumulated extinction. The early-out zero test below
+		// uses THIS value; the overflow-clamped Transmittance is only for the resolve LUT.
+		const float3 GenuineTransmittance = exp(-(ScalarSum.xxx + RGBSum));
+		float3 Transmittance = GenuineTransmittance;
+
+		// A saturated word means an unknown amount of extinction was lost:
+		// clamp transmittance to zero from the overflow slice onward.
+		if (Slice >= ScalarOverflowSlice)
+		{
+			Transmittance = 0.0f;
+		}
+
+		Transmittance.r = Slice >= RGBOverflowSlice.r ? 0.0f : Transmittance.r;
+		Transmittance.g = Slice >= RGBOverflowSlice.g ? 0.0f : Transmittance.g;
+		Transmittance.b = Slice >= RGBOverflowSlice.b ? 0.0f : Transmittance.b;
+
+		// Detect the zero-transmittance (early-out) slice from the GENUINE integral, never the overflow-clamped
+		// Transmittance. The overflow clamp assumes maximum occlusion to stop light leaking in the resolve, but
+		// that is anti-conservative for culling: a dense stack of thin translucent surfaces saturates the 8-bit
+		// extinction words at a NEAR slice, so the clamped transmittance reports "fully opaque" in front of
+		// filigree that is still visible, and the early-out plane would punch that content through to the
+		// background (blocky froxel-aligned holes). The genuine integral only crosses the threshold once enough
+		// real extinction has actually accumulated, so culling behind it is safe.
+		if (ZeroSlice == AVBOIT_NO_ZERO_SLICE && max3(GenuineTransmittance.r, GenuineTransmittance.g, GenuineTransmittance.b) <= EarlyOutThreshold)
+		{
+			ZeroSlice = Slice;
+		}
+
+		// Next slice's LUT entry. Clamped rather than genuine, so an overflowed slice stays opaque behind it.
+		// Alpha carries the working-space luminance for consumers that want a scalar weight.
+		TransmittanceBeforeSlice = Transmittance;
+	}
+
+	RWZeroTransmittanceSlice[GridCoord] = ZeroSlice;
+}
+
+#endif // IntegrateCS
+
+#ifdef EarlyOutSpawnCS
+
+float4 DepthCurve;
+int2 TileGridSize;
+int TileSizeInPixels;
+int PixelSize;
+Texture2D<uint> ZeroTransmittanceSlice;
+Buffer<uint> PhysicalToVirtual;
+Buffer<uint> DepthWarpLUT;
+RWStructuredBuffer<uint4> RWQuads;
+RWBuffer<uint> RWIndirectArgs;
+
+[numthreads(8, 8, 1)]
+void EarlyOutSpawnCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	// One thread initializes the constant indirect draw fields; instance count (arg 1) was cleared to zero and is accumulated below.
+	if (all(DispatchThreadId == 0))
+	{
+		RWIndirectArgs[0] = 6; // Vertices per quad instance
+		RWIndirectArgs[2] = 0;
+		RWIndirectArgs[3] = 0;
+	}
+
+	const int2 TileCoord = int2(DispatchThreadId.xy);
+	if (any(TileCoord >= TileGridSize))
+	{
+		return;
+	}
+
+	// Conservative reduction: the tile can only be culled from the farthest zero-transmittance slice of all froxel columns it touches
+	// (padded by one texel to be safe against splat footprint rounding).
+	const int2 TilePixelMin = TileCoord * TileSizeInPixels;
+	const int2 TilePixelMax = TilePixelMin + TileSizeInPixels - 1;
+	const int2 GridMin = max(TilePixelMin / PixelSize - 1, int2(0, 0));
+	const int2 GridMax = min(TilePixelMax / PixelSize + 1, int2(GridSize.xy) - 1);
+
+	// TODO: reduce with wave ops (one lane per froxel column, WaveActiveMax)
+	// instead of this serial loop over the tile's covered froxel columns.
+	uint MaxZeroSlice = 0;
+	for (int Y = GridMin.y; Y <= GridMax.y; ++Y)
+	{
+		for (int X = GridMin.x; X <= GridMax.x; ++X)
+		{
+			MaxZeroSlice = max(MaxZeroSlice, ZeroTransmittanceSlice[uint2(X, Y)]);
+		}
+	}
+
+	if (MaxZeroSlice == AVBOIT_NO_ZERO_SLICE)
+	{
+		return;
+	}
+
+	// Reconstruct a conservative scene depth: the far end of the virtual slice range that maps onto the zero-transmittance
+	// physical slice. PhysicalToVirtual stores the group's first finest virtual slice; the group spans 2^Shift finest slices
+	// (Shift encoded in the warp LUT, 0 on the CPU path), so the far end is VirtualSlice + 2^Shift, not VirtualSlice + 1.
+	const uint ZeroPhysical = min(MaxZeroSlice, uint(GridSize.z) - 1);
+	const uint VirtualSlice = PhysicalToVirtual[ZeroPhysical];
+
+	// PhysicalToVirtual is written only for occupied physical slices and is cleared to 0 elsewhere, so an
+	// unmapped slice reads back virtual slice 0 == the near plane. With the genuine-transmittance zero test in
+	// IntegrateCS the crossing lands on a genuinely opaque (occupied) slice, but guard anyway: a near-plane
+	// reading would place the cull plane in front of visible translucency and punch the tile through to the
+	// background. Skip it - a missed cull is correct, an over-cull is not. (Do NOT walk back toward a nearer
+	// occupied slice: that moves the plane nearer, i.e. the wrong direction, and over-culls.)
+	if (VirtualSlice == 0)
+	{
+		return;
+	}
+	const uint WarpShift = (DepthWarpLUT[min(VirtualSlice, uint(GridSize.w) - 1)] >> AVBOIT_WARP_SHIFT_OFFSET) & AVBOIT_WARP_SHIFT_MASK;
+	const uint FarVirtualSlice = VirtualSlice + (1u << WarpShift);
+
+	// The last slice group also holds every depth clamped past the far plane, so it has no real far boundary: a plane
+	// there would cull the surfaces that made the column opaque. Skip it, as above.
+	if (FarVirtualSlice >= uint(GridSize.w))
+	{
+		return;
+	}
+	const float SceneDepth = AVBOITDepthFromVirtualSlice(float(FarVirtualSlice), DepthCurve);
+	const float DeviceZ = ConvertToDeviceZ(SceneDepth);
+
+	uint QuadIndex = 0;
+	InterlockedAdd(RWIndirectArgs[1], 1, QuadIndex);
+	RWQuads[QuadIndex] = uint4(
+		(uint(TilePixelMin.x) & 0xFFFFu) | (uint(TilePixelMin.y) << 16),
+		(uint(TilePixelMax.x + 1) & 0xFFFFu) | (uint(TilePixelMax.y + 1) << 16),
+		asuint(DeviceZ),
+		0
+	);
+}
+
+#endif // EarlyOutSpawnCS
+
+#ifdef EarlyOutDepthVS
+
+StructuredBuffer<uint4> Quads;
+
+void EarlyOutDepthVS(
+	in uint VertexId : SV_VertexID,
+	in uint InstanceId : SV_InstanceID,
+	out float4 OutPosition : SV_POSITION)
+{
+	const uint4 Quad = Quads[InstanceId];
+	const float2 PixelMin = float2(Quad.x & 0xFFFFu, Quad.x >> 16);
+	const float2 PixelMax = float2(Quad.y & 0xFFFFu, Quad.y >> 16);
+	const float DeviceZ = asfloat(Quad.z);
+
+	// Two triangles: 0-1-2, 2-1-3 over the tile corners.
+	const uint CornerIndex = uint(VertexId > 2 ? (VertexId == 3 ? 2 : (VertexId == 4 ? 1 : 3)) : VertexId);
+	const float2 Corner = float2(CornerIndex & 1, CornerIndex >> 1);
+	const float2 Pixel = lerp(PixelMin, PixelMax, Corner);
+
+	// View-rect relative pixel -> NDC (viewport is set to the view rect).
+	const float2 NDC = float2(
+		Pixel.x * View.ViewSizeAndInvSize.z * 2.0f - 1.0f,
+		1.0f - Pixel.y * View.ViewSizeAndInvSize.w * 2.0f);
+
+	OutPosition = float4(NDC, DeviceZ, 1.0f);
+}
+
+#endif // EarlyOutDepthVS

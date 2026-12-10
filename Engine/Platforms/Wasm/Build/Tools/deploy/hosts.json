@@ -1,0 +1,43 @@
+{
+  "_comment": [
+    "Static host profiles for deploy.py (plan only). Values from a measured host matrix (Cloudflare Pages,",
+    "R2 behind a Worker, S3 + CloudFront) and a generic server. max_file / max_files: limits a deploy must fit (null: none that",
+    "matters). br_objects: the plan carries <file>.br objects served with Content-Encoding br for whole-file GETs (needs",
+    "worker.js or an equivalent rule). ranges: false means a Range request gets 200 and the whole body (the page then needs its",
+    "service worker). deploy: 'atomic' (each deploy a full snapshot) or 'prefix' (objects under <prefix>/, a switch step points",
+    "the site at the new prefix: atomic for visitors, rollback = switch back). config: the snippet in templates/ the host needs."
+  ],
+  "exclude": ["Manifest_*.txt", "*.js.symbols", "*.pdb", "*.sym", "*.psym", "*.debug.wasm", "*.bat", "*.sh", "build-stamp.json", "Build.version", "*.tmp"],
+  "hosts": {
+    "static": {
+      "note": "any server you configure (nginx, Apache, IIS): headers from templates/, .br siblings served by a rule, ranges answered 206",
+      "max_file": null, "max_files": null, "br_objects": true, "ranges": true, "deploy": "prefix",
+      "config": ["nginx.conf", ".htaccess", "web.config"]
+    },
+    "pages": {
+      "note": "Cloudflare Pages: 25 MiB per file, 20,000 files, _headers file; Range answered 200 (needs the service worker); edge compression",
+      "max_file": 26214400, "max_files": 20000, "br_objects": false, "ranges": false, "deploy": "atomic",
+      "config": ["_headers"]
+    },
+    "r2worker": {
+      "note": "R2 behind worker.js: whole-file GETs get the .br object, Range reads the raw object; DEPLOY variable selects the prefix",
+      "max_file": 5368709120, "max_files": null, "br_objects": true, "ranges": true, "deploy": "prefix",
+      "config": ["worker.js"]
+    },
+    "s3cf": {
+      "note": "S3 + CloudFront: a response headers policy carries the _headers rules; the origin path selects the prefix; edge compression 1 KB-10 MB only",
+      "max_file": 5368709120, "max_files": null, "br_objects": false, "ranges": true, "deploy": "prefix",
+      "config": ["_headers"]
+    },
+    "netlify": {
+      "note": "Netlify: netlify.toml headers; atomic deploys",
+      "max_file": null, "max_files": null, "br_objects": false, "ranges": true, "deploy": "atomic",
+      "config": ["netlify.toml"]
+    },
+    "zip": {
+      "note": "one zip for portals that take an upload (itch.io style); the portal must send COOP/COEP or the game cannot use threads",
+      "max_file": null, "max_files": 1000, "br_objects": false, "ranges": true, "deploy": "atomic",
+      "config": []
+    }
+  }
+}

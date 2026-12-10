@@ -1,0 +1,38 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Modules/ModuleManager.h"
+#include "Modules/ModuleInterface.h"
+#include "IConcertTransportModule.h"
+
+#include "IConcertClientModule.h"
+
+#include "ConcertClient.h"
+
+/**
+ * Implements the Concert Client module
+ */
+class FConcertClientModule : public IConcertClientModule
+{
+public:
+
+	virtual void StartupModule() override
+	{
+		EndpointProvider = IConcertTransportModule::Get().CreateEndpointProvider();
+	}
+
+	virtual void ShutdownModule() override
+	{
+		EndpointProvider.Reset();
+	}
+
+	virtual IConcertClientRef CreateClient(const FString& InRole) override
+	{
+		return MakeShared<FConcertClient, ESPMode::ThreadSafe>(InRole, EndpointProvider);
+	}
+
+private:
+	TSharedPtr<IConcertEndpointProvider> EndpointProvider;
+};
+
+IMPLEMENT_MODULE(FConcertClientModule, ConcertClient)

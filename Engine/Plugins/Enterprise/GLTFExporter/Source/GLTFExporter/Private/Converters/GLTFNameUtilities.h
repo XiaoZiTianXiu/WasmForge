@@ -1,0 +1,22 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UObject/ReflectedTypeAccessors.h"
+
+class USceneComponent;
+
+struct FGLTFNameUtilities
+{
+	template <typename EnumType, typename = typename TEnableIf<TIsEnum<EnumType>::Value>::Type>
+	static FString GetName(EnumType Value)
+	{
+		return GetName(StaticEnum<EnumType>(), static_cast<int32>(Value));
+	}
+
+	static FString GetName(const UEnum* Enum, int32 Value);
+
+	static FString GetName(const USceneComponent* Component);
+};

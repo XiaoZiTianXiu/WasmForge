@@ -1,0 +1,1335 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Dynamic Wind: Simulation Mode · TA Guide</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reset.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/theme/black.css" id="theme">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/highlight/monokai.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+
+<style>
+/* PDF export: match the deck's 1280x800 slide aspect so Reveal's ?print-pdf
+   mode produces correctly-sized pages instead of stretching to Letter/A4.
+   13.333in x 8.333in @ 96dpi = 1280x800 px. */
+@page {
+  size: 13.333in 8.333in;
+  margin: 0;
+}
+@media print {
+  /* Force the deck background everywhere so slides without an explicit
+     data-background-color don't fall back to the theme's black. */
+  html, body,
+  .reveal,
+  .reveal .slides,
+  .reveal .backgrounds,
+  .reveal .slide-background,
+  .reveal .pdf-page { background: #07120e !important; }
+
+  /* The title H1 uses gradient-clipped text (color: transparent +
+     -webkit-background-clip: text). Chrome's print engine routinely drops
+     this and renders the title as invisible. Restore a flat accent fill
+     just for print so the cover slide actually has a title. */
+  .reveal .title-hero h1 {
+    background: none !important;
+    -webkit-background-clip: initial !important;
+            background-clip: initial !important;
+    color: var(--accent) !important;
+    -webkit-text-fill-color: var(--accent) !important;
+  }
+}
+
+:root {
+  --bg-0: #07120e;
+  --bg-1: #0e1f1a;
+  --bg-2: #163029;
+  --ink: #e8f1ed;
+  --ink-dim: #9fb5ad;
+  --accent: #8de0b9;
+  --accent-2: #4ac79a;
+  --warm: #f0c987;
+  --hot:  #f08272;
+  --line: rgba(141, 224, 185, 0.18);
+}
+html, body { background: var(--bg-0); }
+.reveal {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  color: var(--ink);
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  font-size: 26px;       /* down from reveal's ~42px default */
+}
+.reveal .slides { text-align: left; font-size: 0.78em; }
+.reveal h1, .reveal h2, .reveal h3, .reveal h4 {
+  font-family: 'Inter', sans-serif;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  text-transform: none;
+  color: var(--ink);
+  margin: 0 0 0.45em 0;
+}
+.reveal h1 { font-size: 2.0em;  line-height: 1.05; }
+.reveal h2 { font-size: 1.5em;  line-height: 1.1;  color: var(--accent); }
+.reveal h3 { font-size: 1.1em;  line-height: 1.2;  color: var(--accent); font-weight: 600; }
+.reveal h4 { font-size: 0.95em; color: var(--ink); font-weight: 600; }
+.reveal p, .reveal li { line-height: 1.45; font-size: 0.92em; }
+.reveal a { color: var(--accent); text-decoration: none; border-bottom: 1px dotted var(--line); }
+
+.reveal code, .reveal pre {
+  font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+  font-feature-settings: "calt" 1, "ss01" 1;
+}
+.reveal code {
+  background: rgba(141,224,185,0.10);
+  color: var(--accent);
+  padding: 0.06em 0.36em;
+  border-radius: 4px;
+  font-size: 0.85em;
+  font-weight: 500;
+}
+.reveal pre {
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+  font-size: 0.65em;
+  width: 100%;
+}
+.reveal pre code { background: transparent; color: var(--ink); padding: 1em; display: block; }
+
+.slide-pad { padding: 0 2em; }
+
+.title-hero {
+  display: flex; flex-direction: column; justify-content: center;
+  height: 100%; text-align: center;
+}
+.title-hero h1 {
+  font-size: 2.6em; font-weight: 800; letter-spacing: -0.03em;
+  background: linear-gradient(120deg, var(--accent) 0%, var(--accent-2) 60%, var(--warm) 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.title-hero .sub  { font-size: 1.1em; color: var(--ink-dim); margin-top: 0.4em; }
+.title-hero .meta { color: var(--ink-dim); font-size: 0.7em; margin-top: 2.5em; letter-spacing: 0.15em; text-transform: uppercase; }
+.title-hero .wind-lines { position: absolute; inset: 0; pointer-events: none; opacity: 0.18; z-index: -1; }
+
+.pill {
+  display: inline-block; padding: 0.18em 0.7em; border-radius: 999px;
+  background: rgba(141,224,185,0.12); border: 1px solid var(--line);
+  color: var(--accent); font-size: 0.62em; font-weight: 600;
+  letter-spacing: 0.1em; text-transform: uppercase;
+  margin-right: 0.4em; vertical-align: middle;
+}
+.pill.warm  { background: rgba(240,201,135,0.12); color: var(--warm); border-color: rgba(240,201,135,0.25); }
+.pill.hot   { background: rgba(240,130,114,0.12); color: var(--hot);  border-color: rgba(240,130,114,0.25); }
+
+.callout {
+  border-left: 3px solid var(--accent);
+  background: rgba(141,224,185,0.06);
+  padding: 0.9em 1.1em; border-radius: 4px;
+  font-size: 0.78em; color: var(--ink-dim); margin: 0.8em 0;
+}
+.callout strong { color: var(--accent); }
+.callout.warm { border-left-color: var(--warm); background: rgba(240,201,135,0.05); }
+.callout.warm strong { color: var(--warm); }
+
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5em; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1em; }
+.card {
+  background: var(--bg-1); border: 1px solid var(--line);
+  border-radius: 10px; padding: 1em 1.1em; font-size: 0.78em;
+}
+.card h4 {
+  color: var(--accent); font-size: 0.75em;
+  text-transform: uppercase; letter-spacing: 0.12em;
+  margin: 0 0 0.6em 0;
+}
+.card ul { margin: 0; padding-left: 1.2em; }
+.card li { margin: 0.2em 0; color: var(--ink-dim); }
+.card li strong { color: var(--ink); font-weight: 600; }
+
+.reveal table {
+  width: 100%; border-collapse: collapse;
+  font-size: 0.62em; margin-top: 0.4em;
+}
+.reveal th, .reveal td {
+  text-align: left; padding: 0.5em 0.7em;
+  border-bottom: 1px solid var(--line); vertical-align: top;
+}
+.reveal th {
+  color: var(--accent); font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.08em;
+  font-size: 0.85em;
+  border-bottom: 1px solid rgba(141,224,185,0.4);
+}
+.reveal td code { font-size: 0.95em; }
+
+.scale {
+  display: grid; grid-template-columns: repeat(5, 1fr);
+  gap: 0; border-radius: 10px; overflow: hidden;
+  margin: 1em 0; border: 1px solid var(--line);
+}
+.scale-cell {
+  padding: 1em 0.6em; text-align: center;
+  background: linear-gradient(180deg, rgba(141,224,185,0.08), rgba(141,224,185,0.02));
+  border-right: 1px solid var(--line); font-size: 0.7em;
+}
+.scale-cell:last-child { border-right: none; }
+.scale-cell .pa {
+  font-size: 1.6em; font-weight: 700; color: var(--accent);
+  display: block; line-height: 1;
+}
+.scale-cell .pa-unit { font-size: 0.6em; color: var(--ink-dim); font-weight: 400; margin-left: 0.2em; }
+.scale-cell.s2 .pa { color: #b8e8a9; }
+.scale-cell.s3 .pa { color: var(--warm); }
+.scale-cell.s4 .pa { color: #ffae7c; }
+.scale-cell.s5 .pa { color: var(--hot); }
+.scale-cell .lbl { color: var(--ink); font-weight: 500; margin-top: 0.4em; display: block; }
+.scale-cell .sub { color: var(--ink-dim); font-size: 0.82em; margin-top: 0.2em; }
+
+.pipeline {
+  display: grid; grid-template-columns: 1fr 1fr 1fr;
+  gap: 1em; align-items: stretch; margin: 0.6em 0 1em 0;
+}
+.pipeline .node {
+  background: var(--bg-1); border: 1px solid var(--line);
+  border-radius: 12px; padding: 0.9em 1em;
+  position: relative; font-size: 0.72em;
+}
+.pipeline .node h4 {
+  color: var(--accent); font-size: 0.78em;
+  text-transform: uppercase; letter-spacing: 0.12em;
+  margin: 0 0 0.4em 0;
+}
+.pipeline .node .pill { font-size: 0.55em; margin-bottom: 0.4em; display: inline-block; }
+.pipeline .node p { margin: 0.2em 0; color: var(--ink-dim); }
+.pipeline .node strong { color: var(--ink); }
+
+.modes { display: grid; grid-template-columns: 1fr 1fr; gap: 1.2em; }
+.mode-card {
+  border-radius: 12px; padding: 1.1em 1.2em;
+  border: 1px solid var(--line); position: relative;
+}
+.mode-card.sway {
+  background: linear-gradient(160deg, rgba(74,199,154,0.10), rgba(74,199,154,0.02));
+  border-color: rgba(141,224,185,0.3);
+}
+.mode-card.flutter {
+  background: linear-gradient(160deg, rgba(240,201,135,0.10), rgba(240,201,135,0.02));
+  border-color: rgba(240,201,135,0.3);
+}
+.mode-card h3 { margin-top: 0; }
+.mode-card.flutter h3 { color: var(--warm); }
+.mode-card .axis {
+  font-size: 0.65em; color: var(--ink-dim);
+  text-transform: uppercase; letter-spacing: 0.15em;
+  margin-bottom: 0.6em;
+}
+
+.layers { display: flex; flex-direction: column; gap: 0.4em; margin: 0.6em 0; }
+.layer {
+  background: var(--bg-1); border: 1px solid var(--line);
+  border-radius: 8px; padding: 0.7em 1em;
+  font-size: 0.72em; display: flex; align-items: center; gap: 0.8em;
+}
+.layer .lvl {
+  font-size: 0.6em; color: var(--accent);
+  text-transform: uppercase; letter-spacing: 0.15em; font-weight: 700;
+  background: rgba(141,224,185,0.08); padding: 0.2em 0.7em;
+  border-radius: 4px; border: 1px solid var(--line);
+  min-width: 95px; text-align: center;
+}
+.layer .body { color: var(--ink-dim); flex: 1; }
+.layer .body strong { color: var(--ink); }
+.layer.l2 { margin-left: 1.5em; }
+.layer.l3 { margin-left: 3em; }
+
+.kbd {
+  display: inline-block; background: var(--bg-2);
+  border: 1px solid var(--line); border-bottom-width: 2px;
+  border-radius: 4px; padding: 0.06em 0.45em;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.85em; color: var(--ink);
+}
+
+.muted { color: var(--ink-dim); font-size: 0.78em; }
+
+.reveal .progress { color: var(--accent); }
+.reveal .controls { color: var(--accent); }
+
+.section-divider {
+  text-align: center; height: 100%;
+  display: flex; flex-direction: column; justify-content: center;
+}
+.section-divider .num {
+  font-size: 6em; font-weight: 800;
+  background: linear-gradient(120deg, var(--accent), var(--warm));
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  line-height: 0.9; letter-spacing: -0.04em;
+}
+.section-divider .lbl {
+  font-size: 0.95em; color: var(--ink-dim);
+  text-transform: uppercase; letter-spacing: 0.25em; margin-top: 0.4em;
+}
+
+.steps { counter-reset: stepc; display: flex; flex-direction: column; gap: 0.5em; margin-top: 0.6em; }
+.step {
+  display: grid; grid-template-columns: 36px 1fr;
+  gap: 0.9em; align-items: start;
+  background: var(--bg-1); border: 1px solid var(--line);
+  border-radius: 8px; padding: 0.6em 0.9em; font-size: 0.7em;
+}
+.step::before {
+  counter-increment: stepc; content: counter(stepc);
+  background: var(--accent); color: var(--bg-0);
+  border-radius: 50%; width: 28px; height: 28px;
+  display: flex; align-items: center; justify-content: center;
+  font-weight: 700; font-size: 0.9em;
+}
+.step h4 { color: var(--ink); margin: 0 0 0.15em 0; font-size: 1em; font-weight: 600; }
+.step p  { margin: 0; color: var(--ink-dim); }
+
+.glossary dl {
+  display: grid; grid-template-columns: max-content 1fr;
+  gap: 0.5em 1.2em; font-size: 0.7em;
+}
+.glossary dt { color: var(--accent); font-weight: 600; }
+.glossary dd { color: var(--ink-dim); margin: 0; }
+.glossary dd strong { color: var(--ink); }
+</style>
+</head>
+<body>
+<div class="reveal">
+<div class="slides">
+
+<!-- ============ TITLE SLIDE ============ -->
+<section data-background-gradient="radial-gradient(ellipse at top, #163029 0%, #07120e 70%)">
+<div class="title-hero">
+  <svg class="wind-lines" viewBox="0 0 1200 700" preserveAspectRatio="none" aria-hidden="true">
+    <g stroke="#8de0b9" stroke-width="1.2" fill="none" stroke-linecap="round">
+      <path d="M0,120 Q300,80 600,140 T1200,110" />
+      <path d="M0,220 Q300,180 600,260 T1200,210" />
+      <path d="M0,340 Q400,300 800,380 T1200,340" />
+      <path d="M0,460 Q300,420 600,500 T1200,460" />
+      <path d="M0,580 Q400,540 800,620 T1200,580" />
+    </g>
+  </svg>
+  <h1>Dynamic Wind: Simulation Mode</h1>
+  <p class="sub">Tech Artist Guide</p>
+  <p class="meta">use ← → to navigate · press <span class="kbd">esc</span> for overview · <span class="kbd">f</span> for fullscreen</p>
+</div>
+</section>
+
+<!-- ============ SECTION 1: BIG PICTURE ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">01</div>
+  <div class="lbl">The Big Picture</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Mode</span>
+<h2>What "Simulation Mode" means</h2>
+<p class="muted"><strong>One sentence:</strong> for every wind-driven bone, every frame, the system computes a torque from drag&nbsp;+&nbsp;forces&nbsp;+&nbsp;capsules, feeds it into a spring&#x2011;mass&#x2011;damper, and applies the resulting bend as the bone&rsquo;s local rotation.</p>
+
+<div class="callout" style="margin-top:1.4em">
+  Set with <code>DynamicWind.Mode 1</code>: the default. <code>Mode 0</code> evaluates only the legacy stylized cardinal rotation, statelessly: no integrator, bone state, per-instance tracks or forces. Everything in this deck assumes <code>Mode 1</code>.
+</div>
+
+<div class="pipeline" style="margin-top:1.6em">
+  <div class="node">
+    <span class="pill">Step 1</span>
+    <h4>Gather torque</h4>
+    <p>Aerodynamic drag from global wind, per-instance <strong>force volumes</strong>, and <strong>push capsules</strong> all contribute to the bone's external torque.</p>
+  </div>
+  <div class="node">
+    <span class="pill">Step 2</span>
+    <h4>Two springs</h4>
+    <p>Torque drives <strong>sway</strong> (slow, underdamped) and <strong>flutter</strong> (fast, critically&#x2011;damped, vortex-shedding driven) in parallel.</p>
+  </div>
+  <div class="node">
+    <span class="pill">Step 3</span>
+    <h4>Compose</h4>
+    <p>Sway bend + flutter bend &rarr; one rotation that <strong>is</strong> the bone's local rotation. FK pass walks the skeleton.</p>
+  </div>
+</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Pipeline</span>
+<h2>Sway and flutter, side by side</h2>
+
+<div class="modes" style="margin-top:0.8em">
+  <div class="mode-card sway">
+    <div class="axis">Mode L: the body</div>
+    <h3>Sway</h3>
+    <p class="muted" style="font-size:0.78em">Slow, low-frequency bending of the whole bone: the trunk leaning, the branch arcing.</p>
+    <ul style="font-size:0.78em; color: var(--ink-dim); padding-left:1.2em;">
+      <li><strong>Underdamped</strong>: oscillates around equilibrium</li>
+      <li>Damping from the resolved settling time</li>
+      <li>Driven by <strong>aerodynamic drag</strong> torque</li>
+      <li>Frequency comes from the <strong>length ramp</strong> — set by each chain's own length, not authored per asset. Read it in the Wind Mass Viewer.</li>
+    </ul>
+  </div>
+  <div class="mode-card flutter">
+    <div class="axis">Mode H: the shimmer</div>
+    <h3>Flutter</h3>
+    <p class="muted" style="font-size:0.78em">High-frequency shimmer/buffeting layered on top: the rustle, the leaf chatter.</p>
+    <ul style="font-size:0.78em; color: var(--ink-dim); padding-left:1.2em;">
+      <li><strong>Critically damped</strong>: no ringing</li>
+      <li>Frequency ramps up with wind speed</li>
+      <li>Driven by <strong>vortex-shedding lift</strong></li>
+      <li><strong>Always on</strong>: even calm wind has a faint shimmer</li>
+    </ul>
+  </div>
+</div>
+
+<p class="muted" style="margin-top:1em; font-size:0.74em">
+Both springs run on every bone independently and share no state. Their bends sum to a single rotation at output.
+</p>
+</div>
+</section>
+
+<!-- ============ SECTION 2: BAKED VS TUNED ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">02</div>
+  <div class="lbl">What's Baked: What You Tune</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Auto-baked</span>
+<h2>Mesh-derived physical quantities</h2>
+<p class="muted">When you assign a <code>UDynamicWindSkeletalData</code> asset to a SkeletalMesh, a mesh analyzer derives the physical quantities below offline (cached in DDC). You do <strong>not</strong> tune these.</p>
+
+<div class="grid-2" style="margin-top:1em">
+  <div class="card">
+    <h4>Per-bone physical quantities</h4>
+    <ul>
+      <li><strong>Mass</strong>: wood volume &times; <code>Density</code>, plus leaf area &times; <code>LeafArealDensity</code> &mdash; both per-asset, both re-bake</li>
+      <li><strong>Drag area</strong>: surface area, scaled to projected</li>
+      <li><strong>Inertia</strong>: geometry-derived; uniform-rod approximation may be used for fallback geometry</li>
+      <li><strong>Center of mass / pressure</strong>: geometric centroids</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4>Subtree aggregation</h4>
+    <ul>
+      <li><strong>Subtree</strong> mass / drag / inertia: the full outboard subtree for every resolved bone</li>
+      <li><strong>CoP</strong>: subtree center of pressure supplies the active force lever arm</li>
+      <li>Each bone therefore bends under everything hanging off it</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout warm" style="margin-top:1.2em">
+  <strong>Implication for you:</strong> identical <em>authored scales</em> on a small bush and a hero tree won't look the same in motion. The mesh determines mass and inertia, and the length ramp then grades frequency by the length of each bone's own chain within its simulation group. What you author is a <strong>multiplier on the project model</strong>, not an absolute — the system back-solves spring stiffness so max bend and the scales stay observable, predictable controls.
+</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Responsibility</span>
+<h2>Who tunes what: four tiers</h2>
+<p class="muted">DynamicWind's tuning surface splits by <em>who owns it</em>. Most tech artists work in <strong>Tier 3</strong>. Tier 1 is set once during project setup and shouldn't be touched per asset.</p>
+
+<table style="margin-top:0.8em">
+<thead>
+<tr><th style="width:8%">Tier</th><th style="width:22%">Scope</th><th style="width:36%">Examples</th><th>Who owns it</th></tr>
+</thead>
+<tbody>
+<tr>
+  <td><span class="pill warm" style="font-size:0.7em">1</span></td>
+  <td><strong>Project setup</strong><br><span class="muted">Set once.</span></td>
+  <td>The length ramp (<code>LengthFrequencyVariation</code>, <code>StiffnessCompensation</code>), absolute frequency/settling defaults, flutter wind ramp</td>
+  <td>TA lead / rendering engineer</td>
+</tr>
+<tr>
+  <td><span class="pill" style="font-size:0.7em">2</span></td>
+  <td><strong>Runtime wind feed</strong><br><span class="muted">Driven by gameplay.</span></td>
+  <td><code>WindDirection</code>, <code>WindSpeed</code>, <code>WindAmplitude</code>, <code>WindTexture</code>, external velocity volumes</td>
+  <td>Wind manager / weather logic</td>
+</tr>
+<tr style="background: rgba(141,224,185,0.04)">
+  <td><span class="pill" style="font-size:0.7em; background:rgba(141,224,185,0.25);">3</span></td>
+  <td><strong>Per-asset</strong><br><span class="muted"><strong>Main TA surface.</strong></span></td>
+  <td>Simulation-group physics fields (frequency/settling <strong>scales</strong>, <code>MaxBend</code>, <code>WindResponseScale</code>, influence ramps), <code>MaxActiveInstances</code></td>
+  <td>Asset TA</td>
+</tr>
+<tr>
+  <td><span class="pill" style="font-size:0.7em">4</span></td>
+  <td><strong>Per-instance</strong><br><span class="muted">Gameplay events.</span></td>
+  <td>Force volumes, push capsules</td>
+  <td>Gameplay / level designers</td>
+</tr>
+</tbody>
+</table>
+
+<div class="callout" style="margin-top:1em">
+  <strong>Resolution order for any per-bone physics value:</strong> per-group override (if <code>bOverride*</code> is checked) &rarr; matching <code>DynamicWind.Default.Trunk.*</code> or <code>...Default.Branch.*</code> CVar from Tier 1. The group's <code>bIsTrunkGroup</code> flag decides which set applies. For <strong>frequency and settling time the two tiers combine</strong> &mdash; Tier 1 gives the absolute value, the Tier 3 scale multiplies it &mdash; which is what lets a project retune reach individually-tuned assets. <code>bIsEnabled</code> is <em>not</em> a tuning field: it gates whether the bake is generated at all.
+</div>
+</div>
+</section>
+
+<!-- ============ SECTION 3: PROJECT SETUP ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">03</div>
+  <div class="lbl">Project &amp; Runtime Setup</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill warm">Set once per project</span>
+<h2>Why one frequency cannot serve a whole tree</h2>
+
+<p>A twig and a hero bough are not the same body. The twig has a tiny fraction of the mass and inertia, so at the <strong>same rate of motion</strong> it travels much further under the same wind &mdash; rubbery, spaghetti-like arcs instead of a flick. That is <strong>noodling</strong>, and it is not a damping or clamp problem: the branch is simply too soft for its size.</p>
+
+<p>No single number fixes it, because the fault is that one number is being asked to serve bodies that differ by orders of magnitude. <strong>The length ramp is the answer</strong>: it derives each chain's frequency from that chain's own length, so size is accounted for automatically rather than compromised over.</p>
+
+<div class="grid-2" style="margin-top:1em">
+  <div class="card">
+    <h4>The frequency ramp</h4>
+    <p style="font-size:0.85em; margin-top:0.4em">Shorter chains resolve to a higher frequency. <strong>A faster spring is a stiffer spring</strong>, so those chains also become harder for wind to push &mdash; the anti-noodle correction arrives with the rate change, in proportion, per chain, leaving the boughs you already had right untouched.</p>
+    <table style="margin-top:0.4em">
+      <tr><td><code>Default.Branch.LengthFrequencyVariation</code></td><td><code>0.3</code></td></tr>
+      <tr><td><code>Default.Trunk.LengthFrequencyVariation</code></td><td><code>1.0</code></td></tr>
+    </table>
+  </div>
+  <div class="card">
+    <h4>The amplitude ramp</h4>
+    <p style="font-size:0.85em; margin-top:0.4em">That stiffening also shrinks how far short chains travel, which is not always wanted. Compensation decides how much of it to hand back: <code>0</code> keeps all the stiffening (strongest anti-noodle), <code>1.0</code> hands it all back so <strong>only the rate changes</strong> &mdash; and therefore fixes no noodling at all.</p>
+    <table style="margin-top:0.4em">
+      <tr><td><code>DynamicWind.{Trunk,Branch}.StiffnessCompensation</code></td><td><code>0.5</code></td></tr>
+    </table>
+  </div>
+</div>
+
+<div class="callout warm" style="margin-top:1em">
+  <strong>The clamps set the range; the exponent sets who reaches it.</strong> Resolved branch frequency is bounded to <code>LengthFrequencyMin</code>&ndash;<code>Max</code>, shipped at <code>1.5&ndash;6&nbsp;Hz</code>. Raising the exponent does <em>not</em> widen that &mdash; it only narrows the span of chain lengths that map onto it: at <code>0.3</code> the ramp is live from about <code>0.26&nbsp;m</code> to <code>10&nbsp;m</code>, but at <code>1.0</code> only from <code>0.67&nbsp;m</code> to <code>2&nbsp;m</code>, so most of a real tree saturates at one end &mdash; big chains flattening into each other, small ones pinned at the top. <strong>Want more contrast? Raise <code>LengthFrequencyMax</code>, not the exponent.</strong>
+</div>
+
+<p class="muted" style="margin-top:0.8em">Keyed on <strong>chain path length within the simulation group</strong>, never segment length &mdash; re-boning a chain more finely changes nothing. Trunks run the same term against height, plus a knee (<code>Trunk.LengthFrequencyKnee*</code>) that keeps the gradient soft through mid heights. An authored <code>Base/TipFrequencyScale</code> is <em>never</em> amplitude-compensated, which makes it the strongest and least obvious travel-distance control in the system.</p>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill warm">Set once per project</span>
+<h2>Flutter wind ramp</h2>
+<p class="muted">Flutter intensity and frequency ramp with wind speed. The six fields below define that ramp. Set once so storms shimmer consistently across all foliage.</p>
+
+<div class="card" style="margin-top:0.8em">
+  <table>
+    <thead><tr><th>Field</th><th>Default</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td><code>FlutterWindRampStart</code></td><td><code>3 m/s</code></td><td>Wind speed at the bottom of the ramp.</td></tr>
+      <tr><td><code>FlutterWindRampEnd</code></td><td><code>20 m/s</code></td><td>Wind speed at the top of the ramp. Pick your project's "storm" wind speed.</td></tr>
+      <tr><td><code>FlutterFrequencyScaleStart</code></td><td><code>0.25</code></td><td>Flutter frequency multiplier at/below ramp start. Geometric ramp &mdash; both endpoints clamp to a <code>0.01</code> minimum.</td></tr>
+      <tr><td><code>FlutterFrequencyScaleEnd</code></td><td><code>1.0</code></td><td>Flutter frequency multiplier at/above ramp end.</td></tr>
+      <tr><td><code>FlutterAmplitudeScaleStart</code></td><td><code>1.0</code></td><td>Calm-wind shimmer baseline. The always-on flutter intensity floor.</td></tr>
+      <tr><td><code>FlutterAmplitudeScaleEnd</code></td><td><code>1.0</code></td><td><strong>Main storm-shimmer dial.</strong> Bump above <code>Start</code> until heavy wind shimmer reads.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout warm" style="margin-top:1em">
+  <strong>Simple recipe:</strong> set <code>RampEnd</code> to your project's storm wind speed (typically <code>15&ndash;25 m/s</code>). Leave <code>AmplitudeScaleStart</code> at <code>1.0</code>. Tune <code>AmplitudeScaleEnd</code> upward (typical: <code>1.5&ndash;3.0</code>) until storms shimmer hard enough to read.
+</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Tier 2</span>
+<h2>Runtime wind feed</h2>
+<p class="muted">Wired up by whatever runs your wind in-game (a wind manager or transform-provider plumbing). The world's wind state, in motion.</p>
+
+<h4 style="margin-top:0.6em">Wind speed reference</h4>
+<div class="scale">
+  <div class="scale-cell s1"><span class="pa">3<span class="pa-unit">m/s</span></span><span class="lbl">Light breeze</span><span class="sub">leaves rustle</span></div>
+  <div class="scale-cell s2"><span class="pa">5<span class="pa-unit">m/s</span></span><span class="lbl">Default</span><span class="sub">visible sway</span></div>
+  <div class="scale-cell s3"><span class="pa">10<span class="pa-unit">m/s</span></span><span class="lbl">Stiff breeze</span><span class="sub">~4&times; the push of 5 m/s</span></div>
+  <div class="scale-cell s4"><span class="pa">20<span class="pa-unit">m/s</span></span><span class="lbl">Storm</span><span class="sub">dramatic bending</span></div>
+  <div class="scale-cell s5"><span class="pa">30+<span class="pa-unit">m/s</span></span><span class="lbl">Gale</span><span class="sub">~75 mph cap</span></div>
+</div>
+<p class="muted" style="font-size:0.72em; margin-top:0.3em">Force scales with wind speed <strong>squared</strong>, so doubling the speed is ~4&times; the push.</p>
+
+<div class="grid-2" style="margin-top:0.8em">
+  <div class="card">
+    <h4>The runtime knobs</h4>
+    <ul>
+      <li><strong>WindDirection</strong>: world-space direction wind blows TOWARD.</li>
+      <li><strong>WindSpeed</strong>: the actual wind speed (m/s). Driven by weather/storms.</li>
+      <li><strong>WindTexture</strong>: 2D noise sampled for spatial turbulence. Without it, drag noise is purely temporal.</li>
+    </ul>
+  </div>
+  <div class="card" style="border-color: rgba(240,201,135,0.35); background: rgba(240,201,135,0.04);">
+    <h4 style="color: var(--warm);">WindAmplitude: depends on your project</h4>
+    <ul>
+      <li><strong>Physically-based scenes</strong>: treat as a <em>calibration constant</em>. Set once and leave it. Modulate <code>WindSpeed</code> for storms instead, so force scaling stays physically consistent.</li>
+      <li><strong>Stylized scenes</strong>: OK to modulate dynamically. Global multiplier on applied torque (sway &amp; flutter together): the global intensity knob.</li>
+    </ul>
+  </div>
+</div>
+</div>
+</section>
+
+<!-- ============ SECTION 4: PER-ASSET ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">04</div>
+  <div class="lbl">Tier 3: Per-Asset</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Asset · Simulation Group</span>
+<h2>What you tune most</h2>
+<p class="muted">Every parameter tapers <strong>Base &rarr; Tip</strong> along the chain via <code>TipFalloffPower</code>. Set Base = Tip for uniform behavior.</p>
+
+<p class="muted" style="font-size:0.7em">For Base&rarr;Tip tapers, defaults are shown as <code>Base &rarr; Tip</code> (or a single value when Base = Tip, i.e. no taper).</p>
+<table>
+<thead>
+<tr><th style="width:19%">Field</th><th style="width:13%">Branch default</th><th style="width:13%">Trunk default</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>bIsTrunkGroup</code></td><td><code>false</code></td><td><code>true</code></td><td><strong>Set this first.</strong> Switches taper basis (chain ratio for branches; world&#x2011;Z for trunks) and which CVar defaults apply.</td></tr>
+<tr><td><code>Base/TipFrequencyScale</code></td><td><code>1.0</code></td><td><code>1.0</code></td><td><strong>Multiplier on the resolved default frequency</strong>, not absolute Hz. <code>1.0</code> = the project default for this group type. Read the resolved Hz in the Wind Mass Viewer.</td></tr>
+<tr><td><code>Base/TipSettlingTimeScale</code></td><td><code>1.0</code></td><td><code>1.0</code></td><td><strong>Multiplier on the resolved default settling time.</strong> <code>&gt;1</code> rings longer, <code>&lt;1</code> snaps. Applied on top of the ramp's own settling coupling.</td></tr>
+<tr><td><code>Base/TipMaxBend</code> (rad chain budget)</td><td><code>2.0</code></td><td><code>0 &rarr; 1.5</code></td><td><strong>Total bend budget for the whole chain, radians end to end</strong> (<code>1.57</code> = 90&deg;) &mdash; not a per-joint angle. Runtime divides it by group path length to produce the per-bone curvature limit (radians per metre). Applies to trunk and branch groups alike. <code>0</code> = rigid.</td></tr>
+<tr><td><code>TipFalloffPower</code></td><td><code>1.0</code></td><td><code>1.0</code></td><td>Power curve on every Base&rarr;Tip lerp; <code>1.0</code> is a straight linear ramp. <code>&gt;1</code> reaches Tip values <strong>earlier</strong> along the chain; <code>&lt;1</code> holds Base values longer, giving a rooted base and a whippy tip.</td></tr>
+<tr><td><code>LengthFrequencyVariation</code></td><td>property <code>0.5</code>; CVar <code>0.3</code></td><td>property <code>0.5</code>; CVar <code>1.0</code></td><td>Shorter structures sway faster &mdash; keyed on group-scoped path length for branches, tree height for trunks, never segment length. <code>0</code> disables the ramp for this group, <strong>including</strong> its settling coupling and stiffness compensation. Authoring a frequency scale does not bypass the ramp.</td></tr>
+<tr><td><code>FlutterFrequency</code></td><td><code>1.0</code></td><td><code>1.0</code></td><td>Multiplier on per-bone natural freq for the flutter spring. <code>&gt;1</code> = fast shimmer above sway. Combines with the project-level flutter ramp (Tier 1).</td></tr>
+<tr><td><code>WindResponseScale</code></td><td><code>1.0</code></td><td><code>1.0</code></td><td><strong>Per-asset intensity knob.</strong> Scales drag area for this group (sway and flutter together). The asset-level counterpart to global <code>WindAmplitude</code>: use to dial individual foliage assets up or down vs. the project baseline.</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+
+
+<section>
+<div class="slide-pad">
+<span class="pill">Asset · Top level</span>
+<h2>Asset-wide knobs</h2>
+
+<div class="grid-2" style="margin-top:1em">
+  <div class="card">
+    <h4>Bake gate</h4>
+    <ul>
+      <li><strong>bIsEnabled</strong>: gates the mesh-physics bake (mass / drag / inertia). Off = no bake = bone holds bind pose under any force. Effective master switch even in simulation mode.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4>Performance</h4>
+    <ul>
+      <li><strong>MaxActiveInstances</strong>: cap on per-instance integrator tracks. When exceeded, extras fall back to the shared cardinal pool.</li>
+      <li>Tune <strong>up</strong> when every visible copy needs its own force response (hero foliage, low draw counts). Tune <strong>down</strong> for dense scatter (grass, weeds) where shared animation is fine.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4>The big knob</h4>
+    <ul>
+      <li><strong>SimulationGroups</strong>: the array of per-chain physics settings. This is where 95% of tuning lives.</li>
+    </ul>
+  </div>
+  <div class="card" style="border-color: rgba(240,201,135,0.35); background: rgba(240,201,135,0.04);">
+    <h4 style="color: var(--warm);">Parametric-wind-only fields</h4>
+    <ul>
+      <li><strong>bIsGroundCover</strong>: height-attenuation behavior for the legacy cardinal rotation.</li>
+      <li><strong>GustAttenuation</strong>: trunk gust damping for the legacy cardinal rotation.</li>
+      <li>These fields do not alter the force-mode integrator path.</li>
+    </ul>
+  </div>
+</div>
+</div>
+</section>
+
+<!-- ============ SECTION 5: PER-INSTANCE FORCES ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">05</div>
+  <div class="lbl">Tier 4: Per-Instance</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Force Volume</span>
+<h2>Pressure fields: <code>UDynamicWindForceComponent</code></h2>
+<p class="muted">A spawnable component (inherits <code>USphereComponent</code> so the editor's wireframe sphere already shows the radius). Drop one near a fan, explosion, jetpack, downwash: it pushes foliage outward from its origin with the same drag/shedding/turbulence model as the global wind field.</p>
+
+<h4 style="margin-top:0.6em">Strength reference (in pascals)</h4>
+<div class="scale">
+  <div class="scale-cell s1"><span class="pa">30<span class="pa-unit">Pa</span></span><span class="lbl">Walking person</span><span class="sub">subtle disturbance</span></div>
+  <div class="scale-cell s2"><span class="pa">100<span class="pa-unit">Pa</span></span><span class="lbl">Vehicle pass</span><span class="sub">default value</span></div>
+  <div class="scale-cell s3"><span class="pa">500<span class="pa-unit">Pa</span></span><span class="lbl">Grenade close-range</span><span class="sub">noticeable shove</span></div>
+  <div class="scale-cell s4"><span class="pa">1000<span class="pa-unit">Pa</span></span><span class="lbl">Strong shockwave</span><span class="sub">visible blast</span></div>
+  <div class="scale-cell s5"><span class="pa">2000+<span class="pa-unit">Pa</span></span><span class="lbl">Explosion</span><span class="sub">short-radius punch</span></div>
+</div>
+
+<div class="grid-2" style="margin-top:0.6em">
+  <div class="card">
+    <h4>Geometry knobs</h4>
+    <ul>
+      <li><strong>Strength</strong>: pressure at origin (Pa). Multiplied by per-bone drag area to get newtons.</li>
+      <li><strong>SphereRadius</strong>: in <em>centimeters</em>. <code>100</code> is one meter. Default <code>800</code>.</li>
+      <li><strong>FalloffPower</strong>: <code>1</code> linear, <code>2</code> quadratic (default), higher concentrates effect at the center.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4>Modulation</h4>
+    <ul>
+      <li><strong>StrengthVarianceAmount</strong>: slow oscillation amplitude. <code>0</code> constant, <code>1</code> swings between 0 and 2&times;.</li>
+      <li><strong>StrengthVarianceFrequency</strong>: how fast (Hz). Per-actor position seed keeps multiple emitters out of phase.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout warm" style="margin-top:0.8em">
+  <strong>Under the hood:</strong> the pressure is converted back to an effective wind speed and run through the same drag &amp; shedding code as global wind. That means a "windy area" force volume gets the same turbulence, shedding, and gust modulation as the world wind: consistent look out of the box.
+</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Push Capsule</span>
+<h2>Direct contact: <code>UDynamicWindPushCapsuleComponent</code></h2>
+<p class="muted">No aerodynamics, no shedding, no turbulence. A direct push that drops off with penetration depth. Use for character contact (player wading through grass), vehicle hulls grazing foliage, doors swinging through brush.</p>
+
+<div class="grid-2" style="margin-top:1em">
+  <div class="card">
+    <h4>Shape</h4>
+    <ul>
+      <li><strong>A, B</strong>: capsule axis endpoints (cm)</li>
+      <li><strong>Radius</strong>: capsule radius (cm)</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4>Push</h4>
+    <ul>
+      <li><strong>Strength</strong>: direct force scale. Default <code>1000</code>: <em>not</em> in pascals, don't compare numerically to force volumes.</li>
+      <li><strong>PenetrationFalloff</strong>: <code>1</code> linear, <code>2</code> quadratic. Higher concentrates push near the surface.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout" style="margin-top:1em">
+  <strong>When to pick which:</strong> use a <em>force volume</em> for aerodynamic events that should feel like wind (explosions, jet wash, fan output). Use a <em>push capsule</em> for physical contact where geometry presses against foliage.
+</div>
+</div>
+</section>
+
+<!-- ============ SECTION 6: PROMOTION / DEMOTION ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">06</div>
+  <div class="lbl">Promotion &amp; Demotion</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Lifecycle</span>
+<h2>How instances earn their own track</h2>
+<p class="muted">Not every visible foliage instance runs its own integrator. To keep GPU cost sane, DynamicWind uses a shared cardinal pool and promoted per-instance tracks. Tracks move through grace and fade-out before normal demotion.</p>
+
+<div class="grid-2" style="margin-top:0.8em">
+  <div class="card">
+    <h4>Cardinal pool (shared, cheap)</h4>
+    <ul>
+      <li>Instances not under any per-instance force share a small pool of pre-computed simulation tracks (one per directionality slot).</li>
+      <li>All instances in a slot look identical: the world-wind animation plays out in lockstep across them.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4>Per-instance track (promoted, individual)</h4>
+    <ul>
+      <li>When a force volume or push capsule overlaps an instance, it's <strong>promoted</strong> to its own integrator track with private state.</li>
+      <li>That's what makes localized gameplay events read individually instead of as a synchronized wave across all foliage.</li>
+    </ul>
+  </div>
+</div>
+
+<svg viewBox="0 0 900 310" style="width:100%; max-width:900px; display:block; margin:1em auto 0;" xmlns="http://www.w3.org/2000/svg" aria-label="Lifecycle: Cardinal pool to Promoted to Decay to Cardinal pool">
+  <defs>
+    <marker id="lc-arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#8de0b9"/>
+    </marker>
+    <marker id="lc-arrow-warm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#f0c987"/>
+    </marker>
+    <marker id="lc-arrow-dim" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#9fb5ad"/>
+    </marker>
+  </defs>
+
+  <!-- Cardinal box -->
+  <rect x="40" y="50" width="180" height="90" rx="12" fill="#0e1f1a" stroke="#9fb5ad" stroke-width="1.5"/>
+  <text x="130" y="84" text-anchor="middle" fill="#e8f1ed" font-family="Inter, sans-serif" font-size="20" font-weight="700">Cardinal</text>
+  <text x="130" y="105" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="12">shared pool</text>
+  <text x="130" y="122" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="12">cheap, lockstep</text>
+
+  <!-- Arrow 1: Cardinal -> Promoted -->
+  <line x1="225" y1="95" x2="348" y2="95" stroke="#8de0b9" stroke-width="2" marker-end="url(#lc-arrow-accent)"/>
+  <text x="286" y="82" text-anchor="middle" fill="#8de0b9" font-family="Inter, sans-serif" font-size="12" font-weight="700">force touches</text>
+  <text x="286" y="113" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="11" font-style="italic">seeds from cardinal</text>
+
+  <!-- Promoted box -->
+  <rect x="355" y="50" width="180" height="90" rx="12" fill="rgba(141,224,185,0.08)" stroke="#8de0b9" stroke-width="1.5"/>
+  <text x="445" y="84" text-anchor="middle" fill="#8de0b9" font-family="Inter, sans-serif" font-size="20" font-weight="700">Promoted</text>
+  <text x="445" y="105" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="12">private per-slot track</text>
+  <text x="445" y="122" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="12">individual response</text>
+
+  <!-- Arrow 2: Promoted -> Decay -->
+  <line x1="540" y1="95" x2="663" y2="95" stroke="#f0c987" stroke-width="2" marker-end="url(#lc-arrow-warm)"/>
+  <text x="601" y="82" text-anchor="middle" fill="#f0c987" font-family="Inter, sans-serif" font-size="12" font-weight="700">force leaves</text>
+  <text x="601" y="113" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="11" font-style="italic">grace timer starts</text>
+
+  <!-- Decay box -->
+  <rect x="670" y="50" width="180" height="90" rx="12" fill="rgba(240,201,135,0.08)" stroke="#f0c987" stroke-width="1.5"/>
+  <text x="760" y="84" text-anchor="middle" fill="#f0c987" font-family="Inter, sans-serif" font-size="20" font-weight="700">Decay</text>
+  <text x="760" y="105" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="12">grace period</text>
+  <text x="760" y="122" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="12">grace + fade count toward cap</text>
+
+  <!-- Fading box -->
+  <rect x="670" y="155" width="180" height="55" rx="12" fill="rgba(141,224,185,0.06)" stroke="#8de0b9" stroke-width="1.5"/>
+  <text x="760" y="179" text-anchor="middle" fill="#8de0b9" font-family="Inter, sans-serif" font-size="18" font-weight="700">Fading</text>
+  <text x="760" y="197" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="11">blends to cardinal</text>
+
+  <!-- Decay -> Fading connector -->
+  <line x1="760" y1="140" x2="760" y2="153" stroke="#f0c987" stroke-width="2" marker-end="url(#lc-arrow-warm)"/>
+  <text x="790" y="149" fill="#f0c987" font-family="Inter, sans-serif" font-size="11" font-weight="700">grace expires</text>
+
+  <!-- Return arrow: Fading -> Cardinal -->
+  <path d="M 760 215 L 760 250 L 130 250 L 130 145" stroke="#9fb5ad" stroke-width="2" fill="none" stroke-dasharray="6 4" marker-end="url(#lc-arrow-dim)"/>
+  <text x="445" y="268" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="13" font-weight="500">fade completes</text>
+  <text x="445" y="287" text-anchor="middle" fill="#9fb5ad" font-family="Inter, sans-serif" font-size="11" font-style="italic">track is freed, instance returns to the cardinal pool</text>
+</svg>
+
+<p class="muted" style="font-size:0.78em; margin-top:0.5em">
+On <strong>promotion</strong>, the new track seeds its initial state from the cardinal pool: no pop at the moment of touch.
+On <strong>demotion</strong>, the track enters fade-out after the grace period. Forces are cleared and its output blends toward the matching cardinal state over <code>DemoteFadeDuration</code>; the track remains alive during the blend. A force re-touch cancels the fade and resumes the private track. When the blend completes, the track is freed and the instance returns to cardinal.
+</p>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill warm">The decay timer</span>
+<h2>Tuning demotion grace and fade</h2>
+
+<div class="card" style="margin-top:0.8em">
+  <table>
+    <thead><tr><th>CVar</th><th>Default</th><th>What it does</th></tr></thead>
+    <tbody>
+      <tr><td><code>DynamicWind.DemoteGracePeriod</code> (s)</td><td><code>3.0</code></td><td>Grace period after the last force frame. When it expires, fade-out begins.</td></tr>
+      <tr><td><code>DynamicWind.DemoteFadeDuration</code> (s)</td><td><code>0.4</code></td><td>Output blend duration toward the matching cardinal state. <code>0</code> skips the blend for committed slots.</td></tr>
+      <tr><td><code>DynamicWind.DemoteFadeStagger</code></td><td><code>2/3</code></td><td>Branch fade stagger. At <code>2/3</code>, branches converge in one-third of the full fade window; trunks use the full window. Clamped below <code>1.0</code>.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="grid-2" style="margin-top:1em">
+  <div class="card">
+    <h4 style="color: var(--accent);">Higher grace</h4>
+    <ul>
+      <li>More time to relax before fade-out</li>
+      <li>More concurrent tracks alive &rarr; more pressure on <code>MaxActiveInstances</code></li>
+      <li>Fade duration adds further slot occupancy</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="color: var(--warm);">Lower grace</h4>
+    <ul>
+      <li>Cheaper; fade-out begins sooner</li>
+      <li>Increase <code>DemoteFadeDuration</code> to lengthen the visual blend</li>
+      <li>Set fade duration to <code>0</code> for immediate demotion</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout" style="margin-top:1em">
+  <strong>Rule of thumb:</strong> the grace period should be at least one or two settling-times of the asset's slowest sway. Trunks default to ~4 s settling: the default <code>3 s</code> grace cuts close on slow trees; <code>5+ s</code> is safer for hero trees.
+</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Interaction</span>
+<h2>The cap counts decaying tracks too</h2>
+
+<p class="muted"><code>MaxActiveInstances</code> caps <strong>active, grace-period, and fading</strong> per-instance tracks. Total occupancy can last approximately <code>DemoteGracePeriod + DemoteFadeDuration</code>. Two consequences worth knowing:</p>
+
+<div class="grid-2" style="margin-top:1em">
+  <div class="card">
+    <h4>The cap can fill with idle tracks</h4>
+    <p style="font-size:0.85em; color: var(--ink-dim)">In scenes with lots of brief force events sweeping across foliage, the cap can fill with grace-period and fading tracks even when very few instances are currently under force.</p>
+  </div>
+  <div class="card">
+    <h4>Cap hits are visible artifacts</h4>
+    <p style="font-size:0.85em; color: var(--ink-dim)">When the cap is hit and a new instance needs promotion, an existing track may be reclaimed outside the normal grace/fade lifecycle. That reclamation can show a pop, so cap hits remain visible artifacts rather than only budget alarms.</p>
+  </div>
+</div>
+
+<table style="margin-top:1em">
+<thead><tr><th>Symptom</th><th>Try</th></tr></thead>
+<tbody>
+<tr><td>Fading or demotion shows a pop</td><td>Increase <code>DemoteGracePeriod</code> to allow more relaxation, or increase <code>DemoteFadeDuration</code> to lengthen the blend.</td></tr>
+<tr><td>A fading instance is touched by a force</td><td>The fade is cancelled and the private track resumes.</td></tr>
+<tr><td>Foliage near a force not responding individually</td><td>Cap hit. Bump <code>MaxActiveInstances</code> for the asset, or lower <code>DemoteGracePeriod</code> to free decaying tracks faster.</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<!-- ============ SECTION 7: WORKFLOW ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">07</div>
+  <div class="lbl">Tuning Workflow</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Pass 1</span>
+<h2>Asset in isolation</h2>
+<p class="muted">Get the asset feeling right under steady wind before you put it in context. Use <code>DynamicWind.OverrideSpeed&nbsp;8</code> to hold wind constant while you tune.</p>
+
+<div class="steps">
+  <div class="step">
+    <div><h4>Designate groups</h4><p>Trunk bones in a group with <code>bIsTrunkGroup = true</code>. Branches in their own groups. Taper basis and CVar defaults only flip when this is right.</p></div>
+  </div>
+  <div class="step">
+    <div><h4>Judge the ramp first</h4><p>Leave the scales at <code>1.0</code> and look at the project model on a <em>mid-sized</em> branch. Open the Wind Mass Viewer and switch the graph to <em>Frequency vs Length</em> to see the whole ramp while you work.</p></div>
+  </div>
+  <div class="step">
+    <div><h4>Settling</h4><p>Punch wind down to <code>0</code> briefly and watch it settle. <code>Base/TipSettlingTimeScale</code> is a <strong>multiplier</strong>, not seconds &mdash; read the resolved seconds in the viewer. Lower = snappier. Wet/heavy leaves &rarr; higher.</p></div>
+  </div>
+  <div class="step">
+    <div><h4>MaxBend</h4><p>Push wind to <code>DynamicWind.OverrideSpeed 20</code>. Silhouette should never clip nearby walls/ground. If timid, raise <code>TipMaxBend</code>. If clipping, lower it.</p></div>
+  </div>
+  <div class="step">
+    <div><h4>TipFalloffPower</h4><p>Only the very tip moves? Tune up (<code>&gt;1</code>) to reach Tip values earlier. Want a rooted base and whippy end? Tune down (<code>&lt;1</code>).</p></div>
+  </div>
+  <div class="step">
+    <div><h4>Scales last, then WindResponseScale</h4><p>Only reach for <code>Base/TipFrequencyScale</code> on groups that genuinely need to deviate from the model &mdash; and remember an authored scale is <strong>not</strong> amplitude-compensated. Wind response is your last-mile per-group dial.</p></div>
+  </div>
+</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Pass 2</span>
+<h2>Flutter &amp; storms</h2>
+
+<div class="steps">
+  <div class="step">
+    <div><h4>Isolate flutter</h4><p>Run <code>DynamicWind.Flutter.DebugIsolate 1</code>: only the shimmer layer is visible.</p></div>
+  </div>
+  <div class="step">
+    <div><h4>Per-group flutter frequency</h4><p>Tune <code>FlutterFrequency</code> on each group until calm-wind shimmer reads. <code>&gt;1</code> = fast above sway, <code>&lt;1</code> = slower buffet.</p></div>
+  </div>
+  <div class="step">
+    <div><h4>Storm intensity</h4><p>Ramp wind up. Tune world-level <code>FlutterAmplitudeScaleEnd</code> until storm shimmer reads. Optionally bump <code>FlutterFrequencyScaleEnd</code> for faster shimmer in heavy wind.</p></div>
+  </div>
+  <div class="step">
+    <div><h4>Verify sway alone</h4><p><code>DynamicWind.Flutter.DebugIsolate 2</code> hides flutter. Confirm sway isn't riding on unwanted flutter.</p></div>
+  </div>
+  <div class="step">
+    <div><h4>Reset</h4><p><code>DynamicWind.Flutter.DebugIsolate 0</code> to return to normal composed output.</p></div>
+  </div>
+</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Pass 3</span>
+<h2>In context</h2>
+
+<div class="grid-2" style="margin-top:0.8em">
+  <div class="card">
+    <h4>Sanity-check at three wind levels</h4>
+    <ul>
+      <li>Calm: foliage should still shimmer faintly (always-on flutter)</li>
+      <li>Normal: visible sway, audible-feeling shimmer</li>
+      <li>Gale: dramatic bending, hard shimmer, no clipping</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4>Test localized forces</h4>
+    <ul>
+      <li>Drop a force volume nearby and verify localized response</li>
+      <li><code>100&#x2011;500 Pa</code> typical gameplay event range</li>
+      <li><code>2000+ Pa</code> at small radius reads as an explosion</li>
+    </ul>
+  </div>
+</div>
+
+</div>
+</section>
+
+<!-- ============ SECTION 6: DEBUG & PITFALLS ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">08</div>
+  <div class="lbl">Debugging</div>
+</div>
+</section>
+
+
+
+<section>
+<div class="slide-pad">
+<span class="pill">Editor &middot; Skeletal Mesh Editor</span>
+<h2>Wind Mass Viewer &mdash; inspect a bake with no force at all</h2>
+
+<p>Opening a wind-enabled skeletal mesh auto-opens a <strong>Wind Mass Viewer</strong> tab with matching gizmos in the preview viewport. It reads the baked data directly, so it needs <strong>no promotion and no force</strong> &mdash; the fastest way to inspect a bake in isolation.</p>
+
+<p class="muted">Select a bone in the Skeleton Tree (or click a gizmo &mdash; selection is shared) and the panel lists mass, drag area, inertia about CoM, bone length, CoM/CoP offsets, cross-section radius, longest path arc length and shedding coefficient, for the bone <em>and</em> its subtree. <strong>Copy Bone Data</strong> puts it all on the clipboard as TSV.</p>
+
+<table style="font-size:0.82em">
+<tbody>
+<tr><td style="width:26%">Show Center of Mass</td><td>Sphere at the centre of mass whose <strong>volume is the bone's own volume</strong>, from bake density &mdash; that much wood, balled up. True scale.</td></tr>
+<tr><td>Show Center of Pressure</td><td>Sphere at the centre of pressure &mdash; the point wind levers against.</td></tr>
+<tr><td>Show Drag Area Disc</td><td>Disc at the CoP whose <strong>area</strong> equals drag area, at true scale.</td></tr>
+<tr><td>Show Section Ring</td><td>Measured cross-section in the bone's own section plane, at true geometric scale.</td></tr>
+<tr><td>Show All Bones</td><td>Every bone, not just the selected one. Non-selected dim only while something is selected.</td></tr>
+<tr><td>Field</td><td><strong>Self</strong> shows the bone's own geometry, which is what you can check against the mesh. <strong>Subtree</strong> shows the bone plus everything hanging off it, which is what the solver actually integrates &mdash; so Subtree is the one that matches the simulation.</td></tr>
+<tr><td>Graph mode</td><td>What the curve graph plots against chain length. See next slide.</td></tr>
+<tr><td>Heat field</td><td>What the heat overlay colours by &mdash; the three graph quantities <strong>plus Mass and Drag Area</strong>. Greyed out unless the overlay is on.</td></tr>
+<tr><td>Heat Map Overlay</td><td>Colours every bone segment by the selected heat field. Ceiling set by the adjacent spin box, per field.</td></tr>
+<tr><td>Gizmo Scale</td><td>Multiplier on the <strong>centre-of-pressure sphere only</strong>. Everything else is true world scale and ignores it.</td></tr>
+</tbody>
+</table>
+
+<p class="muted">The panel also reports three values that exist nowhere in the bake: <strong>Frequency (base &rarr; tip)</strong>, <strong>Settling (base &rarr; tip)</strong> and <strong>Amplitude Gain</strong> &mdash; the <em>resolved</em> numbers after defaults, scales, the length ramp and every clamp. Since frequency and settling time are authored as <strong>scales</strong>, this is where you read what they actually became.</p>
+
+<div class="callout warm" style="margin-top:1em">
+  <strong>The true-scale gizmos are the useful ones.</strong> Mass and CoP spheres are magnitude-mapped, so their size is arbitrary and only meaningful relative to each other. Inertia, drag-area and section-ring are real lengths you can hold against the mesh.
+</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Editor &middot; Ramp visualisation</span>
+<h2>The curve graph &amp; heat map &mdash; see the ramp, not just one bone</h2>
+
+<p>One combo drives both views. The graph plots the quantity against <strong>chain length, 0&ndash;30&nbsp;m</strong>; the heat map colours the skeleton by the same quantity per bone.</p>
+
+<table style="font-size:0.82em">
+<thead><tr><th style="width:24%">Mode</th><th style="width:20%">Plots</th><th>Read it for</th></tr></thead>
+<tbody>
+<tr><td><strong>Frequency vs Length</strong></td><td>Resolved Hz</td><td>The ramp's shape. The <strong>flat regions</strong> at each end are the multiplier clamp saturating &mdash; the fastest way to see whether assets sit inside the active band (roughly <code>0.26&ndash;10.1&nbsp;m</code> for branches) or pinned outside it.</td></tr>
+<tr><td><strong>Settling Time vs Length</strong></td><td>Resolved seconds</td><td>Whether <code>MaxSettlingTime</code> is binding. A flat top means trunks are pinned against the 6&nbsp;s cap.</td></tr>
+<tr><td><strong>Bounces vs Length</strong></td><td><code>f &times; SettlingTime</code></td><td>Oscillations before decay. <strong>Flat = bounce count is size-invariant</strong>; a slope means <code>SettlingTimeRampExponent</code> or the settling clamp is acting.</td></tr>
+</tbody>
+</table>
+
+<p class="muted">Two curves: <strong>blue</strong> = chain base, <strong>yellow</strong> = chain tip, so the Base&rarr;Tip taper reads alongside the length ramp. A <strong>magenta rule</strong> marks the selected bone's own chain length. The axis label names the group (<code>trunk:</code> / <code>branch:</code>) because the two resolve from different CVars and only trunks have a knee. With nothing selected the graph still draws, using branch defaults at unit scale.</p>
+
+<div class="callout" style="margin-top:1em">
+  <strong>It redraws on any CVar change.</strong> Keep the panel open and type <code>DynamicWind.Branch.LengthFrequencyMax 12</code> in the console to watch the clamp band widen live. This is the intended tuning loop for the ramp.
+</div>
+
+<p class="muted" style="margin-top:0.8em">The overlay also offers two <strong>baked</strong> fields the graph has no curve for: <strong>Mass&nbsp;(kg)</strong> and <strong>Drag Area&nbsp;(m&sup2;)</strong>. Both come straight from the bake and follow the Self/Subtree combo &mdash; <code>Self</code> answers "how much mass is in <em>this</em> bone", <code>Subtree</code> accumulates everything below it. Mass is the fastest way to see where the weight actually lives across a whole asset.</p>
+
+<p class="muted" style="margin-top:0.8em">The heat map scale is <strong>absolute</strong> (per-field ceilings, default 10&nbsp;Hz / 6&nbsp;s / 12 bounces / 2&nbsp;kg / 0.5&nbsp;m&sup2;), so a colour means the same value in every asset and two trees can be compared. A uniform skeleton therefore renders entirely blue &mdash; lower the ceiling until the range spreads. Use the heat map to find <em>outliers</em>, the graph to understand <em>why</em>.</p>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Visualization</span>
+<h2>Six debug views &mdash; and the one rule that gates them</h2>
+
+<table style="font-size:0.86em">
+<thead><tr><th style="width:34%">Mode</th><th>Reach for it when</th></tr></thead>
+<tbody>
+<tr><td><code>DynamicWind.Debug.Arrow.Enable 1</code></td><td>You need to know whether force is <em>arriving</em> at all. Draws the force field on a grid; needs no promotion.</td></tr>
+<tr><td><code>DynamicWind.Debug.Ring.Enable 1</code></td><td>Debugging <strong>promotion / demotion</strong> &mdash; which instances own a track.</td></tr>
+<tr><td><code>DynamicWind.Debug.Bone.Enable 1</code></td><td>Debugging <strong>motion</strong>: clamping, and how energy is spread across the asset.</td></tr>
+<tr><td><code>DynamicWind.Debug.Body.Enable 1</code></td><td>Debugging <strong>the bake</strong>: mass, drag, inertia, thickness.</td></tr>
+<tr><td><code>DynamicWind.Debug.Tracks 1</code></td><td>Debugging <strong>budget</strong>: is the pool full, which assets are starved, what is memory doing. <em>Exempt from the promotion rule below.</em></td></tr>
+<tr><td><code>DynamicWind.Debug.VolumeArrow.Enable 1</code></td><td>Checking an <strong>external velocity volume</strong> &mdash; draws an arrow per texel so you can confirm the field is oriented and scaled as you expect. <code>VolumeArrow.Stride</code> thins them on dense volumes. <em>Exempt from the promotion rule below.</em></td></tr>
+</tbody>
+</table>
+
+<div class="callout warm" style="margin-top:1em">
+  <strong>The bone and body views only draw promoted instances.</strong> They build their list from live per-instance track slots, so anything still animating from the shared cardinal pool is invisible no matter how you set the CVars. This is the usual reason "the debug view does nothing." Drop a <code>UDynamicWindForceComponent</code> (or push capsule) near the foliage to promote it &mdash; and use the ring view to confirm: no ring means no track.
+</div>
+
+<p class="muted"><code>DynamicWind.Debug.Bone.InstanceCount</code> (default <code>16</code>) caps how many promoted instances draw, for <strong>both</strong> bone and body. On dense scatter drop it to <code>1</code>&ndash;<code>2</code> so you are reading one plant, not a thicket.</p>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Visualization</span>
+<h2>Ring, bone, body</h2>
+
+<div class="grid-3" style="margin-top:1.2em">
+  <div class="card">
+    <h4>Ring &mdash; promotion lifecycle</h4>
+    <p style="font-size:0.92em; color: var(--ink-dim)">One ring per live track. <strong style="color:#19e533">Green</strong> driven, <strong style="color:#f2d919">yellow</strong> coasting in the grace window, <strong style="color:#e62619">red</strong> fading back to cardinal. The view for "why did this stop reacting" and for watching <code>MaxActiveInstances</code> starve a scatter.</p>
+  </div>
+  <div class="card">
+    <h4>Bone &mdash; clamping &amp; energy</h4>
+    <p style="font-size:0.92em; color: var(--ink-dim)"><strong style="color:#33b3ff">Cyan</strong> sway vector, <strong style="color:#ff8c1a">orange</strong> flutter disc, <strong style="color:#ff0d0d">red</strong> when pinned at the bend limit. Locally red tells you which knob to reach for; globally the relative vector lengths show where the energy actually is.</p>
+  </div>
+  <div class="card">
+    <h4>Body &mdash; what the bake produced</h4>
+    <p style="font-size:0.92em; color: var(--ink-dim)">Physical properties at true world scale, so you can hold them against the mesh silhouette. <code>SectionRing</code> is on by default; area, mass and frequency-heat are opt-in.</p>
+  </div>
+</div>
+
+<table style="font-size:0.82em; margin-top:1em">
+<tbody>
+<tr><td style="width:26%"><code>Body.SectionRing</code></td><td>Cross-section radius per joint from base-mesh volume. A ring far off the geometry means the bake misread that cluster.</td></tr>
+<tr><td><code>Body.AreaRing</code></td><td>Disc whose <strong>area</strong> equals drag area. The gap against the section ring is sail per unit wood.</td></tr>
+<tr><td><code>Body.MassRing</code></td><td>Sphere whose <strong>volume is the bone's own volume</strong>, from bake density. Position shows where the weight sits. Exact for woody bones; leafy ones read small, since leaf mass comes from an areal density.</td></tr>
+<tr><td><code>Body.FrequencyHeat</code></td><td>Colours bones by resolved sway frequency between <code>FrequencyHeatMin</code>/<code>Max</code> (<code>0.5</code>&ndash;<code>6</code> Hz). Legibility aid, not a measurement.</td></tr>
+</tbody>
+</table>
+
+<p class="muted"><code>Debug.Body.UseAggregate</code>: <code>0</code> (default) is the bone's <strong>own</strong> geometry &mdash; what you can check against the mesh. <code>1</code> is the outboard <strong>subtree</strong> &mdash; what the solver integrates. Flip to <code>1</code> for "why does this bend like that"; stay at <code>0</code> for "did the bake measure this joint right".</p>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Visualization &middot; Budget</span>
+<h2>Track pool HUD &mdash; who is starved, and what memory is doing</h2>
+
+<p>An on-screen readout rather than an in-world gizmo, and the one view that needs <strong>no promotion and no force</strong> &mdash; it reports the pool itself, so it works the moment you enable it.</p>
+
+<pre><code>DynamicWind.Debug.Tracks 1     pool occupancy + bone-state map
+DynamicWind.Debug.Tracks 2     the above plus the per-asset table</code></pre>
+
+<div class="callout warm" style="margin-top:1em">
+  <strong>A non-zero <code>unmet</code> explains a whole class of &ldquo;the wind stopped working&rdquo;.</strong> Those instances asked for a track and did not get one, so they fell back to the shared cardinal animation and will look dead <em>no matter what you tune on the asset</em>. The Ring view shows this one instance at a time; this shows it per asset, for the whole scene.
+</div>
+
+<div class="grid-3" style="margin-top:1.2em">
+  <div class="card">
+    <h4>Slot occupancy</h4>
+    <p style="font-size:0.92em; color: var(--ink-dim)">Committed tracks against pool capacity. Near capacity with rising <code>unmet</code> means the cap is the limit, not the tuning.</p>
+  </div>
+  <div class="card">
+    <h4>Bone-state address map</h4>
+    <p style="font-size:0.92em; color: var(--ink-dim)">Every allocation at its <em>real</em> offset &mdash; <strong style="color:#4c8cff">blue</strong> cardinal, <strong style="color:#59e673">green</strong> per-instance chunks, dark genuinely free. A region pinned high draws at the right, so its hole reads as interior.</p>
+  </div>
+  <div class="card">
+    <h4>Fragmentation line</h4>
+    <p style="font-size:0.92em; color: var(--ink-dim)">Allocations, free runs, largest run. Amber when free space is split. <strong>Largest is the number that matters</strong> &mdash; below what an asset needs, the buffer grows regardless of total free.</p>
+  </div>
+</div>
+
+<p class="muted" style="margin-top:1em">Tier 2 adds a row per asset: <code>Committed</code>, <code>Min</code>, <code>Peak</code>, <code>Unmet</code>, <code>Bone Mem</code>. <code>Peak</code> reads <code>-</code> until the first readback of that asset's generation lands &mdash; a different state from idle. Cardinal cost is charged <strong>per asset</strong> (8 directionality slices &times; bone count) and never varies with instance count, so many assets at low density can spend most of the buffer on foliage they are barely instancing &mdash; a mostly blue map.</p>
+
+<p class="muted"><code>Tracks.MaxRows</code> (default <code>10</code>; overflow is summarised rather than dropped, so totals always reconcile) and <code>Tracks.SortBy</code> (<code>0</code> unmet descending, <code>1</code> committed, <code>2</code> name). A <code>DynamicWindTracks</code> show flag sits under <strong>Show &rsaquo; Developer</strong>, defaulted on, so the CVar stays the single switch.</p>
+</div>
+</section>
+
+
+
+<section>
+<div class="slide-pad">
+<span class="pill">Debug commands</span>
+<h2>The two commands you'll actually use</h2>
+
+<div class="grid-3" style="margin-top:1.2em">
+  <div class="card">
+    <h4>Isolate a mode</h4>
+    <p style="font-size:0.95em; color: var(--ink-dim)">See just sway or just flutter so you can verify each independently.</p>
+    <pre><code>DynamicWind.Flutter.DebugIsolate 0  // normal
+DynamicWind.Flutter.DebugIsolate 1  // flutter only
+DynamicWind.Flutter.DebugIsolate 2  // sway only</code></pre>
+  </div>
+  <div class="card">
+    <h4>Override wind feed</h4>
+    <p style="font-size:0.95em; color: var(--ink-dim)">Hold wind constant while tuning, or stress-test storm conditions.</p>
+    <pre><code>DynamicWind.OverrideSpeed     20   // m/s
+DynamicWind.OverrideAmplitude 1.5  // global mul
+DynamicWind.OverrideSpeed     -1   // disable</code></pre>
+  </div>
+</div>
+
+<div class="callout warm" style="margin-top:1em">
+  <strong>And one stat command:</strong> <code>stat DynamicWind</code>: shows active forces, active push capsules, registered assets, alive slots, per-slot force/capsule matches, and buffer memory. Use it to confirm your forces are actually hitting bones.
+</div>
+</div>
+</section>
+
+<!-- ============ SECTION 9: CHEAT SHEETS ============ -->
+<section data-background-color="#07120e">
+<div class="section-divider">
+  <div class="num">09</div>
+  <div class="lbl">Cheat Sheets</div>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Reference</span>
+<h2>CVars: project defaults (Tier 1)</h2>
+<p class="muted" style="font-size:0.7em">Global fallbacks for assets that don't override at the SimulationGroup level. Edit at runtime in console, or persist in <code>DefaultEngine.ini</code> under <code>[ConsoleVariables]</code>. Editing any of these recreates render state so live changes pick up immediately.</p>
+<table>
+<thead>
+<tr><th style="width:34%">CVar</th><th style="width:11%">Branch</th><th style="width:11%">Trunk</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.BaseFrequency</code></td><td><code>3.0</code></td><td><code>4.5</code></td><td>Natural frequency at chain anchor (Hz), before the length ramp. <strong>This is the absolute value the per-group scale multiplies.</strong></td></tr>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.TipFrequency</code></td><td><code>4.0</code></td><td><code>6.0</code></td><td>At chain tip. Tip &gt; Base = whippier ends.</td></tr>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.TipFalloffPower</code></td><td><code>1.0</code></td><td><code>1.0</code></td><td>CVar fallback for Base&rarr;Tip taper power. <code>1.0</code> is a straight linear ramp; <code>&gt;1</code> reaches Tip values earlier.</td></tr>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.BaseSettlingTime</code></td><td><code>1.2</code></td><td><code>1.2</code></td><td>Seconds for anchor to decay to ~5% after impulse.</td></tr>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.TipSettlingTime</code></td><td><code>0.8</code></td><td><code>0.6</code></td><td>Seconds for tip to decay to ~5%.</td></tr>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.BaseMaxBend</code></td><td><code>1.0</code></td><td><code>0.0</code></td><td>Whole-branch bend budget at anchor (radians end to end). <code>0</code> = rigid.</td></tr>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.TipMaxBend</code></td><td><code>2.0</code></td><td><code>1.5</code></td><td>Whole-branch bend budget at tip (radians end to end).</td></tr>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.WindResponseScale</code></td><td><code>1.0</code></td><td><code>1.0</code></td><td>Project-wide wind force multiplier; multiplies each group's <code>WindResponseScale</code>.</td></tr>
+<tr><td><code>DynamicWind.Default.&lt;Group&gt;.LengthFrequencyVariation</code></td><td><code>0.3</code></td><td><code>1.0</code></td><td>Ramp exponent. Shorter structures sway faster; branch path length for branches, tree height for trunks.</td></tr>
+<tr><td><code>DynamicWind.&lt;Group&gt;.LengthReference</code> / <code>LengthFrequencyMin</code> / <code>Max</code></td><td colspan="2" style="text-align:center"><code>1.0</code> / <code>1.5</code> / <code>6.0</code> branch, <code>1.0</code> / <code>0.5</code> / <code>6.0</code> trunk</td><td>Pivot length for the ramp, and the bounds feeding the multiplier clamp.</td></tr>
+<tr><td><code>DynamicWind.Trunk.LengthFrequencyKneeStart</code> / <code>KneeEnd</code> / <code>KneeVariation</code></td><td colspan="2" style="text-align:center"><code>6.0</code> / <code>14.0</code> / <code>0.2</code></td><td>Trunk only. Blends the ramp exponent across a height band so the gradient stays soft through mid heights.</td></tr>
+<tr><td><code>DynamicWind.SettlingTimeRampExponent</code></td><td colspan="2" style="text-align:center"><code>1.7</code></td><td>How hard settling time follows frequency. <code>1.0</code> keeps bounce count size-invariant.</td></tr>
+<tr><td><code>DynamicWind.{Trunk,Branch}.StiffnessCompensation</code></td><td colspan="2" style="text-align:center"><code>0.5</code></td><td>How much of the stiffening the frequency ramp produces to hand back. <code>1.0</code> hands it all back, so the ramp changes rate only.</td></tr>
+<tr><td><code>DynamicWind.Default.Flutter.Frequency</code></td><td colspan="2" style="text-align:center"><code>1.0</code></td><td>Default per-bone flutter multiplier on natural freq when group doesn't override <code>FlutterFrequency</code>.</td></tr>
+</tbody>
+</table>
+<p class="muted" style="font-size:0.65em; margin-top:0.6em"><code>&lt;Group&gt;</code> is literal <code>Branch</code> or <code>Trunk</code>. Group selection is per-asset via <code>bIsTrunkGroup</code>.</p>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Reference</span>
+<h2>CVars: runtime, debug, system</h2>
+<table>
+<thead>
+<tr><th style="width:36%">CVar</th><th style="width:13%">Default</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>DynamicWind.Mode</code></td><td><code>1</code></td><td><strong>Base-rotation selector.</strong> <code>0</code> = stateless legacy parametric cardinal rotation only (no integrator, bone state or forces); <code>1</code> = force-mode base rotation plus the integrator and per-instance forces. Everything in this deck assumes <code>1</code>.</td></tr>
+<tr><td><code>DynamicWind.Enable</code></td><td><code>true</code></td><td>Master subsystem enable (read-only). If false, no subsystem is created.</td></tr>
+<tr><td><code>DynamicWind.Force.Enable</code></td><td><code>true</code></td><td>Register the force / push-capsule pipeline at subsystem PostInitialize (read-only).</td></tr>
+<tr><td><code>DynamicWind.MaxActiveInstances</code></td><td><code>256</code></td><td>Global default per-mesh wind-track budget. Used when the asset's <code>MaxActiveInstances</code> is unset (0). Per-asset override on the SkeletalData.</td></tr>
+<tr><td><code>DynamicWind.DemoteGracePeriod</code> (s)</td><td><code>3.0</code></td><td>Grace period after the last force frame; fade-out begins when it expires.</td></tr>
+<tr><td><code>DynamicWind.DemoteFadeDuration</code> (s)</td><td><code>0.4</code></td><td>Blend duration toward the matching cardinal state. <code>0</code> skips the blend for committed slots.</td></tr>
+<tr><td><code>DynamicWind.DemoteFadeStagger</code></td><td><code>2/3</code></td><td>At <code>2/3</code>, branches converge in one-third of the full fade window; trunks use the full window. Clamped below <code>1.0</code>.</td></tr>
+<tr><td><code>DynamicWind.Trunk.DragCoefficient</code></td><td><code>0.9</code></td><td>Aerodynamic drag coefficient for trunk bones. Higher = catches wind more efficiently.</td></tr>
+<tr><td><code>DynamicWind.Branch.DragCoefficient</code></td><td><code>1.2</code></td><td>Aerodynamic drag coefficient for branch bones.</td></tr>
+<tr><td><code>DynamicWind.OverrideSpeed</code> (m/s)</td><td><code>-1</code></td><td>If &ge; 0, forces wind speed for tuning / stress test. <code>-1</code> = use runtime feed.</td></tr>
+<tr><td><code>DynamicWind.OverrideAmplitude</code></td><td><code>-1</code></td><td>If &ge; 0, forces wind amplitude. <code>-1</code> = use runtime feed.</td></tr>
+<tr><td><code>DynamicWind.SpeedRateOfChange</code></td><td><code>10.0</code></td><td>Slew rate (m/s per second) on wind <strong>speed</strong> changes, to prevent popping. Applies to speed fed through the parameters struct as well as the override. Crosses the full 0&ndash;20&nbsp;m/s range in about two seconds.</td></tr>
+<tr><td><code>DynamicWind.AmplitudeRateOfChange</code></td><td><code>0.5</code></td><td>Same for <strong>amplitude</strong>. A separate knob because the units differ &mdash; amplitude is a ~0&ndash;1 multiplier, so the default crosses its full range in about two seconds.</td></tr>
+<tr><td><code>DynamicWind.PreferAsyncCompute</code></td><td><code>false</code></td><td>Run DynamicWind on async compute, if supported.</td></tr>
+<tr><td><code>DynamicWind.Cull.UseDeformingHint</code></td><td><code>1</code></td><td>Nanite-only. Skip simulating instances no view is animating this frame; demote to cardinal.</td></tr>
+<tr><td><code>DynamicWind.Flutter.DebugIsolate</code></td><td><code>0</code></td><td><code>0</code> normal, <code>1</code> flutter only, <code>2</code> sway only. Use to verify each layer independently.</td></tr>
+<tr><td><code>stat DynamicWind</code></td><td><em>cmd</em></td><td>Show active forces, push capsules, registered assets, alive slots, per-slot matches, and buffer memory.</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Reference</span>
+<h2>Global wind feed: <code>FDynamicWindParameters</code></h2>
+<p class="muted" style="font-size:0.7em">Pushed to the subsystem each frame by your wind manager / weather logic via <code>UDynamicWindSubsystem::UpdateWindParameters()</code>. These are <em>not</em> CVars: they're a struct your gameplay code writes to.</p>
+<table>
+<thead>
+<tr><th style="width:30%">Field</th><th style="width:14%">Default</th><th>What it does</th></tr>
+</thead>
+<tbody>
+<tr><td><code>WindDirection</code></td><td><code>ForwardVector</code></td><td>World-space direction wind blows toward.</td></tr>
+<tr><td><code>WindSpeed</code> (m/s)</td><td><code>5.0</code></td><td>Actual wind speed. Force scales with the square, so 10 m/s is ~4&times; the push of 5.</td></tr>
+<tr><td><code>WindAmplitude</code></td><td><code>1.0</code></td><td>Global multiplier on applied torque. PBR scenes: set once, leave it. Stylized: OK to modulate.</td></tr>
+<tr><td><code>WindTexture</code></td><td><code>null</code></td><td>2D noise sampled for spatial turbulence. Without it, drag noise is purely temporal.</td></tr>
+<tr><td><code>MinFlutterFrequency</code> (Hz)</td><td><code>0.5</code></td><td>Lower bound of the flutter band. Phase-bank floor and shedding-frequency clamp.</td></tr>
+<tr><td><code>MaxFlutterFrequency</code> (Hz)</td><td><code>12.0</code></td><td>Upper bound. Above ~half the sim rate, flutter aliases / buzzes.</td></tr>
+<tr><td><code>FlutterWindRampStart</code> (m/s)</td><td><code>3.0</code></td><td>Wind speed at the bottom of the flutter ramp.</td></tr>
+<tr><td><code>FlutterWindRampEnd</code> (m/s)</td><td><code>20.0</code></td><td>Top of the ramp. Set to your project's "storm" wind speed (typically 15&ndash;25 m/s).</td></tr>
+<tr><td><code>FlutterFrequencyScaleStart</code></td><td><code>0.25</code></td><td>Flutter frequency multiplier at/below ramp start. Geometric ramp &mdash; both endpoints clamp to a <code>0.01</code> minimum.</td></tr>
+<tr><td><code>FlutterFrequencyScaleEnd</code></td><td><code>1.0</code></td><td>At/above ramp end. <code>&gt;1</code> speeds flutter up in strong wind.</td></tr>
+<tr><td><code>FlutterAmplitudeScaleStart</code></td><td><code>1.0</code></td><td>Calm-wind shimmer baseline (always-on flutter floor).</td></tr>
+<tr><td><code>FlutterAmplitudeScaleEnd</code></td><td><code>1.0</code></td><td><strong>Main storm-shimmer dial.</strong> Bump above Start (typical: 1.5&ndash;3.0) until storms shimmer hard enough to read.</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section>
+<div class="slide-pad">
+<span class="pill">Reference</span>
+<h2>Where to edit each surface</h2>
+<table>
+<thead>
+<tr><th style="width:22%">Surface</th><th style="width:30%">Where</th><th>How / API</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Project CVar defaults</strong> (Tier 1)</td><td>Console at runtime; persist in <code>DefaultEngine.ini</code> under <code>[ConsoleVariables]</code></td><td>All <code>DynamicWind.Default.*</code> CVars. Set once per project, edited by TA lead / rendering engineer.</td></tr>
+<tr><td><strong>Per-asset physics</strong> (Tier 3)</td><td><code>UDynamicWindSkeletalData</code> Asset User Data on the <code>USkeletalMesh</code></td><td><code>SimulationGroups</code> array, plus asset-level <code>bIsEnabled</code>, <code>bOverrideMaxActiveInstances</code>, <code>MaxActiveInstances</code>. Tick the per-field <code>bOverride*</code> checkbox to take a value off the CVar default.</td></tr>
+<tr><td><strong>Global wind feed</strong> (Tier 2)</td><td>Wind manager / weather logic populates an <code>FDynamicWindParameters</code> each frame</td><td><code>UDynamicWindSubsystem::UpdateWindParameters(Parameters)</code>. Blueprint-callable. Read <code>GetBlendedWindAmplitude()</code> for the post-smoothing value.</td></tr>
+<tr><td><strong>Per-instance force volume</strong> (Tier 4)</td><td><code>UDynamicWindForceComponent</code> on an actor</td><td>Component fields: <code>Strength</code> (Pa), <code>SphereRadius</code> (cm), <code>FalloffPower</code>, <code>StrengthVarianceAmount</code>, <code>StrengthVarianceFrequency</code>. Or call subsystem directly via <code>RegisterForce</code> / <code>UpdateForce</code> / <code>ReleaseForce</code>.</td></tr>
+<tr><td><strong>Per-instance push capsule</strong> (Tier 4)</td><td><code>UDynamicWindPushCapsuleComponent</code> on an actor</td><td>Component fields: <code>A</code>, <code>B</code> (cm), <code>Radius</code> (cm), <code>Strength</code>, <code>PenetrationFalloff</code>. Or call subsystem: <code>RegisterPushCapsule</code> / <code>UpdatePushCapsule</code> / <code>ReleasePushCapsule</code>.</td></tr>
+<tr><td><strong>Debug overrides</strong></td><td>Console only (not persisted by default)</td><td><code>DynamicWind.OverrideSpeed</code>, <code>.OverrideAmplitude</code>, <code>.Flutter.DebugIsolate</code>. <code>stat DynamicWind</code> for live counters.</td></tr>
+</tbody>
+</table>
+
+<div class="callout" style="margin-top:0.8em; font-size:0.7em">
+<strong>Resolution order for any per-bone physics value:</strong> per-group override (if <code>bOverride*</code> is ticked) &rarr; matching <code>DynamicWind.Default.Trunk.*</code> or <code>...Default.Branch.*</code> CVar. The group's <code>bIsTrunkGroup</code> flag decides which set applies.
+</div>
+</div>
+</section>
+
+<!-- ============ END ============ -->
+<section data-background-gradient="radial-gradient(ellipse at center, #163029 0%, #07120e 80%)">
+<div class="title-hero">
+  <h1>Thanks!</h1>
+</div>
+</section>
+
+</div> <!-- /.slides -->
+</div> <!-- /.reveal -->
+
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/dist/reveal.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/highlight/highlight.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/reveal.js@5.1.0/plugin/notes/notes.js"></script>
+<script>
+Reveal.initialize({
+  hash: true,
+  controls: true,
+  progress: true,
+  slideNumber: 'c/t',
+  history: true,
+  transition: 'slide',
+  backgroundTransition: 'fade',
+  width: 1280,
+  height: 800,
+  margin: 0.04,
+  minScale: 0.4,
+  maxScale: 1.6,
+  plugins: [ RevealHighlight, RevealNotes ]
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,62 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/OctahedralCommon.ush"
+#include "/UnrealCanvasAnnotationsCapture/UnrealCanvasCommon.ush"
+
+Texture2D<uint>     InputTopLayer;
+RWTexture2D<float4> OutputNormal;
+uint InputWidth;
+uint InputHeight;
+uint InputOffsetX;
+uint InputOffsetY;
+uint OutputWidth;
+uint OutputHeight;
+
+static float3 DecodeTopLayerNormal(int2 TexelCoord)
+{
+	uint Packed = InputTopLayer.Load(int3(UnrealCanvasClampLoadCoord(TexelCoord, InputWidth, InputHeight, InputOffsetX, InputOffsetY), 0));
+	uint NormalBits = Packed >> 10;
+	int2 XY = int2(0x7FF & NormalBits, 0x7FF & (NormalBits >> 11));
+	return OctahedronToUnitVector((float2(XY) - 1024.0f) / 1023.0f);
+}
+
+[numthreads(8, 8, 1)]
+void CopyNormalCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+	if (ThreadId.x >= OutputWidth || ThreadId.y >= OutputHeight) { return; }
+	float2 SrcCoord = UnrealCanvasSrcCoord(ThreadId.xy, uint2(InputWidth, InputHeight), uint2(OutputWidth, OutputHeight));
+	int2   SrcPixel = int2(floor(SrcCoord));
+	float2 LerpFrac = SrcCoord - floor(SrcCoord);
+	float3 Normal = UnrealCanvasSafeNormalize(lerp(
+		lerp(DecodeTopLayerNormal(SrcPixel),              DecodeTopLayerNormal(SrcPixel + int2(1, 0)), LerpFrac.x),
+		lerp(DecodeTopLayerNormal(SrcPixel + int2(0, 1)), DecodeTopLayerNormal(SrcPixel + int2(1, 1)), LerpFrac.x),
+		LerpFrac.y));
+	OutputNormal[ThreadId.xy] = float4(Normal * 0.5f + 0.5f, 1.0f);
+}
+
+Texture2D<float4> InputGBufA;
+RWTexture2D<float4> OutputGBufNormal;
+uint InputGBufAWidth;
+uint InputGBufAHeight;
+uint InputGBufAOffsetX;
+uint InputGBufAOffsetY;
+uint OutputGBufNormalWidth;
+uint OutputGBufNormalHeight;
+
+static float3 DecodeGBufANormal(int2 TexelCoord)
+{
+	return UnrealCanvasSafeNormalize(InputGBufA.Load(int3(UnrealCanvasClampLoadCoord(TexelCoord, InputGBufAWidth, InputGBufAHeight, InputGBufAOffsetX, InputGBufAOffsetY), 0)).rgb * 2.0f - 1.0f);
+}
+
+[numthreads(8, 8, 1)]
+void CopyNormalFromGBufACS(uint3 ThreadId : SV_DispatchThreadID)
+{
+	if (ThreadId.x >= OutputGBufNormalWidth || ThreadId.y >= OutputGBufNormalHeight) { return; }
+	float2 SrcCoord = UnrealCanvasSrcCoord(ThreadId.xy, uint2(InputGBufAWidth, InputGBufAHeight), uint2(OutputGBufNormalWidth, OutputGBufNormalHeight));
+	int2   SrcPixel = int2(floor(SrcCoord));
+	float2 LerpFrac = SrcCoord - floor(SrcCoord);
+	float3 Normal = UnrealCanvasSafeNormalize(lerp(lerp(DecodeGBufANormal(SrcPixel), DecodeGBufANormal(SrcPixel + int2(1, 0)), LerpFrac.x), lerp(DecodeGBufANormal(SrcPixel + int2(0, 1)), DecodeGBufANormal(SrcPixel + int2(1, 1)), LerpFrac.x), LerpFrac.y));
+	OutputGBufNormal[ThreadId.xy] = float4(Normal * 0.5f + 0.5f, 1.0f);
+}

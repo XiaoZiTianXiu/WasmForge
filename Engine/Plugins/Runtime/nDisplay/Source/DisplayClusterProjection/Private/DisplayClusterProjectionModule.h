@@ -1,0 +1,42 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "IDisplayClusterProjection.h"
+#include "Render/Projection/IDisplayClusterProjectionPolicyFactory.h"
+
+class IDisplayClusterProjectionPolicyFactory;
+class USceneComponent;
+class UStaticMeshComponent;
+
+
+class FDisplayClusterProjectionModule
+	: public IDisplayClusterProjection
+{
+public:
+	FDisplayClusterProjectionModule();
+	virtual ~FDisplayClusterProjectionModule();
+
+public:
+	//////////////////////////////////////////////////////////////////////////////////////////////
+	// IModuleInterface
+	//////////////////////////////////////////////////////////////////////////////////////////////
+	virtual void StartupModule() override;
+	virtual void ShutdownModule() override;
+
+public:
+	//////////////////////////////////////////////////////////////////////////////////////////////
+	// IDisplayClusterProjection
+	//////////////////////////////////////////////////////////////////////////////////////////////
+	virtual void GetSupportedProjectionTypes(TArray<FString>& OutProjectionTypes) override;
+	virtual TSharedPtr<IDisplayClusterProjectionPolicyFactory> GetProjectionFactory(const FString& InProjectionType) override;
+
+	virtual bool CameraPolicySetCamera(const TSharedPtr<IDisplayClusterProjectionPolicy, ESPMode::ThreadSafe>& InPolicy, UCameraComponent* const NewCamera, const FDisplayClusterProjectionCameraPolicySettings& CameraSettings) override;
+
+	virtual UCameraComponent* CameraPolicyGetCameraComponent(const TSharedPtr<IDisplayClusterProjectionPolicy, ESPMode::ThreadSafe>& InPolicy) override;
+
+private:
+	// Available factories
+	TMap<FString, TSharedPtr<IDisplayClusterProjectionPolicyFactory>> ProjectionPolicyFactories;
+};

@@ -1,0 +1,19 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "DisplayClusterColorCorrection.ush"
+
+Texture2D InputTexture;
+SamplerState InputSampler;
+
+
+float4 GammaCorrectionPS(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
+{
+	float4 OutColor = Texture2DSample(InputTexture, InputSampler, UVAndScreenPos.xy);
+
+	// Always render UVLC in linear color space.
+	
+	// Invert alpha.
+	return float4(OutColor.rgb, 1.0 - OutColor.a);
+}

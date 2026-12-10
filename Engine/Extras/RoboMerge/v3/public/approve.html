@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>ROBOMERGE</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+<link rel="stylesheet" href="/css/table.css">
+
+<script src="/js/dark-mode.js"></script>
+	<script src="/js/jquery-3.4.1.min.js"></script>
+	<script src="/js/bootstrap.bundle.min.js"></script>
+
+<script src="/js/ui-helpers.js"></script>
+    <script src="/js/boilerplate.js"></script>
+<script src="/js/approve.js"></script>
+<script language="javascript">
+
+    $(function() {
+        approve()
+    });
+
+</script>
+</head>
+<body>
+
+<div style="margin-bottom: 1em;">
+    <h2 class="centered-text" style="text-align:center; margin-bottom: .5em;">Approve &amp; Submit <a title="What is approve?" data-toggle="collapse" href="#whatsthis" aria-expanded="false" style="font-size: 0.8em;"><i class="fas fa-info-circle"></i></a></h2>
+    <div id="whatsthis" class="collapse">
+        <div class="card card-single border-info centered-text" style="margin:auto">
+            <div class="card-header">What's Approve &amp; Submit?</div>
+            <div class="card-body centered-text">
+                <p>Some edges require approval before a change is committed. When such a change is blocked awaiting approval, Robomerge shelves it and asks for sign-off.</p>
+                <p>Approving here tells Robomerge to commit the change to the target branch. Only users in the edge's configured approvers list may approve (if no list is configured, any signed-in user may).</p>
+                <p>Please report any issues to <a href="https://epic.slack.com/messages/dt-robomerge-help-ext/"><code>#dt-robomerge-help-ext</code></a> on Slack.</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="text">
+<div id="result" style="margin-bottom: 2em;"></div>
+<div id="formButtons" style="text-align:center; margin-bottom: 2em;"></div>
+<button id="returnbutton" class="btn btn-lg btn-block btn-info" onclick="goHome()">Return to RoboMerge homepage</button>
+</div>
+
+</body>
+</html>

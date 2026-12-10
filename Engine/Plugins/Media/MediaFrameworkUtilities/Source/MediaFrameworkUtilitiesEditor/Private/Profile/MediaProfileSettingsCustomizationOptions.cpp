@@ -1,0 +1,22 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Profile/MediaProfileSettingsCustomizationOptions.h"
+
+
+FMediaProfileSettingsCustomizationOptions::FMediaProfileSettingsCustomizationOptions()
+{
+	ProxiesLocation.Path = TEXT("/Game/Media/Proxies/");
+	NumberOfSourceProxies = 2;
+	NumberOfOutputProxies = 1;
+	bShouldCreateBundle = true;
+	BundlesLocation.Path = TEXT("/Game/Media/Bundles");
+}
+
+
+bool FMediaProfileSettingsCustomizationOptions::IsValid() const
+{
+	return !ProxiesLocation.Path.IsEmpty()
+		&& (NumberOfSourceProxies > 0 || NumberOfOutputProxies > 0)
+		&& (!bShouldCreateBundle || !BundlesLocation.Path.IsEmpty());
+}

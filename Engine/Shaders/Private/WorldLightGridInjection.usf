@@ -1,0 +1,258 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Common.ush"
+#include "/Engine/Shared/LightDefinitions.h"
+#include "LightData.ush"
+#include "IntersectionUtils.ush"
+#include "LightCulling.ush"
+
+#define RECT_TEST 2 // 0: half-space only
+                    // 1: barndoors (planes only)
+					// 2: barndoors+aabb culling
+
+#define CONE_TEST 1 // 0: test against cone AABB
+					// 1: accurate cone/aabb test
+
+#ifdef WorldLightGridInjectionCS
+
+uint NumLights;
+float WorldLightGridFirstClipmapExtent;
+uint WorldLightGridNumClipmaps;
+float MinSampleWeightEstimate;
+StructuredBuffer<float4> ForwardLightBuffer;
+StructuredBuffer<int> LightIndices;
+StructuredBuffer<float2> LightWeightEstimates;
+
+FForwardLightData LoadForwardLightData(uint LightIndex)
+{
+	const uint LightBaseIndex = LightIndex * FORWARD_LIGHT_DATA_STRIDE;
+
+	FForwardLightData Out = (FForwardLightData)0;
+	Out.LightPositionAndInvRadius                      = ForwardLightBuffer[LightBaseIndex + 0];
+	Out.LightColorAndIdAndFalloffExponentAndRayEndBias = ForwardLightBuffer[LightBaseIndex + 1];
+	Out.LightDirectionAndSceneInfoExtraDataPacked      = ForwardLightBuffer[LightBaseIndex + 2];
+	Out.SpotAnglesAndSourceRadiusPacked                = ForwardLightBuffer[LightBaseIndex + 3];
+	Out.LightTangentAndIESDataAndSpecularScale         = ForwardLightBuffer[LightBaseIndex + 4];
+	Out.RectData                                       = ForwardLightBuffer[LightBaseIndex + 5].xyz;
+	return Out;
+}
+
+float GetClipmapExtent(uint ClipmapIndex)
+{
+	return WorldLightGridFirstClipmapExtent * float(1u << ClipmapIndex);
+}
+
+uint WorldLightGridResolution;
+uint WorldLightGridMaxCount;
+RWTexture2DArray<uint> RWLightGrid;
+RWBuffer<uint> RWLightGridData;
+
+#define THREADGROUP_SIZE_3D uint3(THREADGROUPSIZE_X, THREADGROUPSIZE_Y, THREADGROUPSIZE_Z)
+#define THREADGROUP_NUM_THREADS (THREADGROUPSIZE_X * THREADGROUPSIZE_Y * THREADGROUPSIZE_Z)
+
+/**
+ * Precise test of a single light against the bounds of a cell: sphere of influence, estimated energy contribution, then half-space, barndoors and cone depending on the light type.
+ */
+bool DoesLightAffectCell(FForwardLightData LightData, float2 WeightEstimate, float3 Lo, float3 Hi)
+{
+	const uint LightType = UnpackLightType(UnpackLightSceneInfoExtraDataPacked(LightData));
+	const float3 Center = UnpackLightTranslatedWorldPosition(LightData);
+	const float InvRadius = UnpackLightInvRadius(LightData);
+	const float Radius = 1.0f / InvRadius;
+	const float3 Normal = -UnpackLightDirection(LightData);
+
+	if (!AABBOverlapsSphere(Lo, Hi, Center, Radius))
+	{
+		// bounds don't overlap the sphere of influence
+		return false;
+	}
+
+	const float BoxDistanceSq = ComputeSquaredDistanceFromBoxToPoint(0.5f * (Lo + Hi), 0.5f * (Hi - Lo), Center);
+	if (EstimateLocalLight(BoxDistanceSq, WeightEstimate.x, InvRadius, WeightEstimate.y) < MinSampleWeightEstimate)
+	{
+		return false;
+	}
+
+	// reject against normal
+	if (LightType != LIGHT_TYPE_POINT)
+	{
+		if (IsBoxBehindPlane(Lo, Hi, Normal, Center))
+		{
+			return false;
+		}
+	}
+#if RECT_TEST > 0
+	if (LightType == LIGHT_TYPE_RECT)
+	{
+		// check barndoors
+		const FRectLightData RectLightData = UnpackRectLightData(
+			asuint(LightData.RectData.x),
+			asuint(LightData.RectData.y),
+			asuint(LightData.RectData.z));
+		if (RectLightData.BarnCosAngle > 0.035f)
+		{
+			const float HalfWidth = UnpackLightSourceRadius(LightData);
+			const float HalfHeight = UnpackLightSourceLength(LightData);
+			const float3 Tangent = LightData.LightTangentAndIESDataAndSpecularScale.xyz;
+
+			if (!AABBOverlapsRectLightFrustum(Lo, Hi, Center, Normal, Tangent, HalfWidth, HalfHeight, Radius, RectLightData.BarnCosAngle, RectLightData.BarnLength, RECT_TEST == 2))
+			{
+				return false;
+			}
+		}
+	}
+#endif
+	if (LightType == LIGHT_TYPE_SPOT)
+	{
+		const float CosOuter = GetLightSpotAngles(LightData).x;
+		if (!AABBOverlapsCurvedCone(Lo, Hi, Center, Normal, CosOuter, Radius, CONE_TEST == 0))
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+#if TWO_PASS_CULLING
+
+#define LIGHTS_PER_BATCH 1024
+#define LIGHT_MASK_NUM_WORDS (LIGHTS_PER_BATCH / 32)
+#define LIGHTS_PER_COARSE_THREAD (LIGHTS_PER_BATCH / THREADGROUP_NUM_THREADS)
+
+#if LIGHTS_PER_BATCH % THREADGROUP_NUM_THREADS != 0 || LIGHTS_PER_COARSE_THREAD > 32 || 32 % LIGHTS_PER_COARSE_THREAD != 0
+	#error LIGHTS_PER_COARSE_THREAD must be a power of two no larger than 32
+#endif
+
+#if LIGHT_MASK_NUM_WORDS > THREADGROUP_NUM_THREADS
+	#error The thread group is too small to clear GroupSharedLightMask
+#endif
+
+groupshared uint GroupSharedLightMask[LIGHT_MASK_NUM_WORDS];
+
+#endif
+
+/**
+ * Builds clipmaps of regular 3d world space light grids, where each cell contains a list of relevant lights
+ *
+ * When TWO_PASS_CULLING is enabled this is done in two passes:
+ * First lights are culled to a single 4x4x4 block per group. Lights which are fully contained in a previous more detailed clipmap are also skipped here
+ * Coarse culling results are stored in a bitmask in order to keep light list ordering for sampling coherency
+ * Then second pass runs one thread per World Light Grid cell and does fine culling using bitmask to process only relevant lights
+ * This process is repeated multiple times, as a single pass can only process LIGHTS_PER_BATCH lights
+ */
+[numthreads(THREADGROUPSIZE_X, THREADGROUPSIZE_Y, THREADGROUPSIZE_Z)]
+void WorldLightGridInjectionCS(uint3 DispatchThreadId : SV_DispatchThreadID, uint GroupThreadIndex : SV_GroupIndex)
+{
+	const uint ClipmapIndex = DispatchThreadId.z / WorldLightGridResolution;
+
+	if (any(DispatchThreadId.xy >= WorldLightGridResolution) || ClipmapIndex >= WorldLightGridNumClipmaps)
+	{
+		return;
+	}
+
+	const uint3 CellCoord = uint3(DispatchThreadId.xy, DispatchThreadId.z - ClipmapIndex * WorldLightGridResolution);
+
+	const float ClipmapExtent = GetClipmapExtent(ClipmapIndex);
+	const float3 CellLo = lerp(-ClipmapExtent, ClipmapExtent, (CellCoord + 0.0) / WorldLightGridResolution);
+	const float3 CellHi = lerp(-ClipmapExtent, ClipmapExtent, (CellCoord + 1.0) / WorldLightGridResolution);
+
+	const uint CellIndex = CellCoord.x + WorldLightGridResolution * (CellCoord.y + WorldLightGridResolution * (CellCoord.z + WorldLightGridResolution * ClipmapIndex));
+	const uint Offset = WorldLightGridMaxCount * CellIndex;
+
+	uint NumVisible = 0;
+
+#if TWO_PASS_CULLING
+	// Block covers all cells processed by this group
+	const uint3 BlockCellCoord = (CellCoord / THREADGROUP_SIZE_3D) * THREADGROUP_SIZE_3D;
+	const float3 BlockLo = lerp(-ClipmapExtent, ClipmapExtent, float3(BlockCellCoord) / WorldLightGridResolution);
+	const float3 BlockHi = lerp(-ClipmapExtent, ClipmapExtent, float3(BlockCellCoord + THREADGROUP_SIZE_3D) / WorldLightGridResolution);
+
+	const float PreviousClipmapExtent = ClipmapIndex > 0 ? GetClipmapExtent(ClipmapIndex - 1) : -1.0;
+
+	for (uint BatchStart = 0; BatchStart < NumLights; BatchStart += LIGHTS_PER_BATCH)
+	{
+		const uint CoarseListStart = BatchStart + GroupThreadIndex * LIGHTS_PER_COARSE_THREAD;
+		uint CoarseMask = 0;
+
+		// Cull lights to group bounds
+		for (uint Bit = 0; Bit < LIGHTS_PER_COARSE_THREAD; Bit++)
+		{
+			const uint ListIndex = CoarseListStart + Bit;
+			if (ListIndex < NumLights)
+			{
+				const FForwardLightData LightData = LoadForwardLightData(LightIndices[ListIndex]);
+				const float3 Center = UnpackLightTranslatedWorldPosition(LightData);
+				const float Radius = 1.0f / UnpackLightInvRadius(LightData);
+
+				// Skip lights which are already fully included in the previous more detailed clipmap
+				if (all(abs(Center) + Radius <= PreviousClipmapExtent))
+				{
+					continue;
+				}
+
+				// Skip lights outside of this block's bounds
+				if (AABBOverlapsSphere(BlockLo, BlockHi, Center, Radius))
+				{
+					CoarseMask |= 1u << Bit;
+				}
+			}
+		}
+
+		if (GroupThreadIndex < LIGHT_MASK_NUM_WORDS)
+		{
+			GroupSharedLightMask[GroupThreadIndex] = 0;
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+
+		if (CoarseMask != 0)
+		{
+			const uint MaskBitOffset = GroupThreadIndex * LIGHTS_PER_COARSE_THREAD;
+			InterlockedOr(GroupSharedLightMask[MaskBitOffset / 32], CoarseMask << (MaskBitOffset % 32));
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+
+		// Cull lights to individual cells
+		for (uint WordIndex = 0; WordIndex < LIGHT_MASK_NUM_WORDS && NumVisible < WorldLightGridMaxCount; ++WordIndex)
+		{
+			uint Mask = GroupSharedLightMask[WordIndex];
+
+			while (Mask != 0 && NumVisible < WorldLightGridMaxCount)
+			{
+				const uint Bit = firstbitlow(Mask);
+				Mask ^= 1u << Bit;
+
+				const uint ListIndex = BatchStart + WordIndex * 32 + Bit;
+				const uint LightIndex = LightIndices[ListIndex];
+				const FForwardLightData LightData = LoadForwardLightData(LightIndex);
+				if (DoesLightAffectCell(LightData, LightWeightEstimates[ListIndex], CellLo, CellHi))
+				{
+					RWLightGridData[Offset + NumVisible] = LightIndex;
+					++NumVisible;
+				}
+			}
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+	}
+#else // !TWO_PASS_CULLING
+	for (uint ListIndex = 0; ListIndex < NumLights && NumVisible < WorldLightGridMaxCount; ListIndex++)
+	{
+		const uint LightIndex = LightIndices[ListIndex];
+		const FForwardLightData LightData = LoadForwardLightData(LightIndex);
+
+		if (DoesLightAffectCell(LightData, LightWeightEstimates[ListIndex], CellLo, CellHi))
+		{
+			RWLightGridData[Offset + NumVisible] = LightIndex;
+			++NumVisible;
+		}
+	}
+#endif // TWO_PASS_CULLING
+
+	RWLightGrid[DispatchThreadId] = NumVisible;
+}
+
+#endif // WorldLightGridInjectionCS

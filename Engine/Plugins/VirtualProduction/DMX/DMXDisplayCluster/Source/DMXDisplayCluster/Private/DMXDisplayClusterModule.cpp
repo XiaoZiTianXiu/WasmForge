@@ -1,0 +1,31 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "DMXDisplayClusterModule.h"
+
+#include "DMXDisplayClusterReplicator.h"
+#include "IDisplayCluster.h"
+#include "IDisplayClusterCallbacks.h"
+
+
+void FDMXDisplayClusterModule::StartupModule()
+{
+	IDisplayCluster::Get().GetCallbacks().OnDisplayClusterStartSession().AddRaw(this, &FDMXDisplayClusterModule::CreateDMXDisplayClusterReplicator);
+}
+
+void FDMXDisplayClusterModule::CreateDMXDisplayClusterReplicator()
+{
+	// Only run when operating as cluster and not in editor
+	if (IDisplayCluster::Get().GetOperationMode() == EDisplayClusterOperationMode::Cluster)
+	{
+		if (IDisplayClusterClusterManager* ClusterManager = IDisplayCluster::Get().GetClusterMgr())
+		{
+			DMXDisplayClusterReplicator = MakeShared<FDMXDisplayClusterReplicator>();
+		}
+	}
+}
+
+void FDMXDisplayClusterModule::ShutdownModule()
+{}
+
+IMPLEMENT_MODULE(FDMXDisplayClusterModule, DMXDisplayCluster)

@@ -1,0 +1,60 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+
+#define ENCODING_NDC     0
+#define ENCODING_METRIC  1
+#define ENCODING_HILBERT 2
+
+Texture2D<float>    InputDepth;
+RWTexture2D<float4> OutputDepth;
+Buffer<uint>        MinDepth;
+Buffer<uint>        MaxDepth;
+uint OutputWidth;
+uint OutputHeight;
+float NearCm;
+float FarCm;
+float NearClipCm;
+
+#if DEPTH_ENCODING == ENCODING_HILBERT
+float3 HilbertCurve1(float CurveT)
+{
+	CurveT = saturate(CurveT);
+	float ScaledT = CurveT * 7.0f;
+	int SegIndex = clamp((int)ScaledT, 0, 6);
+	float SegFrac = ScaledT - (float)SegIndex;
+	int GrayA = SegIndex ^ (SegIndex >> 1);
+	int GrayB = (SegIndex + 1) ^ ((SegIndex + 1) >> 1);
+	float3 VertA = float3((GrayA >> 2) & 1, (GrayA >> 1) & 1, (GrayA >> 0) & 1);
+	float3 VertB = float3((GrayB >> 2) & 1, (GrayB >> 1) & 1, (GrayB >> 0) & 1);
+	return lerp(VertA, VertB, SegFrac);
+}
+#endif
+
+[numthreads(8, 8, 1)]
+void DepthNormalizeCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+	if (ThreadId.x >= OutputWidth || ThreadId.y >= OutputHeight) { return; }
+	float DepthCm = InputDepth.Load(int3(ThreadId.xy, 0));
+
+#if DEPTH_ENCODING == ENCODING_NDC
+	float Ndc = DepthCm > 1e-6f ? saturate(NearClipCm / DepthCm) : 0.0f;
+	OutputDepth[ThreadId.xy] = float4(Ndc, Ndc, Ndc, 1.0f);
+#elif DEPTH_ENCODING == ENCODING_METRIC
+	float DepthMin     = asfloat(MinDepth[0]);
+	float DepthMax     = asfloat(MaxDepth[0]);
+	float EffectiveMin = NearCm > 0.0f ? max(DepthMin, NearCm) : DepthMin;
+	float EffectiveMax = FarCm  > 0.0f ? min(DepthMax, FarCm)  : DepthMax;
+	float DepthRange   = max(EffectiveMax - EffectiveMin, 1e-6f);
+	float NormalizedDepth = saturate((DepthCm - EffectiveMin) / DepthRange);
+	OutputDepth[ThreadId.xy] = float4(NormalizedDepth, NormalizedDepth, NormalizedDepth, 1.0f);
+#elif DEPTH_ENCODING == ENCODING_HILBERT
+	float ClampedCm = DepthCm;
+	if (NearCm > 0.0f) ClampedCm = max(ClampedCm, NearCm);
+	if (FarCm  > 0.0f) ClampedCm = min(ClampedCm, FarCm);
+	float CurveX = 1.0f + 0.3f * (ClampedCm * 0.01f);
+	float CurveT = 1.0f - 1.0f / (CurveX * CurveX * CurveX);
+	OutputDepth[ThreadId.xy] = float4(HilbertCurve1(CurveT), 1.0f);
+#endif
+}

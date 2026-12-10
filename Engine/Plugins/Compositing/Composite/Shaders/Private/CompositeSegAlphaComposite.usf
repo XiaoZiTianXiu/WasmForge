@@ -1,0 +1,73 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+#include "CompositeCommon.ush"
+#include "/Plugin/CompositeCore/Public/CompositeTextureSampling.ush"
+
+Texture2D InputTexture;
+SamplerState InputSampler;
+
+Texture2D<float> MaskTexture;
+
+RWTexture2D<float4> RWOutputTexture;
+
+uint2 OutputSize;       // Output viewport size (the zero-based compute target)
+float4 InputUVRect;     // (U0, V0, U1, V1) mapping input ViewRect to texture UV
+float2 InputExtent;     // Full input texture size in texels
+float4 InputUVBounds;   // UV bounds of the input ViewRect's outer texel centers
+uint ReconstructionMask; // Axes reconstructed from decoded point taps (see CompositeSampleTexture)
+uint bInvertMask;       // User toggle: swap person/background selection
+uint bInvertedAlpha;    // Pipeline alpha convention of the input/output (passed through from metadata)
+uint SourceEncoding;
+float2 DisplayGamma;    // (Gamma, 1 / Gamma) for ESourceEncoding_Gamma
+uint bInputIsPremultiplied;
+uint bClampToHalf;       // Bound the encoded output written to an FP16 target
+
+static const float SegMaxFloat = 3.402823466e+38f;
+
+[numthreads(TILE_SIZE, TILE_SIZE, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint2 PixelPos = DispatchThreadId.xy;
+	if (any(PixelPos >= OutputSize))
+	{
+		return;
+	}
+
+	// Viewport-relative UV [0,1]
+	float2 ViewportUV = (float2(PixelPos) + 0.5f) / float2(OutputSize);
+
+	// Remap to input texture UV using ViewRect. Taps are clamped to the ViewRect, decoded, and alpha-normalized;
+	// resized non-linear inputs are reconstructed from decoded point taps so filtering happens in linear light.
+	float2 InputUV = InputUVRect.xy + ViewportUV * (InputUVRect.zw - InputUVRect.xy);
+	FCompositeTextureSampling Sampling = MakeCompositeTextureSampling(
+		InputExtent, InputUVBounds, SourceEncoding, DisplayGamma.x, bInvertedAlpha);
+	float4 Color = CompositeSampleTexture(InputTexture, InputSampler, InputUV, Sampling, ReconstructionMask);
+
+	// Sample mask (mask texture is sized to viewport, no offset needed)
+	float Mask = MaskTexture[PixelPos];
+
+	// Mask is opacity (1 = person/opaque); the user toggle flips the selection.
+	float Opacity = bInvertMask ? (1.0f - Mask) : Mask;
+
+	// Recover straight linear RGB before replacing the input's original opacity. Premultiplied pixels with
+	// zero alpha carry additive RGB with no straight color to recover, so their RGB is kept rather than zeroed.
+	// A tiny alpha can overflow the division; keeping it finite stops a zero opacity from producing NaN.
+	if (bInputIsPremultiplied && Color.a > 0.0f)
+	{
+		Color.rgb = clamp(Color.rgb / Color.a, -SegMaxFloat, SegMaxFloat);
+	}
+
+	// Output is premultiplied, with the original encoding and alpha convention preserved. Bounding after encoding
+	// keeps every HDR value an FP16 target can represent.
+	Color.rgb = CompositeEncode(Color.rgb * Opacity, SourceEncoding, DisplayGamma.y);
+	if (bClampToHalf != 0)
+	{
+		Color.rgb = CompositeClampToHalf(Color.rgb);
+	}
+	float OutAlpha = InvertAlpha(Opacity, bInvertedAlpha);
+
+	RWOutputTexture[PixelPos] = float4(Color.rgb, OutAlpha);
+}

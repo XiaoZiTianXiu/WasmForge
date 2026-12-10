@@ -1,0 +1,20 @@
+{
+    "Plugins": [
+        {
+            "Info": {
+                "Types": {
+                   "Hio_OpenEXRImage" : {
+                        "bases": ["HioImage"],
+                        "imageTypes": ["exr"],
+                        "precedence": 30
+                    }
+                }
+            },
+            "LibraryPath": "../../../../../Source/ThirdParty/USD/3.13/Mac/lib/hioOpenEXR.dylib",
+            "Name": "hioOpenEXR",
+            "ResourcePath": "resources",
+            "Root": "..",
+            "Type": "library"
+        }
+    ]
+}

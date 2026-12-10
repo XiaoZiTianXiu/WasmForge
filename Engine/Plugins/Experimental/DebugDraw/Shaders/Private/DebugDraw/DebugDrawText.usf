@@ -1,0 +1,171 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// DebugDraw text shader.
+// Reads FGpuTextGlyph records, projects each glyph's world anchor to clip space, expands a screen-space quad,
+// and samples the bound bitmap atlas. One atlas page is bound per draw, so the shader does not read AtlasPage.
+//
+// PackedShadowColor.a == 0 disables the in-PS shadow composite (one atlas sample); otherwise the PS samples
+// twice and composites a shadow under the main glyph in premultiplied alpha space. The shadow is rendered 1
+// screen pixel down-right of the main glyph (the atlas sample location moves the opposite way: subtract a
+// positive UV offset). Replaces the prior two-Text()-call shadow approach.
+
+#include "/Engine/Private/Common.ush"
+
+struct FGpuTextGlyph
+{
+	float3 AnchorWorld;
+	uint   PackedColor;
+	float2 ScreenOffsetPx;
+	float2 ScreenSizePx;
+	float2 UvMin;             // Atlas pixel coordinates (not normalized).
+	float2 UvMax;             // Atlas pixel coordinates (not normalized).
+	uint   PackedShadowColor; // R8G8B8A8; alpha 0 disables the shadow composite in the PS.
+	uint   AtlasPagePack;     // Low 8 bits = atlas page (unused on GPU; bound texture is implicit per draw); rest is padding.
+};
+
+// Buffer / local-variable names avoid the bare 'Text' identifier in case any platform shader compiler reserves it.
+StructuredBuffer<FGpuTextGlyph> TextGlyphBuffer;
+Texture2D<float4> AtlasTexture;
+SamplerState AtlasSampler;
+
+// Standard DebugDraw projection set, identical to DebugDrawLine.usf.
+float4x4 TranslatedWorldToClip;
+float3   PreViewTranslation;
+float2   ViewportSizePx;
+float2   AtlasPageSizePx;   // Width, height of the bound atlas page in pixels. Used to normalize UvMin/UvMax.
+uint     FirstGlyphIndex;   // Offset into the shared sorted TextGlyphBuffer for this per-page draw.
+uint     GlyphCount;
+
+float4 UnpackColorR8G8B8A8(uint Packed)
+{
+	return float4(
+		float((Packed >>  0u) & 0xFFu) / 255.0,
+		float((Packed >>  8u) & 0xFFu) / 255.0,
+		float((Packed >> 16u) & 0xFFu) / 255.0,
+		float((Packed >> 24u) & 0xFFu) / 255.0);
+}
+
+void MainVS(
+	in uint VertexID   : SV_VertexID,    // 0..3: quad corner within the triangle strip.
+	in uint InstanceID : SV_InstanceID,  // 0..GlyphCount-1: which glyph this quad represents.
+	out float4 OutPosition : SV_POSITION,
+	out float2 OutUV       : TEXCOORD0,
+	out nointerpolation float2 OutShadowUvOffset : TEXCOORD1, // Per-screen-pixel UV delta. Subtract once in PS for the shadow sample.
+	out nointerpolation float4 OutGlyphUvRect    : TEXCOORD2, // Normalized atlas UV rect (xy = UvMin, zw = UvMax). Used to mask shadow alpha outside this glyph's atlas cell.
+	out nointerpolation float4 OutColor          : COLOR0,
+	out nointerpolation float4 OutShadowColor    : COLOR1)
+{
+	const uint SafeIndex = FirstGlyphIndex + min(InstanceID, GlyphCount - 1u);
+	FGpuTextGlyph Glyph = TextGlyphBuffer[SafeIndex];
+
+	// LWC-aware projection: keep precision tied to camera-relative offset.
+	const float3 TranslatedAnchor = Glyph.AnchorWorld + PreViewTranslation;
+	const float4 AnchorClip = mul(float4(TranslatedAnchor, 1.0), TranslatedWorldToClip);
+
+	// Reject anchors at or behind the near plane.
+	// Without this the hardware clipper happily rasterizes labels whose anchor lives behind the camera (AnchorClip.w <= 0);
+	// the SafeW clamp below would otherwise keep the reconstructed clip-space position finite and visible.
+	// Output an off-NDC position so the clipper drops the entire quad.
+	// The GT-side cull (FFrameContext::IsInFrustum) is stricter but the per-glyph submission path lets W <= 0 through expecting the GPU to clip, so this check has to live in the VS.
+	if (AnchorClip.w <= 0.0)
+	{
+		// Only OutPosition matters - the off-NDC value clips the entire quad before rasterization, so the remaining outputs are never sampled.
+		// The zeros below are filler to satisfy the VS contract.
+		OutPosition = float4(2.0, 2.0, 2.0, 1.0);  // outside NDC clip volume on every axis
+		OutUV = float2(0.0, 0.0);
+		OutShadowUvOffset = float2(0.0, 0.0);
+		OutGlyphUvRect = float4(0.0, 0.0, 0.0, 0.0);
+		OutColor = float4(0.0, 0.0, 0.0, 0.0);
+		OutShadowColor = float4(0.0, 0.0, 0.0, 0.0);
+		return;
+	}
+
+	const float SafeW = max(AnchorClip.w, 1e-4);
+	const float2 AnchorNdc = AnchorClip.xy / SafeW;
+
+	// Quad corner layout (triangle strip: V0=TL, V1=BL, V2=TR, V3=BR).
+	const bool bIsBottom = (VertexID & 1u) != 0u;
+	const bool bIsRight  = (VertexID & 2u) != 0u;
+
+	// Pixel offset of this corner relative to the anchor. Glyph.ScreenOffsetPx uses screen-pixel "y-down"
+	// convention (matches FCanvas / DrawDebugString): positive Y is downward from the baseline; CPU stores
+	// the top-left of the glyph quad as (CursorX + BearingX, CursorY - BearingY).
+	const float2 CornerOffsetPx = Glyph.ScreenOffsetPx + float2(
+		bIsRight  ? Glyph.ScreenSizePx.x : 0.0,
+		bIsBottom ? Glyph.ScreenSizePx.y : 0.0);
+
+	// Convert the pixel offset directly to an NDC delta. NDC X is right-positive (matches screen X);
+	// NDC Y is up-positive (opposite of screen Y, hence the sign flip on the Y component).
+	// Doing the math entirely in NDC avoids the round-trip-through-screen-pixels Y reflection that bit
+	// the previous version (forward NDC->screen used Y-up convention, reverse screen->NDC used Y-down).
+	const float2 CornerDeltaNdc = float2(2.0, -2.0) * CornerOffsetPx / ViewportSizePx;
+	const float2 CornerNdc = AnchorNdc + CornerDeltaNdc;
+
+	// Reuse the anchor's depth for every quad corner. Glyphs within a single label share one Z plane;
+	// the depth test treats the whole label as a single billboard, no intra-label depth fights.
+	const float CornerZ = AnchorClip.z / SafeW;
+	OutPosition = float4(CornerNdc * SafeW, CornerZ * SafeW, SafeW);
+
+	// UV interpolation in atlas pixel space, then normalize to [0,1] via the per-draw page size.
+	// The fragment shader samples in normalized UV via Texture2D::Sample.
+	const float2 CornerUvPx = lerp(Glyph.UvMin, Glyph.UvMax, float2(bIsRight ? 1.0 : 0.0, bIsBottom ? 1.0 : 0.0));
+	OutUV = CornerUvPx / AtlasPageSizePx;
+
+	// Shadow sample is offset by 1 screen pixel down-right of the main sample. Map that 1-pixel shift back into
+	// UV space using the per-glyph UV-per-screen-pixel rate (UvMax - UvMin spans ScreenSizePx screen pixels).
+	// Zero-sized glyph quads (e.g. space characters with empty atlas cells) would divide by zero and propagate
+	// Inf/NaN through a nointerpolation varying - some drivers reject this even though the PS bounds check
+	// would later mask the visual artifact. Clamp the denominator so a zero-sized glyph just gets a zero UV
+	// offset (the shadow sample falls inside the glyph's empty cell and contributes nothing).
+	const float2 ShadowDenom = max(AtlasPageSizePx * Glyph.ScreenSizePx, 1.0);
+	OutShadowUvOffset = (Glyph.UvMax - Glyph.UvMin) / ShadowDenom;
+
+	// Normalized UV rect for this glyph's atlas cell, used by the PS to mask the shadow sample to zero when
+	// the shifted UV would land outside this cell (otherwise the shadow would bleed into neighbor glyphs in
+	// the atlas, or the AM_Clamp sampler would return the cell's edge pixel and produce a hard left/top fringe).
+	OutGlyphUvRect = float4(Glyph.UvMin / AtlasPageSizePx, Glyph.UvMax / AtlasPageSizePx);
+
+	OutColor = UnpackColorR8G8B8A8(Glyph.PackedColor);
+	OutShadowColor = UnpackColorR8G8B8A8(Glyph.PackedShadowColor);
+}
+
+void MainPS(
+	in float4 InPosition : SV_POSITION,
+	in float2 InUV       : TEXCOORD0,
+	in nointerpolation float2 InShadowUvOffset : TEXCOORD1,
+	in nointerpolation float4 InGlyphUvRect    : TEXCOORD2,
+	in nointerpolation float4 InColor          : COLOR0,
+	in nointerpolation float4 InShadowColor    : COLOR1,
+	out float4 OutColor : SV_Target0)
+{
+	// Main alpha: sample atlas at the per-pixel interpolated UV.
+	// Bitmap-mode rasterization (Slate ESlateFontAtlasContentType::Alpha -> PF_A8); data lives in .a, .rgb is zero.
+	const float MainAlpha = AtlasTexture.Sample(AtlasSampler, InUV).a;
+
+	// Shadow alpha: the shadow represents the same glyph drawn 1 screen pixel down-right of the main glyph,
+	// so the atlas sample location moves the OPPOSITE way - subtract InShadowUvOffset (a positive UV delta
+	// produced by the VS as "UV per +1 screen pixel"). Atlas UVs are Y-down, matching screen Y, so a +Y
+	// screen shift maps to a +Y UV shift and the subtraction is correct on both axes.
+	// Mask to 0 when the shifted UV falls outside the per-glyph atlas cell - prevents bleeding from
+	// neighbor glyphs and avoids the AM_Clamp sampler returning the cell edge as a hard fringe.
+	// Threshold matches roughly an alpha of 4/255 - guards against callers passing FColor(0,0,0,1) which would
+	// produce a nearly invisible 0.4% shadow yet still pay the extra atlas sample below.
+	const float ShadowAlphaEpsilon = 4.0 / 255.0;
+	float ShadowAlpha = 0.0;
+	if (InShadowColor.a > ShadowAlphaEpsilon)
+	{
+		const float2 ShadowUv = InUV - InShadowUvOffset;
+		const bool bShadowInRect = all(ShadowUv >= InGlyphUvRect.xy) && all(ShadowUv <= InGlyphUvRect.zw);
+		if (bShadowInRect)
+		{
+			ShadowAlpha = AtlasTexture.Sample(AtlasSampler, ShadowUv).a;
+		}
+	}
+
+	// Premultiplied-alpha composite: shadow under main. The blend state outside this shader assumes premultiplied
+	// inputs (One, OneMinusSrcAlpha), so the math here must produce premultiplied RGBA.
+	const float4 ShadowPm = float4(InShadowColor.rgb * InShadowColor.a * ShadowAlpha, InShadowColor.a * ShadowAlpha);
+	const float4 MainPm = float4(InColor.rgb * InColor.a * MainAlpha, InColor.a * MainAlpha);
+	OutColor = ShadowPm * (1.0 - MainPm.a) + MainPm;
+}

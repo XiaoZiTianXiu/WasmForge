@@ -1,0 +1,79 @@
+<Window xmlns="https://github.com/avaloniaui"
+		xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+		xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+		xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+		xmlns:ui="using:FluentAvalonia.UI.Controls"
+		xmlns:local="using:UnrealToolbox"
+		mc:Ignorable="d" d:DesignWidth="650" d:DesignHeight="450"
+		x:Class="UnrealToolbox.MigrationWindow"
+		x:DataType="local:MigrationWindowViewModel"
+		Width="650"
+		Height="450"
+		MinWidth="450"
+		MinHeight="300"
+		WindowStartupLocation="CenterScreen"
+		Title="Migrate to Horde"
+		Icon="/Resources/StatusNormal.ico"
+		Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+
+	<Window.Styles>
+		<StyleInclude Source="/Styles.axaml"/>
+
+		<Style Selector="Border.MigrationCard">
+			<Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}"/>
+			<Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}"/>
+			<Setter Property="BorderThickness" Value="1"/>
+			<Setter Property="CornerRadius" Value="6"/>
+			<Setter Property="Padding" Value="12 10"/>
+		</Style>
+	</Window.Styles>
+
+	<DockPanel Margin="20">
+		<!-- Description -->
+		<TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Margin="0 0 0 16" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+			Text="Tools installed via UnrealGameSync can be migrated to Horde for automatic updates. Migration will remove the UGS version and install the Horde version."/>
+
+		<!-- Migrate All button -->
+		<StackPanel DockPanel.Dock="Bottom" Margin="0 12 0 0" HorizontalAlignment="Right">
+			<Button Command="{Binding MigrateAll}" IsEnabled="{Binding CanMigrateAll}">Migrate All</Button>
+		</StackPanel>
+
+		<!-- All migrated message -->
+		<TextBlock DockPanel.Dock="Top" Text="All tools have been migrated." IsVisible="{Binding ShowAllMigrated}" Margin="0 12 0 0"
+			FontSize="14" Foreground="{DynamicResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center"/>
+
+		<!-- Migration items list -->
+		<ScrollViewer Margin="0 4 0 0" IsVisible="{Binding ShowItems}">
+			<ItemsControl ItemsSource="{Binding Items}">
+				<ItemsControl.ItemTemplate>
+					<DataTemplate x:DataType="local:MigrationItemViewModel">
+						<Border Classes="MigrationCard" Margin="0 4">
+							<Grid ColumnDefinitions="*,Auto,Auto,Auto">
+								<!-- Tool name and source/target labels -->
+								<StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0 0 12 0">
+									<TextBlock Text="{Binding DisplayName}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+									<TextBlock FontSize="12" FontWeight="Light" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis">
+										<Run Text="UGS"/>
+										<Run Text=" &#x2192; "/>
+										<Run Text="Horde"/>
+									</TextBlock>
+								</StackPanel>
+
+								<!-- Status text -->
+								<TextBlock Grid.Column="1" Text="{Binding StatusText}" VerticalAlignment="Center" FontSize="12"
+									Foreground="{DynamicResource TextFillColorSecondaryBrush}" Margin="0 0 8 0"/>
+
+								<!-- Progress ring -->
+								<ui:FAProgressRing Grid.Column="2" Width="16" Height="16" IsVisible="{Binding IsBusy}" VerticalAlignment="Center" Margin="4 0"/>
+
+								<!-- Migrate button -->
+								<Button Grid.Column="3" Command="{Binding Migrate}" IsEnabled="{Binding CanMigrate}" VerticalAlignment="Center" Margin="8 0 0 0">Migrate</Button>
+							</Grid>
+						</Border>
+					</DataTemplate>
+				</ItemsControl.ItemTemplate>
+			</ItemsControl>
+		</ScrollViewer>
+	</DockPanel>
+
+</Window>

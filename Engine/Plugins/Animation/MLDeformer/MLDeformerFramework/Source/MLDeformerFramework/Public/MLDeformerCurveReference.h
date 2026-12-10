@@ -1,0 +1,48 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CoreTypes.h"
+#include "UObject/ObjectMacros.h"
+#include "UObject/NameTypes.h"
+#include "Serialization/Archive.h"
+#include "MLDeformerCurveReference.generated.h"
+
+/** A reference to a curve implemented as a name. */
+USTRUCT()
+struct FMLDeformerCurveReference
+{
+	GENERATED_USTRUCT_BODY()
+
+	FMLDeformerCurveReference(const FName& InCurveName=NAME_None)
+		: CurveName(InCurveName)
+	{
+	}
+
+	bool operator==(const FMLDeformerCurveReference& Other) const
+	{
+		return (CurveName == Other.CurveName);
+	}
+
+	bool operator!=(const FMLDeformerCurveReference& Other) const
+	{
+		return (CurveName != Other.CurveName);
+	}
+
+	friend FArchive& operator<<(FArchive& Ar, FMLDeformerCurveReference& C)
+	{
+		Ar << C.CurveName;
+		return Ar;
+	}
+
+	bool Serialize(FArchive& Ar)
+	{
+		Ar << *this;
+		return true;
+	}
+
+	/** The name of the curve. */
+	UPROPERTY(EditAnywhere, Category = AnimCurveReference)
+	FName CurveName;
+};

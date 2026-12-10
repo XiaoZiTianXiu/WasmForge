@@ -1,0 +1,25 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+RWBuffer<int>	RWNewBuffer;
+Buffer<int>		ExistingBuffer;
+uint			NumNewElements;
+uint			NumExistingElements;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void InitIDBufferCS(uint Index : SV_DispatchThreadID)
+{
+	if(Index.x < NumNewElements)
+	{
+		// Place new IDs at the start of the buffer, so we don't have to worry about how many
+		// elements are actually in use in the existing buffer.
+		RWNewBuffer[Index.x] = NumExistingElements + Index.x;
+	}
+	else
+	{
+		// Copy existing IDs after the new IDs.
+		RWNewBuffer[Index.x] = ExistingBuffer[Index.x - NumNewElements];
+	}
+}

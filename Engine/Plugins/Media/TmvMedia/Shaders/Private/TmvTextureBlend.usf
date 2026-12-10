@@ -1,0 +1,57 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+Texture2D BaseTexture;
+Texture2D OverlayTexture;
+
+/** See ETmvMediaTranscodeBlendMode. */
+uint BlendMode;
+float Opacity;
+/** 1 when the base's alpha is kept: a blend over a transparent base then fades back to the plain overlay. */
+uint bKeepBaseAlpha;
+
+float3 EncodeSrgb(float3 InLinear)
+{
+	const float3 C = saturate(InLinear);
+	return select(C <= 0.0031308f, C * 12.92f, 1.055f * pow(C, 1.0f / 2.4f) - 0.055f);
+}
+
+float3 DecodeSrgb(float3 InEncoded)
+{
+	return select(InEncoded <= 0.04045f, InEncoded / 12.92f, pow((InEncoded + 0.055f) / 1.055f, 2.4f));
+}
+
+float4 MainPS(float4 SvPosition : SV_POSITION) : SV_Target0
+{
+	const int2 Pixel = int2(SvPosition.xy);
+	const float4 Base = BaseTexture.Load(int3(Pixel, 0));
+	const float4 Overlay = OverlayTexture.Load(int3(Pixel, 0));
+
+	// Image editors, CSS and ffmpeg blend the encoded values, not linear light.
+	const float3 B = EncodeSrgb(Base.rgb);
+	const float3 O = EncodeSrgb(Overlay.rgb);
+
+	float3 Mixed = O;
+	switch (BlendMode)
+	{
+	case 1: Mixed = 1.0f - (1.0f - B) * (1.0f - O); break;	// Screen
+	case 2: Mixed = min(B + O, 1.0f); break;				// Add
+	case 3: Mixed = max(B, O); break;						// Lighten
+	case 4: Mixed = min(B, O); break;						// Darken
+	case 5: Mixed = B * O; break;							// Multiply
+	case 6: Mixed = abs(B - O); break;						// Difference
+	default: break;											// Over
+	}
+	if (BlendMode != 0 && bKeepBaseAlpha != 0)
+	{
+		Mixed = lerp(O, Mixed, Base.a);
+	}
+
+	// Straight-alpha "over" of the mixed overlay onto the base.
+	const float Alpha = saturate(Overlay.a * Opacity);
+	const float OutAlpha = Alpha + Base.a * (1.0f - Alpha);
+	const float3 Encoded = OutAlpha > 0.0f ? (Mixed * Alpha + B * Base.a * (1.0f - Alpha)) / OutAlpha : 0.0f;
+	return float4(DecodeSrgb(Encoded), OutAlpha);
+}

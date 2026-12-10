@@ -1,0 +1,144 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+//
+// Sweep / decay pass for DynamicWind. One thread per TrackSlot.
+// Slots untouched by Reconcile this frame age through a three-phase lifecycle:
+//   Grace  — slot survives, AnimationIndex stays per-instance, forces active.
+//   Fading — Grace expired; forces zeroed, output blends toward cardinal over
+//            DemoteFadeDuration seconds. Slot stays alive in the hash table.
+//   Demote — Fade complete; slot freed, AnimationIndex swapped to shared
+//            cardinal slice. Slot removed from the hash table.
+// Surviving slots (grace + fading) are re-inserted into the freshly-cleared
+// HashTable. Demoted slots disappear from the table next frame.
+
+#define USE_GPU_SCENE_DATA_RW 1
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#include "/Engine/Private/GPUScene/GPUSceneWriter.ush"
+#include "/Plugin/DynamicWind/DynamicWindUtils.ush"
+#include "/Plugin/DynamicWind/DynamicWindSceneWrite.ush"
+
+StructuredBuffer<FDynamicWindAssetInfo>		AssetInfos;
+StructuredBuffer<uint>						AssetToGroupMap;
+RWStructuredBuffer<FDynamicWindTrackSlot>	TrackSlots;
+RWStructuredBuffer<FDynamicWindHashEntry>	HashTable;
+RWStructuredBuffer<uint>					SlotBitmap;
+RWBuffer<uint>								DispatchCounters;
+RWStructuredBuffer<uint>					CardinalDemandMask;
+
+uint  NumTrackSlots;
+float DeltaSeconds;
+float GracePeriodSeconds;
+float FadeDurationSeconds;
+
+[numthreads(64, 1, 1)]
+void SweepMain(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint SlotIndex = DispatchThreadId.x;
+	if (SlotIndex >= NumTrackSlots)
+	{
+		return;
+	}
+
+	FDynamicWindTrackSlot Slot = TrackSlots[SlotIndex];
+
+	if ((Slot.Flags & DYNAMIC_WIND_SLOT_FLAG_ALIVE) == 0u)
+	{
+		return;
+	}
+
+	// Per-frame force/capsule ranges are transient; clear them so the integrator runs
+	// this slot under global wind only when Reconcile doesn't touch it this frame.
+	TrackSlots[SlotIndex].PackedRanges = 0u;
+
+	const float NewSecondsSinceLastSeen = Slot.SecondsSinceLastSeen + DeltaSeconds;
+
+	const FDynamicWindAssetInfo Asset = AssetInfos[Slot.AssetId];
+	const uint RelativeSlot = SlotIndex - Asset.SlotPoolBaseOffset;
+	const float FadeStart = GracePeriodSeconds;
+
+	if (RelativeSlot < Asset.NumCommittedSlots && NewSecondsSinceLastSeen < FadeStart)
+	{
+		// Surviving slot — within grace. Also clear any stale FADING flag from a prior
+		// fade that was interrupted by Reconcile resetting SecondsSinceLastSeen.
+		WaveInterlockedAddScalar(DispatchCounters[DYNAMIC_WIND_COUNTER_ALIVE_SLOTS], 1u);
+
+		TrackSlots[SlotIndex].SecondsSinceLastSeen = NewSecondsSinceLastSeen;
+		TrackSlots[SlotIndex].Flags &= ~DYNAMIC_WIND_SLOT_FLAG_FADING;
+
+		// Re-apply AnimationIndex during the grace period: CPU GPU-scene uploads would
+		// otherwise rewrite it back to the cardinal default and produce a visible pop.
+		const uint AnimationIndex = (DYNAMIC_WIND_DIRECTIONALITY_SLICES + RelativeSlot) * 2u;
+		DynamicWindWriteAnimationIndex(Slot.SkinningDataOffset, AnimationIndex);
+
+		// HashTable was cleared at frame start; re-add this surviving slot so Reconcile
+		// can find it. Demoted slots skip this and disappear from the table.
+		DynamicWindHashInsert(HashTable, Asset.HashBaseOffset, GetHashCapacity(Asset), Slot.InstanceKey, SlotIndex);
+		return;
+	}
+
+	// ═══ FADING / DEMOTE ═══
+	// Past grace: enter fade phase (committed slots only; trimmed slots demote immediately).
+	// Forces are already zeroed (PackedRanges cleared above). The slot stays alive and
+	// keeps its per-instance AnimationIndex while we blend toward cardinal over
+	// FadeDurationSeconds. After that, the slot is freed and the AnimationIndex
+	// swapped to the shared cardinal slice.
+
+	// Trimmed slots (outside committed cap) skip the fade — instant demote.
+	if (RelativeSlot >= Asset.NumCommittedSlots)
+	{
+		DynamicWindDemoteSlot(SlotIndex, TrackSlots, SlotBitmap, Asset, RelativeSlot);
+		return;
+	}
+
+	// FadeDurationSeconds == 0: skip the fade entirely for backward compatibility.
+	if (FadeDurationSeconds <= 0.0f)
+	{
+		DynamicWindDemoteSlot(SlotIndex, TrackSlots, SlotBitmap, Asset, RelativeSlot);
+		return;
+	}
+
+	if (Slot.Flags & DYNAMIC_WIND_SLOT_FLAG_FADING)
+	{
+		// Already fading — check for completion.
+		const float FadeElapsed = NewSecondsSinceLastSeen - FadeStart;
+		if (FadeElapsed >= FadeDurationSeconds)
+		{
+			// DEMOTE: swap to cardinal and free the slot.
+			DynamicWindDemoteSlot(SlotIndex, TrackSlots, SlotBitmap, Asset, RelativeSlot);
+			return;
+		}
+	}
+	else
+	{
+		// First frame past grace — enter fade phase.
+		TrackSlots[SlotIndex].Flags |= DYNAMIC_WIND_SLOT_FLAG_FADING;
+	}
+
+	// Common path for both fading and new-fade: keep alive, re-apply AnimationIndex, re-insert hash.
+	WaveInterlockedAddScalar(DispatchCounters[DYNAMIC_WIND_COUNTER_ALIVE_SLOTS], 1u);
+
+	// Mark this slot's cardinal directionality as needed, so Emit's cardinal cull
+	// fires integrate even when no cardinal-rendered instance exists for this slice.
+	// Without this, the cardinal bend state goes stale and fading slots blending
+	// toward it read frozen data.
+	{
+		const uint GroupIdx = AssetToGroupMap[Slot.AssetId];
+		if (GroupIdx != 0xFFFFFFFFu)
+		{
+			const uint DemandBit = 1u << GetSlotDirectionality(Slot.Flags);
+			InterlockedOr(CardinalDemandMask[GroupIdx], DemandBit);
+		}
+	}
+
+	TrackSlots[SlotIndex].SecondsSinceLastSeen = NewSecondsSinceLastSeen;
+
+	const float FadeAlpha = saturate((NewSecondsSinceLastSeen - FadeStart) * (1.0f / FadeDurationSeconds));
+	TrackSlots[SlotIndex].PackedRanges = asuint(FadeAlpha);
+
+	const uint AnimationIndex = (DYNAMIC_WIND_DIRECTIONALITY_SLICES + RelativeSlot) * 2u;
+	DynamicWindWriteAnimationIndex(Slot.SkinningDataOffset, AnimationIndex);
+
+	DynamicWindHashInsert(HashTable, Asset.HashBaseOffset, GetHashCapacity(Asset), Slot.InstanceKey, SlotIndex);
+}

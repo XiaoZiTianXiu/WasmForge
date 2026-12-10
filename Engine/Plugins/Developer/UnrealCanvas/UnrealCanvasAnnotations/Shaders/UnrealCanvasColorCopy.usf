@@ -1,0 +1,43 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/UnrealCanvasAnnotationsCapture/UnrealCanvasCommon.ush"
+
+Texture2D<float4>   InputColor;
+RWTexture2D<float4> OutputColor;
+uint InputWidth;
+uint InputHeight;
+uint InputOffsetX;
+uint InputOffsetY;
+uint OutputWidth;
+uint OutputHeight;
+
+static float3 LoadColor(int2 TexelCoord)
+{
+	return InputColor.Load(int3(UnrealCanvasClampLoadCoord(TexelCoord, InputWidth, InputHeight, InputOffsetX, InputOffsetY), 0)).rgb;
+}
+
+static float3 EncodeForDisplay(float3 InRGB)
+{
+#if SCENE_COLOR_IS_LINEAR_INPUT
+	return (float3)LinearToSrgbBranchless((half3)saturate(InRGB));
+#else
+	return InRGB;
+#endif
+}
+
+[numthreads(8, 8, 1)]
+void CopyColorCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+	if (ThreadId.x >= OutputWidth || ThreadId.y >= OutputHeight) { return; }
+	float2 SrcCoord = UnrealCanvasSrcCoord(ThreadId.xy, uint2(InputWidth, InputHeight), uint2(OutputWidth, OutputHeight));
+	int2   SrcPixel = int2(floor(SrcCoord));
+	float2 LerpFrac = SrcCoord - floor(SrcCoord);
+	float3 Color = lerp(
+		lerp(LoadColor(SrcPixel),              LoadColor(SrcPixel + int2(1, 0)), LerpFrac.x),
+		lerp(LoadColor(SrcPixel + int2(0, 1)), LoadColor(SrcPixel + int2(1, 1)), LerpFrac.x),
+		LerpFrac.y);
+	OutputColor[ThreadId.xy] = float4(EncodeForDisplay(Color), 1.0f);
+}

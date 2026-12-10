@@ -1,0 +1,44 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "FlipbookEditor/SFlipbookEditorViewportToolbar.h"
+#include "Framework/Commands/UICommandList.h"
+#include "SEditorViewport.h"
+#include "FlipbookEditor/FlipbookEditorCommands.h"
+
+#define LOCTEXT_NAMESPACE "SFlipbookEditorViewportToolbar"
+
+///////////////////////////////////////////////////////////
+// SFlipbookEditorViewportToolbar
+
+void SFlipbookEditorViewportToolbar::Construct(const FArguments& InArgs, TSharedPtr<class ICommonEditorViewportToolbarInfoProvider> InInfoProvider)
+{
+	SCommonEditorViewportToolbarBase::Construct(SCommonEditorViewportToolbarBase::FArguments(), InInfoProvider);
+}
+
+TSharedRef<SWidget> SFlipbookEditorViewportToolbar::GenerateShowMenu() const
+{
+	GetInfoProvider().OnFloatingButtonClicked();
+
+	TSharedRef<SEditorViewport> ViewportRef = GetInfoProvider().GetViewportWidget();
+
+	const bool bInShouldCloseWindowAfterMenuSelection = true;
+	FMenuBuilder ShowMenuBuilder(bInShouldCloseWindowAfterMenuSelection, ViewportRef->GetCommandList());
+	{
+		ShowMenuBuilder.AddMenuEntry(FFlipbookEditorCommands::Get().SetShowSockets);
+		ShowMenuBuilder.AddMenuEntry(FFlipbookEditorCommands::Get().SetShowPivot);
+
+		ShowMenuBuilder.AddMenuSeparator();
+
+		ShowMenuBuilder.AddMenuEntry(FFlipbookEditorCommands::Get().SetShowGrid);
+		ShowMenuBuilder.AddMenuEntry(FFlipbookEditorCommands::Get().SetShowBounds);
+
+		ShowMenuBuilder.AddMenuSeparator();
+
+		ShowMenuBuilder.AddMenuEntry(FFlipbookEditorCommands::Get().SetShowCollision);
+	}
+
+	return ShowMenuBuilder.MakeWidget();
+}
+
+#undef LOCTEXT_NAMESPACE

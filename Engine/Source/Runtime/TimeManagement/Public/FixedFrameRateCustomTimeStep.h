@@ -1,0 +1,41 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CoreTypes.h"
+#include "Engine/EngineCustomTimeStep.h"
+#include "Misc/AssertionMacros.h"
+#include "Misc/FrameRate.h"
+#include "UObject/ObjectMacros.h"
+#include "UObject/UObjectGlobals.h"
+
+#include "FixedFrameRateCustomTimeStep.generated.h"
+
+class UObject;
+
+
+
+/**
+ * Class to control the Engine TimeStep via a FixedFrameRate
+ */
+UCLASS(Abstract, MinimalAPI)
+class UFixedFrameRateCustomTimeStep : public UEngineCustomTimeStep
+{
+	GENERATED_UCLASS_BODY()
+
+public:
+	//~ Begin UEngineCustomTimeStep interface
+	TIMEMANAGEMENT_API virtual FString GetDisplayName() const override;
+	//~ End UEngineCustomTimeStep
+
+	/** Get The fixed FrameRate */
+	virtual FFrameRate GetFixedFrameRate() const PURE_VIRTUAL(UFixedFrameRateCustomTimeStep::GetFixedFrameRate, return GetFixedFrameRate_PureVirtual(););
+
+protected:
+	/** Default behavior of the engine. Used FixedFrameRate */
+	TIMEMANAGEMENT_API void WaitForFixedFrameRate() const;
+
+private:
+	FFrameRate GetFixedFrameRate_PureVirtual() const;
+};

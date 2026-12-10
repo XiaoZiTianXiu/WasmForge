@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>ROBOMERGE - Admin</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+<link rel="stylesheet" href="/css/table.css">
+
+<script src="/js/dark-mode.js"></script>
+	<script src="/js/jquery-3.4.1.min.js"></script>
+	<script src="/js/bootstrap.bundle.min.js"></script>
+
+<script src="/js/ui-helpers.js"></script>
+	<script src="/js/boilerplate.js"></script>
+<script src="/js/admin.js"></script>
+<style>
+	/* Vertically center each cell's control against the (taller)
+	   label+description cell so the toggle, number inputs and dropdown line up. */
+	#tweakablesTable td { vertical-align: middle; }
+	#tweakablesTable input[type="number"],
+	#tweakablesTable select { width: 9rem; }
+
+	/* Boolean toggle: slider switch matching the dark-mode toggle, but with its
+	   on/off state driven by aria-checked rather than the global theme class. */
+	.tweak-switch {
+		display: inline-flex; align-items: center; gap: 0.5em;
+		padding: 0; background: transparent; border: none; color: inherit;
+		cursor: pointer; font-family: inherit; font-size: 0.85rem; line-height: 1;
+		vertical-align: middle;
+	}
+	.tweak-switch:focus { outline: none; }
+	.tweak-switch:focus-visible .tweak-switch-track { box-shadow: 0 0 0 2px rgba(122, 184, 255, 0.5); }
+	.tweak-switch-track {
+		position: relative; display: inline-block; width: 34px; height: 18px;
+		border-radius: 999px; background: #c4c8cf; transition: background-color 0.2s; flex: 0 0 auto;
+	}
+	.tweak-switch-thumb {
+		position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+		border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+		transition: left 0.2s, background-color 0.2s;
+	}
+	.tweak-switch-label { font-weight: 500; white-space: nowrap; }
+	.tweak-switch[aria-checked="true"] .tweak-switch-track { background: #4a7eb5; }
+	.tweak-switch[aria-checked="true"] .tweak-switch-thumb { left: 18px; }
+</style>
+</head>
+<body>
+
+<div class="text">
+	<h1>Admin</h1>
+
+	<div class="alert alert-warning" role="alert" style="margin-top: 1em;">
+		<strong>Changes here are live but ephemeral.</strong>
+		They take effect immediately, but reset to the deployed configuration on
+		restart. To make a change permanent, set the listed environment variable
+		in the deployment. Each change is broadcast to the admin Slack channel.
+	</div>
+
+	<div id="adminMessage" style="margin-bottom: 1em;"></div>
+
+	<h2 style="margin-top: 1em;">Tweakables</h2>
+	<table class="table" id="tweakablesTable">
+		<thead>
+			<tr>
+				<th>Setting</th>
+				<th>Value</th>
+				<th>Deployed</th>
+				<th>Persist with</th>
+				<th></th>
+			</tr>
+		</thead>
+		<tbody id="tweakablesBody"></tbody>
+	</table>
+
+	<h2 style="margin-top: 2em;">Recent stomp backout-restore decisions</h2>
+	<p>The most recent auto-restore outcomes. Use this to judge whether the
+	backout-restore logic is behaving before deciding to pull its kill switch.
+	This list is in-memory and resets on restart.</p>
+	<table class="table" id="backoutLogTable">
+		<thead>
+			<tr>
+				<th>Time</th>
+				<th>Target</th>
+				<th>Source CL</th>
+				<th>New CL</th>
+				<th>Outcome</th>
+				<th>Files</th>
+				<th>Detail</th>
+			</tr>
+		</thead>
+		<tbody id="backoutLogBody"></tbody>
+	</table>
+
+	<h2 style="margin-top: 2em;">Recent swallowed integration collisions</h2>
+	<p>'Already integrated in pending changelist' collisions that RoboMerge swallowed:
+	it reclaimed the stranded changelist and let the merge retry, instead of raising a
+	false "Integration error" block and paging people. Watch this after a deploy --
+	repeated entries for the same edge mean a stranded changelist keeps being created
+	and warrant investigation. In-memory; resets on restart.</p>
+	<table class="table" id="collisionLogTable">
+		<thead>
+			<tr>
+				<th>Time</th>
+				<th>Edge</th>
+				<th>Source CL</th>
+				<th>Colliding CL</th>
+				<th>Files</th>
+				<th>Outcome</th>
+				<th>Detail</th>
+			</tr>
+		</thead>
+		<tbody id="collisionLogBody"></tbody>
+	</table>
+
+	<button id="returnbutton" class="btn btn-lg btn-block btn-info" style="margin-top: 2em;" onclick="window.location.href='/'">Return to RoboMerge homepage</button>
+</div>
+
+</body>
+</html>

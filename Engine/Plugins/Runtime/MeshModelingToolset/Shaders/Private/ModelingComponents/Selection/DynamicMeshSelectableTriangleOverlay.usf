@@ -1,0 +1,72 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "DynamicMeshSelectableOverlayCommon.ush"
+
+uint bSelectableFaceIndexIsTriangleIndex;
+float FrontFaceSign;
+uint bShowBackFaces;
+
+Buffer<uint> SelectableFacePerTriangle;
+
+static const float TriangleOpacity = 0.1f;
+
+struct FTriangleOverlayVertexShaderInput
+{
+	uint TriangleCornerVertexIndex : SV_VertexID;
+	float3 TriangleCornerPosition : ATTRIBUTE0;
+};
+
+struct FTriangleOverlayInterpolants
+{
+	float4 Position : SV_POSITION;
+	nointerpolation uint TriangleIndex : TEXCOORD0;
+};
+
+void TriangleOverlayVS(FTriangleOverlayVertexShaderInput In, out FTriangleOverlayInterpolants Out)
+{
+	Out = (FTriangleOverlayInterpolants)0;
+	Out.TriangleIndex = In.TriangleCornerVertexIndex / 3u;
+	Out.Position = mul(float4(In.TriangleCornerPosition, 1.0f), LocalToClip);
+}
+
+void TriangleOverlayPS(FTriangleOverlayInterpolants In, in bool bInIsFrontFace : SV_IsFrontFace, out float4 OutColor : SV_Target0)
+{
+	const bool bFrontFacing = FrontFaceSign >= 0.0f ? bInIsFrontFace : !bInIsFrontFace;
+	if (bShowBackFaces == 0u && !bFrontFacing)
+	{
+		discard;
+	}
+
+	const uint SelectableIndex = bSelectableFaceIndexIsTriangleIndex != 0u
+		? In.TriangleIndex
+		: SelectableFacePerTriangle[In.TriangleIndex];
+	const bool bSelected = IsBitSet(SelectionMask, SelectableIndex);
+	const bool bHovered = IsBitSet(HoverMask, SelectableIndex);
+
+#if OVERLAY_XRAY
+	// Discard rather than write transparent, otherwise unselected faces write overlay depth and hide selected faces behind them
+	if (!bSelected && !bHovered)
+	{
+		discard;
+	}
+
+	const float4 OverlayColor = GetOverlayColor(bSelected, bHovered, UnselectedColor);
+	const bool bOccluded = IsBehindTargetSurface(In.Position.z, In.Position.xy);
+	OutColor = PremultiplyOverlayColor(bOccluded ? DimOccludedOverlayColor(OverlayColor) : OverlayColor, TriangleOpacity);
+#else
+	if (!bSelected && !bHovered)
+	{
+		OutColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		return;
+	}
+
+	if (IsOccludedByScene(In.Position.z, int2(In.Position.xy)))
+	{
+		discard;
+	}
+
+	OutColor = PremultiplyOverlayColor(GetOverlayColor(bSelected, bHovered, UnselectedColor), TriangleOpacity);
+#endif
+}

@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ROBOMERGE - Logs</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+
+<script src="/js/dark-mode.js"></script>
+<script src="/js/jquery-3.4.1.min.js"></script>
+<script src="/js/save-log.js"></script>
+<script src="/js/logs.js"></script>
+<style>
+	html, body { height: 100%; }
+	body { margin: 0; padding: 0; display: flex; flex-direction: column; font-family: sans-serif; }
+	.api-header { display: flex; align-items: center; padding: 0.5em 1em; border-bottom: 1px solid var(--rm-table-border, #ddd); }
+	.api-header img { height: 2em; margin-right: 0.75em; }
+	.api-header h1 { margin: 0; font-size: 1rem; font-weight: 600; opacity: 0.8; }
+	#logControls { display: flex; flex-wrap: wrap; gap: 0.5em 1.25em; align-items: flex-end; padding: 0.5em 1em 0 1em; }
+	#logControls label { display: block; margin: 0 0 0.1em 0; font-size: 0.8rem; opacity: 0.8; }
+	#logControls select { min-width: 11rem; }
+	#logControls .form-check { padding-bottom: 0.3em; }
+	.level-menu { position: relative; min-width: 11rem; }
+	.level-menu summary { position: relative; display: block; padding-right: 1.8em; cursor: pointer; user-select: none; list-style: none; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+	.level-menu summary::-webkit-details-marker { display: none; }
+	.level-menu summary::after { content: ""; position: absolute; right: 0.75em; top: 50%; width: 0.4em; height: 0.4em; margin-top: -0.35em; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+	.level-menu[open] summary::after { margin-top: -0.1em; transform: rotate(225deg); }
+	.level-list { position: absolute; z-index: 20; top: 100%; left: 0; min-width: 100%; margin-top: 2px; padding: 0.4em 0.7em; white-space: nowrap;
+		border: 1px solid var(--rm-table-border, #ccc); border-radius: 4px; background: var(--rm-card-bg, #fff); box-shadow: 0 2px 6px rgba(0,0,0,0.2); }
+	.level-shortcuts { display: flex; gap: 0.9em; padding-bottom: 0.3em; margin-bottom: 0.3em; border-bottom: 1px solid var(--rm-table-border, #ddd); font-size: 0.8rem; }
+	#logControls .level-chip { display: flex; align-items: center; gap: 0.3em; margin: 0; padding: 0.1em 0; font-size: 0.85rem; opacity: 1; cursor: pointer; }
+	#logMessage { padding: 0 1em; }
+	#logMessage .alert { margin: 0.5em 0 0 0; }
+	#logPane {
+		flex: 1 1 auto; min-height: 8em; overflow: auto; margin: 0.5em 1em 1em 1em; padding: 0.5em;
+		border: 1px solid var(--rm-table-border, #ddd); border-radius: 4px;
+		background: var(--rm-card-bg, #fafafa);
+		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8rem;
+	}
+	.log-line { white-space: pre-wrap; word-break: break-word; }
+	.log-time { opacity: 0.6; }
+	.log-context { opacity: 0.75; }
+	.log-level-error { color: #c0392b; }
+	.log-level-warn { color: #b9770e; }
+	.log-level-troubleshoot, .log-level-verbose, .log-level-debug, .log-level-silly { opacity: 0.7; }
+	.log-notice { font-style: italic; opacity: 0.7; }
+	html.dark .log-level-error { color: #ff8a80; }
+	html.dark .log-level-warn { color: #ffcc80; }
+</style>
+</head>
+<body>
+
+<div class="api-header">
+	<a href="/"><img id="logoimg" src="/img/logo.png" alt="Robomerge"></a>
+	<h1>Logs</h1>
+</div>
+
+<div id="logMessage"></div>
+
+<div id="logControls">
+	<div>
+		<label for="logSource">Bot</label>
+		<select id="logSource" class="form-control form-control-sm"></select>
+	</div>
+	<div>
+		<label for="logNode">Node</label>
+		<select id="logNode" class="form-control form-control-sm"></select>
+	</div>
+	<div>
+		<label for="logEdge">Edge</label>
+		<select id="logEdge" class="form-control form-control-sm"></select>
+	</div>
+	<div>
+		<label>Log level</label>
+		<details id="logLevelMenu" class="level-menu">
+			<summary id="logLevelSummary" class="form-control form-control-sm"></summary>
+			<div id="logLevels" class="level-list"></div>
+		</details>
+	</div>
+	<div class="form-check">
+		<input type="checkbox" class="form-check-input" id="logFollow" checked>
+		<label class="form-check-label" for="logFollow" style="display: inline;">Auto-scroll</label>
+	</div>
+	<div>
+		<button type="button" id="logSave" class="btn btn-sm btn-outline-secondary" title="Save the lines shown below to a file">Save</button>
+	</div>
+</div>
+
+<div id="logPane" role="log" aria-live="off"></div>
+
+</body>
+</html>

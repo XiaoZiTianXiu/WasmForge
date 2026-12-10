@@ -1,0 +1,25 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+#include "AssetDefinitionDefault.h"
+#include "Particles/ParticleSystem.h"
+#include "AssetDefinition_ParticleSystem.generated.h"
+
+UCLASS()
+class UAssetDefinition_ParticleSystem : public UAssetDefinitionDefault
+{
+	GENERATED_BODY()
+public:
+	// UAssetDefinition Begin
+	virtual FText GetAssetDisplayName() const override { return NSLOCTEXT("AssetDefinition", "AssetDefinition_ParticleSystem", "Cascade Particle System (Deprecated)"); }
+	virtual FLinearColor GetAssetColor() const override { return FColor(255,255,255); }
+	virtual TSoftClassPtr<UObject> GetAssetClass() const override { return UParticleSystem::StaticClass(); }
+	virtual TConstArrayView<FAssetCategoryPath> GetAssetCategories() const override
+	{
+		static const auto Categories = { FAssetCategoryPath(EAssetCategoryPaths::FX, NSLOCTEXT("AssetDefinition", "AssetDefinition_ParticleSystemSubMenu", "Deprecated"), ECategoryMenuType::Section) };
+		return Categories;
+	}
+	virtual EAssetCommandResult OpenAssets(const FAssetOpenArgs& OpenArgs) const override;
+	// UAssetDefinition End
+};

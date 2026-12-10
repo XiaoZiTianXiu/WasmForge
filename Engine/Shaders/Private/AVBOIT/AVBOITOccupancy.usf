@@ -1,0 +1,259 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*
+	GPU occupancy voxelization for the AVBOIT adaptive depth warp
+	(r.AVBOIT.GPUOccupancy; the CPU path in AVBOIT.cpp is the A/B reference).
+
+	Two passes, run before the extinction splat:
+
+	1. OccupancyMarkCS: one thread per visible translucent primitive walks the
+	   primitive's GPUScene instances and marks the virtual slice range covered
+	   by each instance's bounds (per-instance bounds are tighter than the
+	   CPU path's primitive-level bounds for instanced content).
+
+	2. WarpBuildCS: a single group performs the paper's adaptive halving on the
+	   occupancy bits (conservative pairwise OR fold), then prefix-sums the
+	   final level into the depth warp LUT. The depth curve stays parametrized
+	   at the finest virtual resolution; the chosen halving shift is encoded
+	   per LUT entry (see AVBOIT_WARP_SHIFT_OFFSET in AVBOITCommon.ush) so no
+	   CPU readback is needed.
+*/
+
+#include "../Common.ush"
+#include "../SceneData.ush"
+
+#define AVBOIT_PARAMETERS_LOOSE 1
+#include "AVBOITCommon.ush"
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Finest virtual slice resolution: a multiple of 32, at most 65536 (see WarpBuildCS).
+uint VirtualSliceCount;
+
+#ifdef OccupancyMarkCS
+
+Buffer<uint> PrimitiveIDs;
+RWBuffer<uint> RWOccupancyBits;
+float4 DepthCurve;
+uint NumPrimitives;
+float NearPlane;
+float FarPlane;
+float3 TranslatedWorldCameraOrigin;
+float3 ViewForward;
+float3 PreViewTranslation;
+
+[numthreads(64, 1, 1)]
+void OccupancyMarkCS(uint DispatchThreadId : SV_DispatchThreadID)
+{
+	if (DispatchThreadId >= NumPrimitives)
+	{
+		return;
+	}
+
+	const uint PrimitiveId = PrimitiveIDs[DispatchThreadId];
+	const FPrimitiveSceneData PrimitiveData = GetPrimitiveData(PrimitiveId);
+
+	// One iteration with the primitive-level bounding sphere when the primitive
+	// has no GPUScene instances (matches the CPU path's conservatism there).
+	const uint InstanceCount = max(uint(PrimitiveData.NumInstanceSceneDataEntries), 1u);
+
+	for (uint InstanceIt = 0; InstanceIt < InstanceCount; ++InstanceIt)
+	{
+		float CenterZ = 0.0f;
+		float Radius = 0.0f;
+
+		if (PrimitiveData.NumInstanceSceneDataEntries > 0)
+		{
+			const FInstanceSceneData InstanceData = GetInstanceSceneData(PrimitiveData.InstanceSceneDataOffset + InstanceIt);
+			if (InstanceData.PrimitiveId != PrimitiveId)
+			{
+				continue;
+			}
+
+			// Conservative sphere around the instance's world-space OBB. Absolute
+			// world floats lose precision very far from the origin, which is fine
+			// for slice-granular occupancy.
+			const float4x4 LocalToWorld = DFHackToFloat(InstanceData.LocalToWorld);
+			const float3 CenterTranslatedWorld = mul(float4(InstanceData.LocalBoundsCenter, 1.0f), LocalToWorld).xyz + PreViewTranslation;
+			const float3 ExtentX = LocalToWorld[0].xyz * InstanceData.LocalBoundsExtent.x;
+			const float3 ExtentY = LocalToWorld[1].xyz * InstanceData.LocalBoundsExtent.y;
+			const float3 ExtentZ = LocalToWorld[2].xyz * InstanceData.LocalBoundsExtent.z;
+			Radius = length(abs(ExtentX) + abs(ExtentY) + abs(ExtentZ));
+			CenterZ = dot(CenterTranslatedWorld - TranslatedWorldCameraOrigin, ViewForward);
+		}
+		else
+		{
+			const float3 CenterTranslatedWorld = DFHackToFloat(PrimitiveData.ObjectWorldPosition) + PreViewTranslation;
+			Radius = PrimitiveData.ObjectRadius;
+			CenterZ = dot(CenterTranslatedWorld - TranslatedWorldCameraOrigin, ViewForward);
+		}
+
+		const float MinZ = max(CenterZ - Radius, NearPlane);
+		const float MaxZ = min(CenterZ + Radius, FarPlane);
+		if (MaxZ <= NearPlane || MinZ > FarPlane)
+		{
+			continue;
+		}
+
+		// One slice of padding on each side keeps the linear splat straddle and
+		// boundary filtering inside occupied slices (matches the CPU path).
+		const uint FirstSlice = uint(max(int(AVBOITVirtualSliceFromDepth(MinZ, DepthCurve, VirtualSliceCount)) - 1, 0));
+		const uint LastSlice = min(uint(AVBOITVirtualSliceFromDepth(MaxZ, DepthCurve, VirtualSliceCount)) + 1, VirtualSliceCount - 1);
+
+		const uint FirstWord = FirstSlice >> 5;
+		const uint LastWord = LastSlice >> 5;
+		for (uint Word = FirstWord; Word <= LastWord; ++Word)
+		{
+			const uint LowBit = (Word == FirstWord) ? (FirstSlice & 31u) : 0u;
+			const uint HighBit = (Word == LastWord) ? (LastSlice & 31u) : 31u;
+			const uint Mask = (HighBit == 31u ? 0xFFFFFFFFu : ((1u << (HighBit + 1u)) - 1u)) & ~((1u << LowBit) - 1u);
+			InterlockedOr(RWOccupancyBits[Word], Mask);
+		}
+	}
+}
+
+#endif // OccupancyMarkCS
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+
+#ifdef WarpBuildCS
+
+Buffer<uint> OccupancyBits;
+RWBuffer<uint> RWDepthWarpLUT;
+RWBuffer<uint> RWPhysicalToVirtual;
+RWBuffer<uint> RWOccupancyStats;
+uint PhysicalSliceCount;
+uint bAdaptive;
+
+#define WARP_BUILD_THREADS 1024
+#define AVBOIT_MAX_VIRTUAL_SLICES 65536
+#define MAX_OCCUPANCY_WORDS (AVBOIT_MAX_VIRTUAL_SLICES / 32)
+
+groupshared uint GS_Bits[2][MAX_OCCUPANCY_WORDS];
+groupshared uint GS_WordPrefix[MAX_OCCUPANCY_WORDS];
+groupshared uint GS_Total;
+
+// OR adjacent bit pairs and compact the results into the low 16 bits.
+uint FoldWordPairsOr(uint X)
+{
+	X = (X | (X >> 1)) & 0x55555555u;
+	X = (X | (X >> 1)) & 0x33333333u;
+	X = (X | (X >> 2)) & 0x0F0F0F0Fu;
+	X = (X | (X >> 4)) & 0x00FF00FFu;
+	X = (X | (X >> 8)) & 0x0000FFFFu;
+	return X;
+}
+
+[numthreads(WARP_BUILD_THREADS, 1, 1)]
+void WarpBuildCS(uint GroupThreadId : SV_GroupIndex)
+{
+	const uint FinestCount = VirtualSliceCount;
+	uint WordCount = FinestCount >> 5;
+	uint Src = 0;
+	uint Shift = 0;
+
+	for (uint LoadIt = GroupThreadId; LoadIt < MAX_OCCUPANCY_WORDS; LoadIt += WARP_BUILD_THREADS)
+	{
+		GS_Bits[0][LoadIt] = (LoadIt < WordCount) ? OccupancyBits[LoadIt] : 0u;
+	}
+
+	// The paper's re-parametrization loop: count occupied slices; while over the
+	// physical budget, conservatively fold adjacent slices (coverage is not
+	// regenerated, just rewritten at half resolution) and count again.
+	LOOP
+	for (;;)
+	{
+		if (GroupThreadId == 0)
+		{
+			GS_Total = 0;
+		}
+		GroupMemoryBarrierWithGroupSync();
+
+		uint LocalCount = 0;
+		for (uint CountIt = GroupThreadId; CountIt < WordCount; CountIt += WARP_BUILD_THREADS)
+		{
+			LocalCount += countbits(GS_Bits[Src][CountIt]);
+		}
+		if (LocalCount > 0)
+		{
+			InterlockedAdd(GS_Total, LocalCount);
+		}
+		GroupMemoryBarrierWithGroupSync();
+
+		const uint LevelSliceCount = FinestCount >> Shift;
+		if (bAdaptive == 0 || GS_Total <= PhysicalSliceCount || LevelSliceCount <= PhysicalSliceCount)
+		{
+			break;
+		}
+
+		// Round up so an odd trailing word is still folded into the output; rounding down would silently
+		// drop the farthest occupancy word (the far end of the depth range).
+		const uint NewWordCount = max((WordCount + 1u) >> 1, 1u);
+		for (uint FoldIt = GroupThreadId; FoldIt < NewWordCount; FoldIt += WARP_BUILD_THREADS)
+		{
+			const uint Lo = GS_Bits[Src][FoldIt * 2];
+			const uint Hi = (FoldIt * 2 + 1 < WordCount) ? GS_Bits[Src][FoldIt * 2 + 1] : 0u;
+			GS_Bits[1 - Src][FoldIt] = FoldWordPairsOr(Lo) | (FoldWordPairsOr(Hi) << 16);
+		}
+		GroupMemoryBarrierWithGroupSync();
+
+		Src = 1 - Src;
+		WordCount = NewWordCount;
+		++Shift;
+	}
+
+	// Word-granular exclusive prefix sum of the final level. WordCount is at
+	// most 2048 and this runs once, so a serial scan on one lane is fine.
+	if (GroupThreadId == 0)
+	{
+		uint Running = 0;
+		for (uint ScanIt = 0; ScanIt < WordCount; ++ScanIt)
+		{
+			GS_WordPrefix[ScanIt] = Running;
+			Running += countbits(GS_Bits[Src][ScanIt]);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// Emit the warp LUT at the finest resolution with the shift baked into each
+	// entry, plus the physical -> virtual inverse for depth reconstruction.
+	const uint GroupMask = (1u << Shift) - 1u;
+	for (uint V = GroupThreadId; V < FinestCount; V += WARP_BUILD_THREADS)
+	{
+		const uint LevelSlice = V >> Shift;
+		const uint Word = LevelSlice >> 5;
+		const uint Bit = LevelSlice & 31u;
+		const uint WordBits = GS_Bits[Src][Word];
+		const bool bOccupied = (WordBits & (1u << Bit)) != 0u;
+		const uint ExclusivePrefix = GS_WordPrefix[Word] + countbits(WordBits & ((1u << Bit) - 1u));
+
+		uint Entry;
+		if (bOccupied)
+		{
+			// Overflowing slices alias the last physical slice (only possible
+			// when the halving loop bottomed out at the physical resolution).
+			const uint PhysicalIndex = min(ExclusivePrefix, PhysicalSliceCount - 1u);
+			Entry = PhysicalIndex | AVBOIT_WARP_OCCUPIED_BIT | (Shift << AVBOIT_WARP_SHIFT_OFFSET);
+			if ((V & GroupMask) == 0u)
+			{
+				RWPhysicalToVirtual[PhysicalIndex] = V;
+			}
+		}
+		else
+		{
+			Entry = min(ExclusivePrefix, PhysicalSliceCount) | (Shift << AVBOIT_WARP_SHIFT_OFFSET);
+		}
+		RWDepthWarpLUT[V] = Entry;
+	}
+
+	if (GroupThreadId == 0)
+	{
+		RWOccupancyStats[0] = GS_Total;						// occupied slices at the final level
+		RWOccupancyStats[1] = min(GS_Total, PhysicalSliceCount);
+		RWOccupancyStats[2] = Shift + 1u;					// iterations (matches the CPU loop count)
+		RWOccupancyStats[3] = FinestCount >> Shift;			// effective virtual slice count
+	}
+}
+
+#endif // WarpBuildCS

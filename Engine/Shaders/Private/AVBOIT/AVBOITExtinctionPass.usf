@@ -1,0 +1,106 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*
+	Low resolution extinction splat for AVBOIT.
+
+	Renders translucent draws at the froxel grid resolution. The pixel shader evaluates the 
+	material's transmittance (scalar opacity, or a per-channel multiplier for modulate / thin translucent) 
+	and accumulates extinction into the froxel volume with InterlockedAdd:
+
+	- Scalar: 8-bit fixed point, 4 slices packed per uint32. The linear splat across two adjacent slices 
+	  merges into a single atomic when both slices share a word.
+	- RGB: 10|10|10 packed 8-bit values, one uint32 per slice, two atomics for the linear splat.
+
+	A word that saturates records its slice via InterlockedMin into the overflow texture; integration 
+	clamps transmittance to zero from there on, which makes carry-over corruption behind that point irrelevant
+	[Drobot 2025: "overflow min depth"].
+*/
+
+#include "../Common.ush"
+
+// Material pass reroutes (see FAVBOITExtinctionPassUniformParameters).
+#define SceneTexturesStruct AVBOITExtinctionPass.SceneTextures
+#define AVBOIT_PARAMETERS AVBOITExtinctionPass.AVBOIT
+
+#include "AVBOITCommon.ush"
+
+#include "/Engine/Generated/Material.ush"
+#include "/Engine/Generated/VertexFactory.ush"
+
+// Shared transmittance derivation + froxel atomic splat (identical to the Nanite SW raster extinction path).
+#include "AVBOITExtinctionSplat.ush"
+
+struct FAVBOITExtinctionVSToPS
+{
+	FVertexFactoryInterpolantsVSToPS FactoryInterpolants;
+	INVARIANT_OUTPUT float4 Position : SV_POSITION;
+};
+
+#ifdef MainVS
+
+void MainVS(
+	FVertexFactoryInput Input,
+	out FAVBOITExtinctionVSToPS Output)
+{
+	ResolvedView = ResolveView();
+
+	FVertexFactoryIntermediates VFIntermediates = GetVertexFactoryIntermediates(Input);
+	float4 WorldPosition = VertexFactoryGetWorldPosition(Input, VFIntermediates);
+
+	float3x3 TangentToLocal = VertexFactoryGetTangentToLocal(Input, VFIntermediates);
+	FMaterialVertexParameters VertexParameters = GetMaterialVertexParameters(Input, VFIntermediates, WorldPosition.xyz, TangentToLocal);
+
+	ISOLATE
+	{
+		WorldPosition.xyz += GetMaterialWorldPositionOffset(VertexParameters);
+		ApplyMaterialFirstPersonTransform(VertexParameters, WorldPosition.xyz);
+		float4 RasterizedWorldPosition = VertexFactoryGetRasterizedWorldPosition(Input, VFIntermediates, WorldPosition);
+		Output.Position = INVARIANT(mul(RasterizedWorldPosition, ResolvedView.TranslatedWorldToClip));
+	}
+
+	Output.FactoryInterpolants = VertexFactoryGetInterpolantsVSToPS(Input, VFIntermediates, VertexParameters);
+}
+
+#endif // MainVS
+
+#ifdef MainPS
+
+EARLYDEPTHSTENCIL
+void MainPS(
+	FVertexFactoryInterpolantsVSToPS Interpolants,
+	in INPUT_POSITION_QUALIFIERS float4 SvPosition : SV_Position
+#if AVBOIT_SPLAT_COVERAGE
+	, in uint SvCoverage : SV_Coverage
+#endif
+	OPTIONAL_IsFrontFace)
+{
+	ResolvedView = ResolveView();
+	FMaterialPixelParameters MaterialParameters = GetMaterialPixelParameters(Interpolants, SvPosition);
+
+	FPixelMaterialInputs PixelMaterialInputs;
+	{
+		float4 ScreenPosition = SvPositionToResolvedScreenPosition(SvPosition);
+		float3 TranslatedWorldPosition = SvPositionToResolvedTranslatedWorld(SvPosition);
+		CalcMaterialParametersEx(MaterialParameters, PixelMaterialInputs, SvPosition, ScreenPosition, bIsFrontFace, TranslatedWorldPosition, TranslatedWorldPosition);
+	}
+
+	GetMaterialCoverageAndClipping(MaterialParameters, PixelMaterialInputs);
+
+	// SvPosition.w is the view-space depth of the pixel (perspective); SvPosition.xy is the grid coordinate
+	// (viewport is the froxel grid). The Nanite SW raster path feeds the same inputs to the same splat.
+#if AVBOIT_SPLAT_COVERAGE
+	// Fraction of the MSAA splat target's samples the triangle covers.
+	float Coverage = float(countbits(SvCoverage & ((1u << AVBOIT_SPLAT_MSAA_SAMPLES) - 1u))) / float(AVBOIT_SPLAT_MSAA_SAMPLES);
+	if (!(AVBOITFlags & AVBOIT_FLAG_SPLAT_COVERAGE))
+	{
+		// r.AVBOIT.SplatCoverage 0: binary, approximating the center sample test.
+		Coverage = Coverage >= 0.5f ? 1.0f : 0.0f;
+	}
+	AVBOITSplatMaterialExtinction(MaterialParameters, PixelMaterialInputs, uint2(SvPosition.xy), SvPosition.w, Coverage);
+#else
+	AVBOITSplatMaterialExtinction(MaterialParameters, PixelMaterialInputs, uint2(SvPosition.xy), SvPosition.w);
+#endif
+}
+
+#endif // MainPS

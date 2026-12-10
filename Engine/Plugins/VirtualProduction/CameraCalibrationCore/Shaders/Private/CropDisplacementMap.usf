@@ -1,0 +1,21 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	CropDisplacementMap.usf
+=============================================================================*/
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float2> InDistortionMapWithOverscan;
+RWTexture2D<float2> OutDistortionMap;
+
+// 2D offset from the top left of the overscan displacement map
+int2 OverscanOffset;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint2 OverscanIndex = DispatchThreadId.xy + OverscanOffset;
+	OutDistortionMap[DispatchThreadId.xy] = InDistortionMapWithOverscan[OverscanIndex];
+}

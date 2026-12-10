@@ -1,0 +1,32 @@
+{
+ "about": "selftest fixtures: stoptest (no exit switch, ended by the harness 3 s after READY); timeouttest (no stop rule, a 20 s timeout); refusetest (run_page.py refuses the run)",
+ "fixtures": {
+  "stoptest": {
+   "about": "no exit switch; stopped 3 s after READY",
+   "args": "-log {frame_log} {marker_log}",
+   "stop_after_ready": 3,
+   "timeout": 60,
+   "expect": {
+    "ready": true
+   },
+   "frames": false
+  },
+  "refusetest": {
+   "about": "run_page.py refuses the run (an option it does not take): webrun exits 2 with its message, no result.json",
+   "args": "-log",
+   "page": ["--selftest-refuse"],
+   "timeout": 20,
+   "frames": false
+  },
+  "timeouttest": {
+   "about": "no exit switch and no stop rule: the run times out (124)",
+   "args": "-log",
+   "stop_after_ready": 0,
+   "timeout": 20,
+   "expect": {
+    "ready": true
+   },
+   "frames": false
+  }
+ }
+}

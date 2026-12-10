@@ -1,0 +1,10 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "",
+	"Category": "",
+	"Description": "Standalone host for the Unreal Canvas panel.",
+	"TargetPlatforms": [
+		"Windows"
+	],
+	"DisableEnginePluginsByDefault": true
+}

@@ -1,0 +1,45 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "PlayerCore.h"
+#include "Player/PlaybackTimeline.h"
+#include "Player/PlaylistReader.h"
+#include "Player/PlayerSessionServices.h"
+#include "PlaylistReaderDASH_Internal.h"
+#include "ElectraHTTPStream.h"
+#include "StreamTypes.h"
+#include "ErrorDetail.h"
+
+
+namespace Electra
+{
+
+class IManifestBuilderDASH
+{
+public:
+	static IManifestBuilderDASH* Create(IPlayerSessionServices* PlayerSessionServices);
+
+	virtual ~IManifestBuilderDASH() = default;
+
+	/**
+	 * Builds a new internal manifest from a DASH MPD
+	 *
+	 * @param OutMPD
+	 * @param InOutMPDXML
+	 * @param EffectiveURL
+	 * @param ETag
+	 * @param InResponseHeaders
+	 *
+	 * @return
+	 */
+	virtual FErrorDetail BuildFromMPD(TSharedPtrTS<FManifestDASHInternal>& OutMPD, TCHAR* InOutMPDXML, const FString& EffectiveURL, const FString& ETag, const TArray<FElectraHTTPStreamHeader>& InResponseHeaders) = 0;
+};
+
+
+} // namespace Electra
+
+
+
+

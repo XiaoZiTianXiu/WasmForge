@@ -1,0 +1,37 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "AvaDefs.h"
+#include "Delegates/Delegate.h"
+#include "Templates/SharedPointer.h"
+
+class IToolkitHost;
+
+class FAvaLevelColorPicker
+{
+public:
+	FAvaLevelColorPicker();
+	~FAvaLevelColorPicker();
+
+	void SetToolkitHost(const TSharedRef<IToolkitHost>& InToolkitHost);
+
+	void OnColorSelected(const FAvaColorChangeData& InNewColorData);
+
+	const FAvaColorChangeData& GetLastColorData() const
+	{
+		return LastColorData;
+	}
+
+private:
+	void ApplyColorToSelections(const FAvaColorChangeData& InNewColorData);
+
+	void UpdateFromSelection(UObject* InSelection);
+
+	TWeakPtr<IToolkitHost> ToolkitHostWeak;
+
+	FAvaColorChangeData LastColorData;
+
+	FDelegateHandle OnSelectionChangedHandle;
+};

@@ -1,0 +1,29 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+
+Texture2D InputTexture;
+SamplerState InputSampler;
+
+
+// Pixel shader for Linear-PQ conversion
+float4 LinearToPQ_PS(float2 uv : TEXCOORD) : SV_Target
+{
+	float4 colorLinear = InputTexture.Sample(InputSampler, uv);
+	float3 colorPQ = LinearToST2084(colorLinear.rgb);
+	colorPQ = saturate(colorPQ);
+
+	return float4(colorPQ, colorLinear.a);
+}
+
+
+// Pixel shader for PQ-Linear conversion
+float4 PQToLinear_PS(float2 uv : TEXCOORD) : SV_Target
+{
+	float4 colorPQ = InputTexture.Sample(InputSampler, uv);
+	float3 colorLinear = ST2084ToLinear(colorPQ.rgb);
+
+	return float4(colorLinear, colorPQ.a);
+}

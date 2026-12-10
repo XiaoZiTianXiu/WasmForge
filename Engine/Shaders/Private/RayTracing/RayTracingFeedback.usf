@@ -1,0 +1,90 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================================
+	RayTracingFeedback.usf: Process ray tracing geometry feedback
+===============================================================================================*/
+
+#include "../Common.ush"
+#include "../ComputeShaderUtils.ush"
+#include "/Engine/Shared/RayTracingDebugTypes.h"
+
+#ifndef THREADGROUP_SIZE
+#error "THREADGROUP_SIZE must be defined."
+#endif
+
+#ifdef RayTracingUpdateGeometryHitCountCS
+
+StructuredBuffer<uint> InstanceHitCountBuffer;
+StructuredBuffer<FRayTracingInstanceExtraData> InstanceExtraDataBuffer;
+StructuredBuffer<uint> AccelerationStructureIndexBuffer;
+StructuredBuffer<uint> InstanceGeometryHandleBuffer;
+
+RWStructuredBuffer<uint> RWGeometryHitCountBuffer;
+RWStructuredBuffer<uint> RWGeometryHandleBuffer;
+
+uint NumInstances;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void RayTracingUpdateGeometryHitCountCS(uint3 GroupId : SV_GroupID, int GroupThreadIndex : SV_GroupIndex)
+{
+	const uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE);
+
+	if (Index < NumInstances)
+	{
+		const uint SceneInstanceIndex = InstanceExtraDataBuffer[Index].SceneInstanceIndex;
+
+		if (SceneInstanceIndex == 0xFFFFFFFFu)
+		{
+			// skip culled instance
+			return;
+		}
+
+		const uint InstanceHitCount = InstanceHitCountBuffer[Index];
+
+		const uint GeometryIndex = AccelerationStructureIndexBuffer[SceneInstanceIndex];
+
+		if (GeometryIndex == 0xFFFFFFFFu)
+		{
+			// Nanite ray tracing instances resolve their geometry on the GPU and have no entry here
+			// TODO: Support this
+			return;
+		}
+
+		InterlockedAdd(RWGeometryHitCountBuffer[GeometryIndex], InstanceHitCount);
+		// TODO: look into improving this
+		RWGeometryHandleBuffer[GeometryIndex] = InstanceGeometryHandleBuffer[SceneInstanceIndex];
+	}
+}
+
+#endif // RayTracingUpdateGeometryHitCountCS
+
+#ifdef RayTracingProcessFeedbackCS
+
+StructuredBuffer<uint> GeometryHitCountBuffer;
+StructuredBuffer<uint> GeometryHandleBuffer;
+
+RWStructuredBuffer<uint> RWVisibleGeometryHandleBuffer;
+RWStructuredBuffer<uint> RWVisibleGeometryHandleAllocator;
+
+uint NumGeometries;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void RayTracingProcessFeedbackCS(uint3 GroupId : SV_GroupID, int GroupThreadIndex : SV_GroupIndex)
+{
+	const uint Index = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE);
+
+	if (Index < NumGeometries)
+	{
+		const uint HitCount = GeometryHitCountBuffer[Index];
+
+		if (HitCount > 0)
+		{
+			uint WriteIndex;
+			InterlockedAdd(RWVisibleGeometryHandleAllocator[0], 1, WriteIndex);
+			RWVisibleGeometryHandleBuffer[WriteIndex] = GeometryHandleBuffer[Index];
+		}
+	}
+}
+
+#endif // RayTracingProcessFeedbackCS

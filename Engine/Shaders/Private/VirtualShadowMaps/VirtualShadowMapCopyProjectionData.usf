@@ -1,0 +1,20 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "../Common.ush"
+
+ByteAddressBuffer SrcProjectionData;
+RWStructuredBuffer<uint4> DstProjectionData;
+uint NumFloat4s;
+uint SrcByteOffset;
+
+// Copies a range of VSM projection data entries into a small uniform buffer for faster loads.
+[numthreads(64, 1, 1)]
+void CopyProjectionDataCS(uint ThreadId : SV_DispatchThreadID)
+{
+	if (ThreadId < NumFloat4s)
+	{
+		const uint ByteOffset = SrcByteOffset + ThreadId * 16u;
+		DstProjectionData[ThreadId] = SrcProjectionData.Load4(ByteOffset);
+	}
+}

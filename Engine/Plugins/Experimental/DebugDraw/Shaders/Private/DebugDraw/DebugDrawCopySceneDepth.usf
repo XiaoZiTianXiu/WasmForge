@@ -1,0 +1,32 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// Fullscreen depth-copy pass: samples the scene depth texture and writes to SV_Depth so the
+// FDebugDrawViewExtension can bind a frame-local depth attachment for the WorldDepth passes.
+// Runs once per family render.
+//
+// SourcePixelScale + SourcePixelBias map our destination pixel SV_Position.xy to an integer
+// texel coordinate in the source SceneDepth buffer, accounting for cases where the scene was
+// rasterized into a sub-rect of the SceneDepth texture (TSR / DRS / split-screen). Without this,
+// half the destination pixels sample outside the rasterized region and read clear-far depth,
+// producing wrong occlusion against world geometry. See AddCopySceneDepthPass for the derivation.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/SceneTexturesCommon.ush"
+
+float2 SourcePixelScale;
+float2 SourcePixelBias;
+
+void MainPS(
+	in float4 InPosition : SV_POSITION,
+	out float OutDepth : SV_Depth)
+{
+#if SHADING_PATH_DEFERRED
+	const int2 SourceTexel = int2(InPosition.xy * SourcePixelScale + SourcePixelBias);
+	OutDepth = SceneTexturesStruct.SceneDepthTexture.Load(int3(SourceTexel, 0)).r;
+#else
+	// Forward / mobile: leave depth at far (reverse-Z = 0). WorldDepth primitives will not be
+	// occluded by world geometry; effectively renders as AlwaysOnTop.
+	OutDepth = 0.0;
+#endif
+}

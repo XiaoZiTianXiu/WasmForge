@@ -1,0 +1,1916 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	BCCompressionCommon.ush:
+	Helpers for compute shader BC texture compression
+	
+	todo[vt]: First implementation is keeping it simple. Lots of possible optimizations to do...
+	* Pack float3 colors to uint earlier to reduce vector register pressure?
+	* Calling code can build blocks with one color sample per thread (with layout optimized for coalesce)?
+	* Code here could use wave ops for the block processing?
+=============================================================================*/
+
+#pragma once
+
+#include "GammaCorrectionCommon.ush"
+
+// A bit slower, but higher quality compression (affects BC7 only as of this writing)
+#define LEAST_SQUARES_ENDPOINT_OPTIMIZATION 1
+
+#ifndef BCN_COMPRESS_QUALITY
+#define BCN_COMPRESS_QUALITY 0 // Quality used by the CompressBC*Block wrappers: 0=Low 1=Medium 2=High
+#endif
+
+// Convert RGB linear color to YCoCG, leaving Co/Cg in [-0.5,0.5].
+// This is more convenient in the BC3-YCoCg encoder, otherwise we constantly
+// add or subtract the 128/255.f bias terms.
+float3 RGB2YCoCgUnbiased(float3 RGB)
+{
+	float Y = (RGB.r + 2.f * RGB.g + RGB.b) * 0.25f;
+	float Co = (2.f * RGB.r - 2.f * RGB.b) * 0.25f;
+	float Cg = (-RGB.r + 2.f * RGB.g - RGB.b) * 0.25f;
+	return float3(Y, Co, Cg);
+}
+
+// Convert RGB linear color to YCoCG, all outputs in the usual [0,1].
+float3 RGB2YCoCg(float3 RGB)
+{
+	float Y = (RGB.r + 2.f * RGB.g + RGB.b) * 0.25f;
+	float Co = ((2.f * RGB.r - 2.f * RGB.b) * 0.25f + 128.f / 255.f);
+	float Cg = ((-RGB.r + 2.f * RGB.g - RGB.b) * 0.25f + 128.f / 255.f);
+	return float3(Y, Co, Cg);
+}
+
+// BCn compressors.
+//
+// These come in three quality levels. The higher-quality modes spend around 15%-20%
+// (quality 1) to 30-35% (quality 2) more compute time than quality 0 and improve
+// results further.
+//
+// The approach taken here is pretty standard:
+//
+// - Quality 0 uses PCA to determine the dominant axis and then picks endpoints along
+//   that line. (BC4/BC5 are single-axis, so they just use the min/max here.)
+// - Quality 1 adds a least-squares endpoints-from-indices solve to optimize the
+//   endpoints, with careful endpoint rounding.
+// - Quality 2 adds another index find after this.
+//
+// The functions have more comments on the details.
+
+// ---- Shared between multiple formats
+
+// Endpoint rounding post-linear least squares solve to minimize the LLS residual.
+void BCnEndpointRoundComponent(inout float Ep0, inout float Ep1, in float SumA, in float SumB, in float3 Coeffs, in float Scale)
+{
+	// Quantize endpoint components. Clamp at Scale - 1.f so a +1 step is always valid.
+	Ep0 = min(floor(Ep0), Scale - 1.f);
+	Ep1 = min(floor(Ep1), Scale - 1.f);
+
+	// See below for the LLS setup; projected to a single component, we just solved
+	//
+	//   min ||Ax - b||_2
+	//    x
+	//
+	// and got real numbers as a result. However, we are actually constrained to an integer grid of valid
+	// endpoints. The squared error for a given endpoint pair vector x is
+	//
+	//   E(x) := ||Ax - b||^2
+	//        = dot(Ax - b, Ax - b) = dot(Ax, Ax) - 2 dot(Ax, b) + dot(b, b)
+	//
+	// we are interested in how this error changes as we move around to adjacent endpoints for a given
+	// fixed x, so consider
+	//
+	//   D(d) := E(x + d) - E(x)
+	//        = dot(A(x + d), A(x + d)) - dot(Ax, Ax) - 2 dot(A(x + d), b) + 2 dot(Ax, b) + dot(b, b) - dot(b, b)
+	//        = dot(Ax, Ax) + 2 dot(Ad, Ax) + dot(Ad, Ad) - dot(Ax, Ax) - 2 dot(Ax, b) - 2 dot(Ad, b) + 2 dot(Ax, b)
+	//        = dot(Ad, Ad) + 2 dot(Ad, Ax) - 2 dot(Ad, b)
+	//        = dot(Ad, A(d + 2x)) - 2 dot(Ad, b)
+	//        = 2 (dot(Ad, A(x + d/2)) - dot(Ad, b))
+	//        = 2 (d^T (A^T A) (x + d/2) - d^T (A^T b))
+	// 
+	// the components of A^T A (2x2 symmetric) are given in Coeffs, the two elements of A^T b are SumA and SumB. Write
+	//
+	//         [c0 c1]
+	// A^T A = [c1 c2]
+	//
+	// Writing D out in components, we get
+	//
+	//   D(d0, d1) = 2 * (d0 * (c0 * (x0 + d0/2) + c1 * (x1 + d1/2))
+	//                    + d1 * (c1 * (x0 + d0/2) + c2 * (x1 + d1/2))
+	//                    - d0 * SumA - d1 * SumB)
+	//             = 2 * (c0 * (d0 * (x0 + d0/2)) + c2 * (d1 * (x1 + d1/2))
+	//                    + c1 * (d0 * x1 + d0 * d1/2 + d1 * x0 + d1 * d0/2)
+	//                    - SumA * d0 - SumB * d1)
+	//             = 2 * (c0 * (d0 * (x0 + d0/2)) + c2 * (d1 * (x1 + d1/2)) + c1 * (d0 * x1 + d1 * x0 + d0 * d1)
+	//                    - SumA * d0 - SumB * d1))
+	//
+	// The step above (QuantizeFloorClamped) rounded all fractional values down and also clamped them to make sure
+	// that we have one further grid step to go without getting boundary cases.
+	//
+	// We're interested in steps along our grid, where our grid mesh size is h. D(0,0) = 0 by construction, and the
+	// other four rounding candidates are at
+	//
+	//   D(h, 0) = 2 * (c0 * h * (x0 + h/2) + c1 * h * x1 - SumA * h)
+	//           = 2h * (c0 * (x0 + h/2) + c1 * x1 - SumA)
+	//   D(0, h) = 2 * (c2 * h * (x1 + h/2) + c1 * h * x0 - SumB * h)
+	//           = 2h * (c2 * (x1 + h/2) + c1 * x0 - SumB)
+	//   D(h, h) = 2 * (c0 * h * (x0 + h/2) + c2 * h * (x1 + h/2) + c1 * (h * x1 + h * x0 + h * h) - SumA * h - SumB * h)
+	//           = D(h, 0) + D(0, h) + 2h * c1 * h
+	//
+	// we only care which one of these is smallest, so we can cancel out the common factor of 2h. That leaves us
+	// with the modified D':
+	//
+	//   D'(h, 0) = c0 * (x0 + h/2) + c1 * x1 - SumA    (add, mad, mad - h is a known constant)
+	//   D'(0, h) = c2 * (x1 + h/2) + c1 * x0 - SumB    (add, mad, mad)
+	//   D'(h, h) = D'(h, 0) + D'(0, h) + c1 * h        (add, mad)
+	//
+	// Calculate all three, check which gives the minimum error and then pick the corresponding endpoint rounding. Whew!
+
+	// Figure out how to round
+	// "Both floor" rounding is our base cost, smaller is better
+	float BestCost = 0.f;
+
+	// Relative cost delta if we bump up Ep0 by 1 step
+	// Our endpoints here are in integer scale, the quadric is set up in [0,1] scale
+	// so Ep0 and Ep1 are multiplied by Scale - multiply SumA/SumB too to match
+	float Err10 = Coeffs.x * (Ep0 + .5f) + Coeffs.y * Ep1 - SumA * Scale;
+	BestCost = min(BestCost, Err10);
+
+	// Relative cost delta if we bump up Ep1 by 1 step
+	float Err01 = Coeffs.z * (Ep1 + .5f) + Coeffs.y * Ep0 - SumB * Scale;
+	BestCost = min(BestCost, Err01);
+
+	// Cost delta if we bump up both
+	float Err11 = Err10 + Err01 + Coeffs.y;
+	BestCost = min(BestCost, Err11);
+
+	// We know which option is best, perform the increments
+	if (BestCost == Err10 || BestCost == Err11)
+	{
+		Ep0 += 1.f;
+	}
+
+	if (BestCost == Err01 || BestCost == Err11)
+	{
+		Ep1 += 1.f;
+	}
+}
+
+// ---- BC1 encoder
+
+// We store candidate seed vectors in a float4 with their max norm as .w component
+float4 BC1EncodeCandidateSeed(in float X, in float Y, in float Z)
+{
+	return float4(X, Y, Z, max(max(abs(X), abs(Y)), abs(Z)));
+}
+
+float4 BC1TakeSeedIfBetter(in float4 Current, in float4 Candidate)
+{
+	return (Candidate.w > Current.w) ? Candidate : Current;
+}
+
+// Scale nominal [0,1] endpoints to RGB565 grid (integer points=representable values)
+float3 BC1EndpointToRGB565Scaled(in float3 Endpoint01)
+{
+	return saturate(Endpoint01) * float3(31.f, 63.f, 31.f);
+}
+
+// Endpoints from initial PCA
+bool BC1DetermineEndpointsPCA(in float3 Block[16], out float3 OutEp0, out float3 OutEp1, out float3 Mean)
+{
+	// Make sum-of-squares matrix, to be turned into covariance later
+	// Cov0 is the diagonal terms and Cov1 the off-diagonal terms (see below)
+	float3 Cov0 = float3(0.f, 0.f, 0.f);
+	float3 Cov1 = float3(0.f, 0.f, 0.f);
+	float3 AllPixelSum = float3(0.f, 0.f, 0.f);
+	for (int i = 0; i < 16; i++)
+	{
+		float3 Pixel = Block[i];
+		Cov0 += Pixel * Pixel; // Diagonal terms
+		Cov1 += Pixel * Pixel.gbr; // Off-diagonal terms
+		AllPixelSum += Pixel;
+	}
+
+	// Subtract out mean
+	Mean = AllPixelSum * (1.f / 16.f);
+	Cov0 -= Mean * AllPixelSum;
+	Cov1 -= Mean * AllPixelSum.gbr;
+
+	// Covariance matrix is
+	//
+	//     |Cov0.x  Cov1.x  Cov1.z|
+	// C = |Cov1.x  Cov0.y  Cov1.y|
+	//     |Cov1.z  Cov1.y  Cov0.z|
+	//
+	// pick whichever of the 3 canonical basis vectors has the largest max norm
+	// under transform by C as a seed. In particular, since we're trying a
+	// linearly independent set of seed vectors, if all of them have a norm of
+	// 0, that means C was zero.
+	float4 Seed = BC1EncodeCandidateSeed(Cov0.x, Cov1.x, Cov1.z);
+	Seed = BC1TakeSeedIfBetter(Seed, BC1EncodeCandidateSeed(Cov1.x, Cov0.y, Cov1.y));
+	Seed = BC1TakeSeedIfBetter(Seed, BC1EncodeCandidateSeed(Cov1.z, Cov1.y, Cov0.z));
+
+	float3 Vec = Seed.xyz;
+
+	// Do a few more power iterations to get PCA dir
+	// More than 3 extra iters here is pointless in practice
+	for (int Iter = 0; Iter < 3; Iter++)
+	{
+		Vec = Cov0 * Vec + Cov1 * Vec.yzx + (Cov1 * Vec).zxy;
+		Vec *= rsqrt(dot(Vec, Vec) + 1e-15f);
+	}
+
+	float3 Axis = (float3)Vec;
+	
+	// Determine endpoint axis through mean that hits extremes
+	// in either direction. Better than using the support vector
+	// points directly.
+	float MinDot, MaxDot;
+	MinDot = MaxDot = dot(Block[0], Axis);
+	for (int i = 1; i < 16; i++)
+	{
+		float Dot = dot(Block[i], Axis);
+		MinDot = min(MinDot, Dot);
+		MaxDot = max(MaxDot, Dot);
+	}
+
+	// Tweakables here!
+	//
+	// "Scaling" is accounting for the fact that the observed min/max
+	// along our axis is, by definition, a bit too far out to be the
+	// optimal endpoint; we want to reel in the extrema a bit.
+	float Scaling = .94f;
+
+	// MinSeparation is the minimum separation between MinDot and MaxDot
+	// for us to consider the block regular (not a solid color).
+	float MinSeparation = 1.5f / 63.f;
+	float MaxBoost = 2.f;
+	float SingularThreshold = MinSeparation / MaxBoost;
+
+	if (MaxDot - MinDot < MinSeparation)
+	{
+		Scaling = min(MinSeparation / (MaxDot - MinDot + 1e-8f), MaxBoost);
+	}
+
+	float MeanDot = dot(Mean, Axis);
+	OutEp0 = round(BC1EndpointToRGB565Scaled(Mean + ((MinDot - MeanDot) * Scaling) * Axis));
+	OutEp1 = round(BC1EndpointToRGB565Scaled(Mean + ((MaxDot - MeanDot) * Scaling) * Axis));
+
+	return MaxDot - MinDot >= SingularThreshold;
+}
+
+// Dot product method, assuming values are evenly spaced
+uint BC1DetermineIndicesDotProduct(in float3 Block[16], in float3 Ep0Int, in float3 Ep1Int, out float3 WeightedPixels)
+{
+	// Take input endpoints in integer range and turn back into values in [0,1] 
+	float3 Scaling = 1.f / float3(31.f, 63.f, 31.f);
+	float3 Ep0 = Ep0Int * Scaling;
+	float3 Diff = Ep1Int * Scaling - Ep0;
+
+	float3 Axis = Diff / (dot(Diff, Diff) + 1e-15f);
+	float Bias = -dot(Ep0, Axis);
+
+	WeightedPixels = float3(0.f, 0.f, 0.f);
+	uint PackedIndices = 0;
+
+	// We work in linear [0,3] index space here with endpoint 0 at index 0
+	// and endpoint 1 at index 3; we fix this up to actual BC1 values later.
+	//
+	// While we're here, we can set up the weighted sums for the LLS endpoint
+	// solve at the same time, if we're doing it.
+	//
+	// The coefficients from the normal equations are actually more efficient
+	// to compute from PackedIndices after the fact.
+	for (int i = 0; i < 16; i++)
+	{
+		// Determine linear-order index in [0,1] - 0 means ep0, 1 means ep1.
+		// We use [0,1] so we can use saturate for the clamp.
+		float Projection = saturate(Block[i].x * Axis.x + Block[i].y * Axis.y + Block[i].z * Axis.z + Bias);
+
+		// Round to integer in [0,3] and accumulate weighted contribution
+		uint NewIndex = uint(Projection * 3.f + .5f);
+		WeightedPixels += Block[i] * float(NewIndex);
+
+		PackedIndices += NewIndex << (2 * i);
+	}
+
+	return PackedIndices;
+}
+
+float4 BC1DetermineNormalEquations(in uint PackedIndices)
+{
+	// Determine coefficients of BC1 Normal Equations from Packed Indices
+	// (in our linear order convention)
+	//
+	// These are, with w_i being the indices (weights) as integers in 0..3:
+	//   x = sum_i (3 - w_i)^2 = 9*16 - 6 (sum_i w_i) + (sum_i w_i^2)
+	//   y = sum_i (w_i (3 - w_i)) = 3 (sum_i w_i) - (sum_i w_i^2)
+	//   z = sum_i w_i^2
+	//
+	// so we can infer everything we need from the sum of weights, and the sum of weights squared.
+	// These in turn can be inferred from the number of weights that are 1, 2 or 3, which we can
+	// compute using population counts. We don't need to know how many zeros we have since their
+	// contribution into the sums in question is always 0.
+	//
+	// We also return just SumWeights (sum_i w_i) for BC3-YCoCg which uses it to introduce its
+	// bias term.
+	uint EvenBitMask = 0x55555555u;
+	uint HighIndexBit = PackedIndices >> 1;
+
+	float NumBit0 = float(countbits(EvenBitMask & PackedIndices));
+	float NumBit1 = float(countbits(EvenBitMask & HighIndexBit));
+	float NumWeight3 = float(countbits(EvenBitMask & PackedIndices & HighIndexBit));
+
+	float SumWeights = NumBit0 + 2.f * NumBit1;
+	// Weight=1 contributes to NumBit0 but not NumBit1
+	// Weight=2 contributes to NumBit1 but not NumBit0
+	// Weight=3 gets 1 from bit 0 being set and 4 from bit 1 being set, then needs 4 extra to make its weight 9
+	float SumWeightsSquared = NumBit0 + 4.f * (NumBit1 + NumWeight3);
+
+	return float4(
+		(16.f * 3.f * 3.f) - (2.f * 3.f) * SumWeights + SumWeightsSquared,
+		3.f * SumWeights - SumWeightsSquared,
+		SumWeightsSquared,
+		SumWeights
+	);
+}
+
+bool BC1AllIndicesSame(in uint PackedIndices)
+{
+	// All BC1 indices are the same if and only if each index is the same as the one before it, which we
+	// can test like this:
+	return (PackedIndices ^ (PackedIndices << 2)) <= 3u;
+}
+
+// Least-squares optimize endpoints for indices
+// Packed indices are in our internal ordering
+void BC1OptimizeEndpointsForIndices(in float3 Block[16], inout float3 Ep0, inout float3 Ep1, in float3 Mean, out uint PackedIndices)
+{
+	// Least-squares solve:
+	//
+	//   min ||AX - B||_2
+	//    X
+	//
+	// where A is the n-by-2 matrix of weights, X is the 2-by-3 matrix of endpoints
+	// we're solving for, and B is the n-by-3 matrix of pixel color values. A has the
+	// form
+	//
+	//       |1-w_1    w_1|
+	//   A = |1-w_2    w_2|
+	//       |...     ... |
+	//       |1-w_16  w_16|
+	//
+	// because we're doing linear interpolation. This leads to the usual Normal Equations
+	//
+	//   X = (A^T A)^(-1) A^T B
+	//
+	// A^T A is 2x2 symmetric, therefore small and easy to handle, and we can invert via
+	// Cramer's rule. The system is singular iff the two columns of A are linearly
+	// dependent, which is the case iff all the weights are the same (tested above).
+	//
+	// A few more wrinkles:
+	// 1. we have weights in [0,3] so rather than sum to 1, they sum to 3, and we need
+	//    to account for the extra 3x scaling in the final solve (below).
+	// 2. for the A^T B accumulation, which works out to summing (3-w_i) and (w_i) times
+	//    input pixel B_i respectively, we can just sum the w_i and the unweighted pixels,
+	//    which saves a bit of work (no need to calculate 3-w_i every pixel)
+	// 3. A^T A is small and has all-integer entries; we can work out its contents
+	//    directly from the packed indices (see DetermineBC1NormalEquations above).
+	
+	float3 SumB; // Sum of contributions for endpoint 1
+	PackedIndices = BC1DetermineIndicesDotProduct(Block, Ep0, Ep1, SumB);
+
+	// The least-squares system we're about to solve is degenerate if and only if all indices are the same
+	if (BC1AllIndicesSame(PackedIndices))
+	{
+		// All indices the same, so least-squares system is singular, no point optimizing
+		return;
+	}
+
+	// 3 components of the normal equations system
+	float3 Coeffs = BC1DetermineNormalEquations(PackedIndices).xyz;
+
+	// Multiply by reciprocal of determinant
+	// We know this is nonsingular
+	// 3.f is because we work in scaled [0,3] integer space
+	float3 SolveCoeffs = Coeffs * (3.f / (Coeffs.x * Coeffs.z - Coeffs.y * Coeffs.y));
+
+	// SumA is implied by Mean and SumB
+	float3 SumA = float(3.f * 16.f) * Mean - SumB;
+
+	// Cramer's rule to solve
+	Ep0 = BC1EndpointToRGB565Scaled(SolveCoeffs.z * SumA - SolveCoeffs.y * SumB);
+	Ep1 = BC1EndpointToRGB565Scaled(SolveCoeffs.x * SumB - SolveCoeffs.y * SumA);
+
+	// Always use careful rounding (especially important when endpoints are close together)
+	// essentially this is just a fancy version of
+	//   Ep0 = round(Ep0); Ep1 = round(Ep1);
+	float3 ScaledCoeffs = (1.f / 3.f) * Coeffs; // Compensate for [0,3] scaling
+
+	BCnEndpointRoundComponent(Ep0.x, Ep1.x, SumA.x, SumB.x, ScaledCoeffs, 31.f);
+	BCnEndpointRoundComponent(Ep0.y, Ep1.y, SumA.y, SumB.y, ScaledCoeffs, 63.f);
+	BCnEndpointRoundComponent(Ep0.z, Ep1.z, SumA.z, SumB.z, ScaledCoeffs, 31.f);
+}
+
+uint2 BC1BlockEncode(in float3 Ep0Int, in float3 Ep1Int, uint PackedIndices)
+{
+	// Assumes values are integers in range for RGB565 encoding.
+	// Can combine as floats with mul-adds and only do a single convert at the end
+	uint Packed0 = uint(Ep0Int.r * float(1 << 11) + Ep0Int.g * float(1 << 5) + Ep0Int.b);
+	uint Packed1 = uint(Ep1Int.r * float(1 << 11) + Ep1Int.g * float(1 << 5) + Ep1Int.b);
+
+	// Figure out whether to swap endpoints
+	uint PackedEndpoints = Packed0 | (Packed1 << 16);
+	uint SwappedEndpoints = Packed1 | (Packed0 << 16);
+	if (SwappedEndpoints < PackedEndpoints)
+	{
+		// We would end up in 3-color mode, use swapped endpoints
+		PackedEndpoints = SwappedEndpoints;
+
+		// Corresponding index fix-up
+		PackedIndices = ~PackedIndices;
+	}
+
+	// Transform from the our internal indices which are
+	// linearly mapped with endpoint 0 at index 0 and endpoint
+	// 1 at index 3 to the BC1 indices, which are "out of order":
+	//   0 -> ep0
+	//   1 -> ep1
+	//   2 -> (2/3)ep0 + (1/3)ep1
+	//   3 -> (2/3)ep1 + (1/3)ep0
+	//
+	// so we need to map:
+	// 0 -> 0
+	// 1 -> 2
+	// 2 -> 3
+	// 3 -> 1
+
+	// Isolate bits 0 and 1 in each packed index
+	uint AllBit0 = PackedIndices & 0x55555555u;
+	uint AllBit1 = (PackedIndices >> 1) & 0x55555555u;
+
+	// Remap these bits individually and combine with XOR
+	PackedIndices = ((AllBit0 ^ AllBit1) << 1) ^ AllBit1;
+
+	return uint2(PackedEndpoints, PackedIndices);
+}
+
+void BC1SolidColorSolve(out float3 Ep0, out float3 Ep1, out uint PackedIndices, in float3 Color)
+{
+	// Determine the endpoint values our mean color is in between
+	float3 Scaled = BC1EndpointToRGB565Scaled(Color);
+
+	float3 V0 = floor(Scaled);
+	float3 V1 = V0 + 1.f;
+	float3 Fraction = Scaled - V0;
+
+	// We can look at the fractional parts of the original value (in our
+	// scaled space) to figure out where we'd like the endpoint to go.
+	//
+	// The interpolated value is at (1/3)V0 + (2/3)V1.
+	//
+	// That means we can look at the fractional part of our quantized-domain
+	// value to figure out whether it's closer to 1/3 (or 2/3) than 0 (or 1).
+	//
+	// If it's closer to 0 (or 1), we want the raw RGB565 value - current V0
+	// (or V1, respectively). If it's closer to the fractions, we want to use
+	// the interpolated value, and when the fraction is >1/2, it's mirrored.
+	// This gives the following four combinations of values we return depending
+	// on what interval "Fraction" is in. Which side of the intervals are half-open
+	// is chosen somewhat arbitrarily:
+	//
+	// Fraction  | Lo | Hi
+	// ----------+----+---
+	// [0,1/6)   | V0 | V0
+	// [1/6,1/2] | V0 | V1
+	// (1/2,5/6] | V1 | V0
+	// (5/6,1]   | V1 | V1
+	Ep0 = select(Fraction > .5f, V1, V0);
+	Ep1 = select(or(Fraction < 1.f/6.f, and(Fraction > .5f, Fraction < 5.f/6.f)), V0, V1);
+
+	// Weight 1 for everything
+	PackedIndices = 0x55555555u;
+}
+
+uint2 BC1CompressBlock(in float3 Block[16], uint Quality)
+{
+	// Determine endpoint pair via PCA. Also determines mean of all pixels.
+	float3 Mean;
+	float3 Ep0, Ep1;
+
+	uint PackedIndices = 0;
+	if (BC1DetermineEndpointsPCA(Block, Ep0, Ep1, Mean))
+	{
+		// Optimize endpoints for indices if desired.
+		if (Quality > 0)
+		{
+			BC1OptimizeEndpointsForIndices(Block, Ep0, Ep1, Mean, PackedIndices);
+		}
+
+		// Final indices.
+		// Quality=0 (low) does its only index find here,
+		// Quality=1 (medium) did the index find in OptimizeEndpointsForIndices and leaves it alone,
+		// Quality=2 (high) did an initial index find and re-does it here.
+		if (Quality != 1)
+		{
+			float3 IgnoredValue; // Compiler will optimize everything updating this away
+			PackedIndices = BC1DetermineIndicesDotProduct(Block, Ep0, Ep1, IgnoredValue);
+		}
+	}
+
+	// Handle solid-color blocks
+	if (BC1AllIndicesSame(PackedIndices) || all(Ep0 == Ep1))
+	{
+		BC1SolidColorSolve(Ep0, Ep1, PackedIndices, Mean);
+	}
+
+	// Create encoding of output block
+	return BC1BlockEncode(Ep0, Ep1, PackedIndices);
+}
+
+// ---- BC4 encoder
+
+uint2 BC4DetermineIndices(in float Block[16], in float Ep0, in float Ep1, out float4 Sums)
+{
+	// Ep0, Ep1 are integers in [0,255], but Block is still in [0,1]
+	float RcpDiff = 1.f / (Ep1 - Ep0 + 1e-15f);
+	float Scale = 255.f * RcpDiff;
+	float Bias = -Ep0 * RcpDiff;
+
+	uint2 PackedIndices = uint2(0, 0);
+	Sums = float4(0, 0, 0, 0);
+
+	[unroll] for (int Index = 0; Index < 16; Index++)
+	{
+		// Determine normalized position in [0,1] for where Value lies along the line
+		float Value = Block[Index];
+		float Normalized = saturate(Value * Scale + Bias);
+
+		// Convert to [0,7] integer range with rounding
+		// this is in natural order
+		uint IntWeight = uint(Normalized * 7.f + .5f);
+
+		if (Index < 8)
+		{
+			PackedIndices.x |= IntWeight << (8 + Index*3);
+		}
+		else
+		{
+			PackedIndices.y |= IntWeight << (8 + (Index - 8)*3);
+		}
+
+		// Update the sum totals
+		float Weight = (float)IntWeight;
+		Sums.x += Value;
+		Sums.y += Weight * Value;
+		Sums.z += Weight;
+		Sums.w += Weight * Weight;
+	}
+
+	return PackedIndices;
+}
+
+float3 BC4DetermineNormalEquations(float SumWeights, float SumWeightSq)
+{
+	// See BC1DetermineNormalEquations for the derivation
+	// (with 3 and 3^2 replaced by 7 and 7^2, respectively)
+	return float3(
+		(16.f * 7.f * 7.f) - (2.f * 7.f) * SumWeights + SumWeightSq,
+		7.f * SumWeights - SumWeightSq,
+		SumWeightSq
+	);
+}
+
+void BC4OptimizeEndpointsForIndices(in float Block[16], inout float Ep0, inout float Ep1, out uint2 PackedIndices)
+{
+	// Set up the least squares system (see BC1OptimizeEndpointsForIndices for explanation)
+	float4 Sums;
+	PackedIndices = BC4DetermineIndices(Block, Ep0, Ep1, Sums);
+
+	// 3 components of the normal equations sytem
+	float3 Coeffs = BC4DetermineNormalEquations(Sums.z, Sums.w);
+
+	// Calculate determinant. All quantities here are machine numbers (exact), exact equality test is OK.
+	// (This is because everything Coeffs is computed from is sums of small integers.)
+	float Det = Coeffs.x * Coeffs.z - Coeffs.y * Coeffs.y;
+	if (Det == 0.f)
+	{
+		return;
+	}
+
+	float ScaledRcpDet = 7.f / Det;
+
+	// SumA is implied by SumValues and SumB
+	float SumB = Sums.y; // Contributions for endpoint 1
+	float SumA = 7.f * Sums.x - SumB;
+
+	// Cramer's rule to solve
+	Ep0 = saturate(ScaledRcpDet * (Coeffs.z * SumA - Coeffs.y * SumB)) * 255.f;
+	Ep1 = saturate(ScaledRcpDet * (Coeffs.x * SumB - Coeffs.y * SumA)) * 255.f;
+
+	// Could apply careful rounding here:
+	//   BCnEndpointRoundComponent(Ep0, Ep1, SumA, SumB, (1.f / 7.f) * Coeffs, 255.f);
+	// It does measure very slightly better, but BC4 endpoints are quantized finely
+	// enough to begin with that even for "high" quality, it's not really worth it.
+	Ep0 = round(Ep0);
+	Ep1 = round(Ep1);
+
+	// If solved endpoints are in the wrong order (selecting wrong mode), fix them up
+	if (Ep0 < Ep1)
+	{
+		float Temp = Ep0;
+		Ep0 = Ep1;
+		Ep1 = Temp;
+		PackedIndices ^= 0xffffff00u;
+	}
+	else if (Ep0 == Ep1)
+	{
+		// When both endpoints equal, we end up in the 4-interpolated-color mode,
+		// and the actual indices don't matter. Clear PackedIndices to 0 to ensure
+		// we don't accidentally emit indices 6 or 7 which decode to 0.0 or 1.0
+		// respectively.
+		PackedIndices = 0;
+	}
+}
+
+uint2 BC4CompressBlock(in float Block[16], uint Quality)
+{
+	// Get Ep0/Ep1 values in [0,1] range
+	// Ep0 > Ep1 for the mode we want
+	float Ep0 = Block[0];
+	float Ep1 = Block[0];
+	for (int Index = 1; Index < 16; Index++)
+	{
+		Ep0 = max(Ep0, Block[Index]);
+		Ep1 = min(Ep1, Block[Index]);
+	}
+
+	// Quantize to integers in [0,255] (8-bit range)
+	Ep0 = ceil(saturate(Ep0) * 255.f);
+	Ep1 = floor(saturate(Ep1) * 255.f);
+
+	// Determine indices
+	uint2 PackedIndices = uint2(0, 0);
+	if (Ep0 != Ep1)
+	{
+		if (Quality > 0)
+		{
+			BC4OptimizeEndpointsForIndices(Block, Ep0, Ep1, PackedIndices);
+		}
+
+		// Final indices.
+		// Quality=0 (low) does its only index find here,
+		// Quality=1 (medium) did the index find in OptimizeEndpointsForIndices and leaves it alone,
+		// Quality=2 (high) did an initial index find and re-does it here.
+		if (Quality != 1)
+		{
+			float4 Ignored; // Dead code elimination gets rid of everything concerning this
+			PackedIndices = BC4DetermineIndices(Block, Ep0, Ep1, Ignored);
+		}
+	}
+
+	// We produced indices in natural [0,7] order, in bits [31:8] of PackedIndices.xy.
+	// Translate to BC4 order.
+	uint MaskMSB = 0x92492400u; // 044444444u << 8
+	uint MaskLSB = MaskMSB >> 2;
+
+	// 0->1, 1->2, ..., 6->7, 7->0, which gets most values in the right place, except
+	// 0 and 1 are swapped
+	uint2 Incremented = ((PackedIndices & ~MaskMSB) + MaskLSB) ^ (PackedIndices & MaskMSB);
+
+	// Fix up the 0/1 swap
+	uint2 Is0Or1 = ~((Incremented >> 1) | (Incremented >> 2)) & MaskLSB;
+	PackedIndices = Incremented ^ Is0Or1;
+
+	// Assemble encoding of output block
+	uint2 Encoded;
+	Encoded.x = uint(Ep1 * 256.f + Ep0) | (PackedIndices.x << 8);
+	Encoded.y = (PackedIndices.x >> 24) | PackedIndices.y;
+	return Encoded;
+}
+
+// ---- BC3-YCoCg encoder
+
+// Scale to integer grid dimensions
+float2 BC3YCoCgEndpointScale(in float2 Endpoint01)
+{
+	return saturate(Endpoint01) * float2(31.f, 63.f);
+}
+
+bool BC3YCoCgDetermineEndpointsPCA(in float2 BlockCoCg[16], out float2 OutEp0, out float2 OutEp1, out float2 Mean, in float2 CoCgScale)
+{
+	float3 Cov = float3(0.f, 0.f, 0.f);
+	float2 AllPixelSum = float2(0.f, 0.f);
+	for (int Index = 0; Index < 16; Index++)
+	{
+		float2 CoCg = BlockCoCg[Index];
+		Cov += CoCg.xxy * CoCg.xyy;
+		AllPixelSum += CoCg;
+	}
+
+	// Subtract out mean
+	Mean = AllPixelSum * (1.f / 16.f);
+	Cov -= Mean.xxy * AllPixelSum.xyy;
+
+	// Covariance matrix is
+	//
+	//  C = |Cov.x Cov.y|
+	//      |Cov.y Cov.z|
+	//
+	// we can solve for the largest eigenvalue in closed form:
+	//
+	// det(C - lambda*I)
+	// = (Cov.x - lambda) (Cov.z - lambda) - Cov.y^2
+	// = Cov.x * Cov.z - lambda * (Cov.x + Cov.z) + lambda^2 - Cov.y^2
+	// = lambda^2 - (Cov.x + Cov.z) * lambda + (Cov.x * Cov.z - Cov.y^2)
+	//
+	// solve quadratic, both eigenvalues are always non-negative, we want the larger one.
+	//
+	// Discriminant:
+	//  (Cov.x + Cov.z)^2 - 4 * (Cov.x * Cov.z - Cov.y^2)
+	// =(Cov.x - Cov.z)^2 + 4 * Cov.y^2 
+	float Discriminant = (Cov.x - Cov.z) * (Cov.x - Cov.z) + 4.f * Cov.y * Cov.y; // note: always non-negative (sum of squares)
+	float Lambda = (sqrt(Discriminant) + Cov.x + Cov.z) * .5f;
+	
+	// Put it into characteristic equation to solve for eigenvector:
+	//
+	//   [Cov.x - lambda       Cov.y    ] [vx]   [0]
+	//   [    Cov.y       Cov.z - lambda] [vy] = [0]
+	//
+	// Solutions for the first and second rows, respectively, are clearly
+	//
+	//   [    Cov.y     ]       [lambda - Cov.z]
+	//   [lambda - Cov.x]  and  [    Cov.y     ]
+	//
+	// because the system is singular by construction, either works. Pick whichever has larger magnitude
+	// to behave sanely in cases when one of the two vectors is zero.
+	//
+	// Cov.x and Cov.z are non-negative in exact arithmetic, and Lambda is actually non-negative even in FP.
+	// If Cov was 0, Lambda ends up 0, and both of these vectors ends up zero; we add a tiny regularization
+	// term to avoid getting a 0 vector in this case. In exact arithmetic, Cov.xz <= Lambda, too.
+	float2 Axis;
+	if (Cov.x <= Cov.z)
+	{
+		Axis = float2(Cov.y, max(Lambda - Cov.x, 0.f) + 1e-15f);
+	}
+	else
+	{
+		Axis = float2(max(Lambda - Cov.z, 0.f) + 1e-15f, Cov.y);
+	}
+
+	Axis = normalize(Axis);
+	
+	// Determine endpoint axis through mean that hits extremes in either direction. Better than using
+	// support vector points directly.
+	float MinDot, MaxDot;
+	MinDot = MaxDot = dot(BlockCoCg[0], Axis);
+	for (int Index = 1; Index < 16; Index++)
+	{
+		float Dot = dot(BlockCoCg[Index], Axis);
+		MinDot = min(MinDot, Dot);
+		MaxDot = max(MaxDot, Dot);
+	}
+	
+	// Tweakables here!
+	//
+	// "Scaling" is accounting for the fact that the observed min/max
+	// along our axis is, by definition, a bit too far out to be the
+	// optimal endpoint; we want to reel in the extrema a bit.
+	float Scaling = .94f * CoCgScale.x;
+
+	// MinSeparation is the minimum separation between MinDot and MaxDot
+	// for us to consider the block regular (not a solid color).
+	float MinSeparation = 1.5f / 63.f;
+	float MaxBoost = 2.f;
+	float SingularThreshold = MinSeparation / MaxBoost;
+
+	if ((MaxDot - MinDot) * CoCgScale.x < MinSeparation)
+	{
+		Scaling = CoCgScale.x * min(MinSeparation / (CoCgScale.x * (MaxDot - MinDot + 1e-8f)), MaxBoost);
+	}
+
+	float MeanDot = dot(Mean, Axis);
+
+	// We're working with unbiased values here, incorporate 128.f / 255.f bias term in endpoint rounding
+	// also incorporate the scaling
+	float2 BiasedMean = Mean * CoCgScale.x + 128.f / 255.f;
+
+	OutEp0 = round(BC3YCoCgEndpointScale(BiasedMean + ((MinDot - MeanDot) * Scaling) * Axis));
+	OutEp1 = round(BC3YCoCgEndpointScale(BiasedMean + ((MaxDot - MeanDot) * Scaling) * Axis));
+
+	return (MaxDot - MinDot) * CoCgScale.x >= SingularThreshold;
+}
+
+// Dot product method, assuming values are evenly spaced
+uint BC3YCoCgDetermineIndicesDotProduct(in float2 BlockCoCg[16], in float2 Ep0Int, in float2 Ep1Int, out float2 WeightedPixels, in float2 CoCgScale)
+{
+	// Take input endpoints in integer range and turn back into values in [0,1] 
+	float2 Scaling = 1.f / float2(31.f, 63.f);
+	float2 Ep0 = Ep0Int * Scaling;
+	float2 Diff = Ep1Int * Scaling - Ep0;
+
+	// Undo bias and CoCgScale since our data in BlockCoCg is unscaled
+	Ep0 = (Ep0 - 128.f / 255.f) * CoCgScale.y;
+	Diff *= CoCgScale.y;
+
+	float2 Axis = Diff * (1.f / (dot(Diff, Diff) + 1e-15f));
+	float Bias = -dot(Ep0, Axis);
+
+	WeightedPixels = float2(0.f, 0.f);
+	uint PackedIndices = 0;
+
+	// We work in linear [0,3] index space here with endpoint 0 at index 0
+	// and endpoint 1 at index 3; we fix this up to actual BC1 values later.
+	for (int i = 0; i < 16; i++)
+	{
+		// Determine linear-order index in [0,1] - 0 means ep0, 1 means ep1.
+		// We use [0,1] so we can use saturate for the clamp.
+		float Projection = saturate(BlockCoCg[i].x * Axis.x + BlockCoCg[i].y * Axis.y + Bias);
+
+		// Round to integer in [0,3] and accumulate weighted contribution
+		uint NewIndex = uint(Projection * 3.f + .5f);
+		WeightedPixels += BlockCoCg[i] * float(NewIndex);
+
+		PackedIndices += NewIndex << (2 * i);
+	}
+
+	return PackedIndices;
+}
+
+void BC3YCoCgOptimizeEndpointsForIndices(in float2 BlockCoCg[16], inout float2 Ep0, inout float2 Ep1, in float2 Mean, out uint PackedIndices, in float2 CoCgScale, uint Quality)
+{
+	// See BC1OptimizeEndpointForIndices for explanation
+	float2 SumB; // Sum of contributions for endpoint 1
+	PackedIndices = BC3YCoCgDetermineIndicesDotProduct(BlockCoCg, Ep0, Ep1, SumB, CoCgScale);
+
+	if (BC1AllIndicesSame(PackedIndices))
+	{
+		// Singular system
+		return;
+	}
+
+	float4 Coeffs = BC1DetermineNormalEquations(PackedIndices);
+	float3 SolveCoeffs = Coeffs.xyz * (3.f / (Coeffs.x * Coeffs.z - Coeffs.y * Coeffs.y));
+
+	float2 SumA = float2((3.f * 16.f) * Mean - SumB);
+
+	// The sums we just computed work with the unbiased, unscaled values in [-0.5,0.5]; endpoint rouding needs
+	// to apply CoCgScale and apply the bias.
+	//
+	// It's kind of annoying to fix up the sums like this, but we need the bias incorporated into the sums to
+	// use our endpoint rounding logic.
+	SumA = CoCgScale.x * SumA + (3.f * 16.f - Coeffs.w) * (128.f / 255.f);
+	SumB = CoCgScale.x * SumB + Coeffs.w * (128.f / 255.f);
+
+	Ep0 = BC3YCoCgEndpointScale(SolveCoeffs.z * SumA - SolveCoeffs.y * SumB);
+	Ep1 = BC3YCoCgEndpointScale(SolveCoeffs.x * SumB - SolveCoeffs.y * SumA);
+
+	// Always use careful rounding (especially important when endpoints are close together)
+	// essentially this is just a fancy version of
+	//   Ep0 = round(Ep0); Ep1 = round(Ep1);
+	float3 ScaledCoeffs = (1.f / 3.f) * Coeffs.xyz; // Compensate for [0,3] scaling
+
+	BCnEndpointRoundComponent(Ep0.x, Ep1.x, SumA.x, SumB.x, ScaledCoeffs, 31.f);
+	BCnEndpointRoundComponent(Ep0.y, Ep1.y, SumA.y, SumB.y, ScaledCoeffs, 63.f);
+}
+
+uint4 BC3YCoCgCompressBlock(in float3 BlockRGB[16], uint Quality)
+{
+	// Convert to YCoCg and keep track of bounding box diameter
+	// also compute CoCg sum and sum-of-squares matrix
+	float2 BlockCoCg[16];
+	float BlockY[16];
+	float BlockMaxAbsCoCg = 0.f;
+	for (int Index = 0; Index < 16; Index++)
+	{
+		float3 YCoCg = RGB2YCoCgUnbiased(BlockRGB[Index]);
+
+		// Color bbox extent
+		float MaxAbsCoCg = max(abs(YCoCg.y), abs(YCoCg.z));
+		BlockMaxAbsCoCg = max(BlockMaxAbsCoCg, MaxAbsCoCg);
+
+		// Remember colors
+		BlockY[Index] = YCoCg.x;
+		BlockCoCg[Index] = YCoCg.yz;
+	}
+
+	// Scale factors
+	float2 CoCgScale = (BlockMaxAbsCoCg < 32.f / 255.f) ? float2(4.f, .25f) : (BlockMaxAbsCoCg < 64.f / 255.f) ? float2(2.f, .5f) : float2(1.f, 1.f);
+
+	// Encode CoCg (and scale factor) in color portion
+	float2 Mean, Ep0, Ep1;
+	uint PackedIndices = 0;
+
+	if (BC3YCoCgDetermineEndpointsPCA(BlockCoCg, Ep0, Ep1, Mean, CoCgScale))
+	{
+		// Optimize endpoints for indices if desired.
+		if (Quality > 0)
+		{
+			BC3YCoCgOptimizeEndpointsForIndices(BlockCoCg, Ep0, Ep1, Mean, PackedIndices, CoCgScale, Quality);
+		}
+
+		// Final indices.
+		// Quality=0 (low) does its only index find here,
+		// Quality=1 (medium) did the index find in OptimizeEndpointsForIndices and leaves it alone,
+		// Quality=2 (high) did an initial index find and re-does it here.
+		if (Quality != 1)
+		{
+			float2 IgnoredValue; // Compiler will optimize everything updating this away
+			PackedIndices = BC3YCoCgDetermineIndicesDotProduct(BlockCoCg, Ep0, Ep1, IgnoredValue, CoCgScale);
+		}
+	}
+
+
+	// Convert endpoints to 3-component, putting the scale factor in
+	float3 Ep0_3, Ep1_3;
+	float BiasedScale = CoCgScale.x - 1.f;
+	Ep0_3 = float3(Ep0, BiasedScale);
+	Ep1_3 = float3(Ep1, BiasedScale);
+
+	// Handle solid-color blocks
+	if (BC1AllIndicesSame(PackedIndices) || all(Ep0_3 == Ep1_3))
+	{
+		BC1SolidColorSolve(Ep0_3, Ep1_3, PackedIndices, float3(Mean * CoCgScale.x + 128.f / 255.f, 0.0f));
+		// Put the scale factor back
+		Ep0_3.z = Ep1_3.z = BiasedScale;
+	}
+
+	// Final color encode
+	uint4 Encoded;
+	Encoded.zw = BC1BlockEncode(Ep0_3, Ep1_3, PackedIndices);
+
+	// Encode Y in alpha
+	Encoded.xy = BC4CompressBlock(BlockY, Quality);
+
+	return Encoded;
+}
+
+// ------------------------------------------------------------------------------------------------------------------------
+// Fixes to the encoders that the realtime BCn encoders above (taken from UE6) leave as 5.8 had them, chosen per shader by the bit mask BC_COMPRESSION_FIXES. Undefined
+// is 17, the two fixes (bits 1 and 16), on the web (COMPILER_WGSL) and 0 elsewhere; 0 compiles the encoders as 5.8 had them,
+// so native output and cost stay as in 5.8 unless a project opts in. A project can set another value, such as the
+// quality searches, for the global shaders that want it with [GlobalShaderDefines] in its Engine.ini (per shader type, so only
+// those shaders recompile):
+//   [GlobalShaderDefines]
+//   +Definitions=Shader="FCopyCapturedCardPageCS",Define="BC_COMPRESSION_FIXES=49"
+// The bits:
+//   1   BC7 mode 6: endpoints rounded to 7 bits with the best p-bit, and the p-bits written (5.8 truncates twice and writes
+//       none, so a block decodes about one 8-bit level dark: Lumen's surface-cache albedo 1.4-2.7 % in linear luminance),
+//       indices against the endpoints the decoder rebuilds, a principal-axis start, saturated input, and the RGB encoder's
+//       alpha endpoints written (5.8 leaves them 0, so alpha decoded as 0)
+//   16  BC6H: input clamped to [0, 65504], NaN to 0 (mode 11 is unsigned: a negative value sets f32tof16's sign bit and one
+//       past the half range gives 0x7C00, either of which spills into the next 10-bit endpoint field)
+//   64  BC7 quality: two more least-squares refits, then the four p-bit pairs, keeping the lowest error
+//   128 BC4, BC5 and BC3 alpha quality, in place of BC4CompressBlock: saturated input, endpoints refined by an exact search,
+//       and the 6-value mode (explicit 0 and 1) tried too, keeping the lower error
+// Bits 2, 4, 8 and 32 are reserved: they once selected UE6's BC1, sRGB, YCoCg and BC4 encoders, which are this file's
+// default now, so they do nothing (49 = 1 | 16 | 32 keeps working). Bits 64 and 128 cost several times as much as the default encoders.
+// ------------------------------------------------------------------------------------------------------------------------
+
+#ifndef BC_COMPRESSION_FIXES
+#if COMPILER_WGSL
+#define BC_COMPRESSION_FIXES 17	// the BC7 and BC6H fixes (bits 1 and 16); the quality searches (64, 128) are opt-in
+#else
+#define BC_COMPRESSION_FIXES 0	// 5.8's encoders; set 17 per shader type with [GlobalShaderDefines] for the fixes
+#endif
+#endif
+
+#if BC_COMPRESSION_FIXES != 0
+
+// The principal axis of 16 colours: 8 power iterations on their covariance, started from the covariance column of the
+// channel with the largest variance. A (1, 1, 1) start stays on the grey axis for a block whose colours differ with zero
+// channel sum (red against green: the covariance times (1, 1, 1) is 0).
+float3 BCPrincipalAxis(in float3 Block[16], out float3 Mean)
+{
+	Mean = 0.0f;
+	for (uint i = 0; i < 16; ++i)
+	{
+		Mean += Block[i];
+	}
+	Mean *= (1.0f / 16.0f);
+	float3 Cd = 0.0f;	// xx, yy, zz
+	float3 Co = 0.0f;	// xy, xz, yz
+	for (uint j = 0; j < 16; ++j)
+	{
+		const float3 X = Block[j] - Mean;
+		Cd += X * X;
+		Co += float3(X.x * X.y, X.x * X.z, X.y * X.z);
+	}
+	float3 Axis = (Cd.x >= Cd.y && Cd.x >= Cd.z) ? float3(Cd.x, Co.x, Co.y)
+		: ((Cd.y >= Cd.z) ? float3(Co.x, Cd.y, Co.z) : float3(Co.y, Co.z, Cd.z));
+	Axis = (dot(Axis, Axis) > 1e-24f) ? normalize(Axis) : float3(0.57735f, 0.57735f, 0.57735f);
+	for (uint It = 0; It < 8; ++It)
+	{
+		const float3 N = float3(
+			Cd.x * Axis.x + Co.x * Axis.y + Co.y * Axis.z,
+			Co.x * Axis.x + Cd.y * Axis.y + Co.z * Axis.z,
+			Co.y * Axis.x + Co.z * Axis.y + Cd.z * Axis.z);
+		const float L = length(N);
+		Axis = (L > 1e-12f) ? N / L : Axis;
+	}
+	return Axis;
+}
+
+// ---- BC4, BC5 and BC3 alpha (bit 128)
+
+// Entry I of a single-channel block. Eight values (alpha0 > alpha1): A0, A1, then (6 A0 + A1) / 7 ... (A0 + 6 A1) / 7.
+// Six values (alpha0 <= alpha1): A0, A1, (4 A0 + A1) / 5 ... (A0 + 4 A1) / 5, then 0 and 1.
+float BCAlphaEntry(uint I, float A0, float A1, bool bSix)
+{
+	if (I == 0u)
+	{
+		return A0;
+	}
+	if (I == 1u)
+	{
+		return A1;
+	}
+	if (bSix)
+	{
+		if (I >= 6u)
+		{
+			return (I == 7u) ? 1.0f : 0.0f;
+		}
+		return (float(6u - I) * A0 + float(I - 1u) * A1) * (1.0f / 5.0f);
+	}
+	return (float(8u - I) * A0 + float(I - 1u) * A1) * (1.0f / 7.0f);
+}
+
+// the weight of A0 in entry I (the 6-value mode's 0 and 1 have none)
+float BCAlphaWeight(uint I, bool bSix)
+{
+	if (I == 0u)
+	{
+		return 1.0f;
+	}
+	if (I == 1u)
+	{
+		return 0.0f;
+	}
+	return bSix ? float(6u - I) * (1.0f / 5.0f) : float(8u - I) * (1.0f / 7.0f);
+}
+
+uint BCNearestAlpha(float V, float A0, float A1, bool bSix, out float E)
+{
+	uint Best = 0u;
+	E = 1e30f;
+	for (uint I = 0; I < 8; ++I)
+	{
+		const float D = V - BCAlphaEntry(I, A0, A1, bSix);
+		if (D * D < E)
+		{
+			E = D * D;
+			Best = I;
+		}
+	}
+	return Best;
+}
+
+// From a start pair in one mode, round to 8 bits in the order that mode needs, assign each value its nearest entry and
+// refit the pair by least squares on the values that use it, keeping the lowest error (up to three passes). Equal
+// endpoints decode in the 6-value mode, so the mode is always read back from the rounded pair.
+float BCSearchAlpha(in float Texels[16], float A0, float A1, bool bSix, out uint BestQ0, out uint BestQ1)
+{
+	float BestErr = 1e30f;
+	BestQ0 = 0u;
+	BestQ1 = 0u;
+	for (uint Iter = 0; Iter < 3; ++Iter)
+	{
+		uint Q0 = uint(round(saturate(A0) * 255.0f));
+		uint Q1 = uint(round(saturate(A1) * 255.0f));
+		if (bSix ? (Q0 > Q1) : (Q0 < Q1))
+		{
+			const uint T = Q0;
+			Q0 = Q1;
+			Q1 = T;
+		}
+		const bool bSixNow = Q0 <= Q1;
+		const float F0 = float(Q0) * (1.0f / 255.0f);
+		const float F1 = float(Q1) * (1.0f / 255.0f);
+		float S00 = 0.0f;
+		float S01 = 0.0f;
+		float S11 = 0.0f;
+		float R0 = 0.0f;
+		float R1 = 0.0f;
+		float Err = 0.0f;
+		for (uint m = 0; m < 16; ++m)
+		{
+			float E;
+			const uint I = BCNearestAlpha(Texels[m], F0, F1, bSixNow, E);
+			Err += E;
+			if (!(bSixNow && I >= 6u))
+			{
+				const float W = BCAlphaWeight(I, bSixNow);
+				S00 += W * W;
+				S01 += W * (1.0f - W);
+				S11 += (1.0f - W) * (1.0f - W);
+				R0 += W * Texels[m];
+				R1 += (1.0f - W) * Texels[m];
+			}
+		}
+		if (Err < BestErr)
+		{
+			BestErr = Err;
+			BestQ0 = Q0;
+			BestQ1 = Q1;
+		}
+		const float Det = S00 * S11 - S01 * S01;
+		if (Iter == 2 || Det <= 1e-3f * S00 * S11)
+		{
+			break;
+		}
+		A0 = (S11 * R0 - S01 * R1) / Det;
+		A1 = (S00 * R1 - S01 * R0) / Det;
+	}
+	return BestErr;
+}
+
+// A BC4 block (also BC5's channels and BC3's alpha half) in the 8-value mode, and in the 6-value mode when the block
+// reaches 0 or 1 or spans little; the lower error wins. Same layout as CompressBC4Block.
+uint2 BCCompressAlphaFixed(in float Block[16])
+{
+	float Texels[16];
+	float Lo = 1.0f;
+	float Hi = 0.0f;
+	float Lo6 = 1.0f;
+	float Hi6 = 0.0f;
+	for (uint i = 0; i < 16; ++i)
+	{
+		const float V = saturate(Block[i]);
+		Texels[i] = V;
+		Lo = min(Lo, V);
+		Hi = max(Hi, V);
+		// the 6-value mode's pair spans the values its explicit 0 and 1 do not serve
+		if (V > 0.5f / 255.0f && V < 254.5f / 255.0f)
+		{
+			Lo6 = min(Lo6, V);
+			Hi6 = max(Hi6, V);
+		}
+	}
+	uint Q0, Q1;
+	const float Err8 = BCSearchAlpha(Texels, Hi, Lo, false, Q0, Q1);
+	if (Lo6 <= Hi6)
+	{
+		uint S0, S1;
+		const float Err6 = BCSearchAlpha(Texels, Lo6, Hi6, true, S0, S1);
+		if (Err6 < Err8)
+		{
+			Q0 = S0;
+			Q1 = S1;
+		}
+	}
+	const bool bSix = Q0 <= Q1;
+	const float F0 = float(Q0) * (1.0f / 255.0f);
+	const float F1 = float(Q1) * (1.0f / 255.0f);
+	uint2 Packed = uint2(Q0 | (Q1 << 8), 0u);
+	for (uint t = 0; t < 16; ++t)
+	{
+		float E;
+		const uint I = BCNearestAlpha(Texels[t], F0, F1, bSix, E);
+		if (t < 5u)
+		{
+			Packed.x |= I << (t * 3u + 16u);
+		}
+		else if (t == 5u)
+		{
+			Packed.x |= I << 31;
+			Packed.y |= I >> 1;
+		}
+		else
+		{
+			Packed.y |= I << (t * 3u - 16u);
+		}
+	}
+	return Packed;
+}
+
+#endif // BC_COMPRESSION_FIXES != 0
+
+// ---- Wrappers that use BCN_COMPRESS_QUALITY, for callers that don't pass a quality level
+
+// Compress a BC1 block
+uint2 CompressBC1Block( in float3 Block[16] )
+{
+	return BC1CompressBlock(Block, BCN_COMPRESS_QUALITY);
+}
+
+// Compress a BC1 block that will be sampled as sRGB
+// We expect linear colors as input and convert internally
+uint2 CompressBC1Block_SRGB( in float3 Block[16] )
+{
+	// Encode to sRGB first, then encode the results as BC1 - that matches how sampling works
+	// (decode to linear 8-bit values, then apply sRGB->linear conversion after)
+	float3 BlockSRGB[16];
+	for (int Index = 0; Index < 16; Index++)
+	{
+		BlockSRGB[Index] = LinearToSrgb(Block[Index]);
+	}
+
+	return CompressBC1Block(BlockSRGB);
+}
+
+// Compress a BC4 block
+uint2 CompressBC4Block( in float Block[16] )
+{
+#if (BC_COMPRESSION_FIXES & 128)
+	// a value above 1.0 wrapped into the neighbouring field (BC_COMPRESSION_FIXES bit 16)
+	for (uint FixIndex = 0; FixIndex < 16; ++FixIndex)
+	{
+		Block[FixIndex] = saturate(Block[FixIndex]);
+	}
+	return BCCompressAlphaFixed(Block);
+#else
+	return BC4CompressBlock(Block, BCN_COMPRESS_QUALITY);
+#endif
+}
+
+// Compress a BC3 block
+uint4 CompressBC3Block( in float3 BlockRGB[16], in float BlockA[16] )
+{
+	return uint4(CompressBC4Block(BlockA), CompressBC1Block(BlockRGB));
+}
+
+// Compress a BC3 block that will be sampled as sRGB
+// We expect linear colors as input and convert internally
+uint4 CompressBC3Block_SRGB( in float3 BlockRGB[16], in float BlockA[16] )
+{
+	return uint4(CompressBC4Block(BlockA), CompressBC1Block_SRGB(BlockRGB));
+}
+
+// Compress a BC5 block
+uint4 CompressBC5Block( in float BlockU[16], in float BlockV[16] )
+{
+	return uint4(CompressBC4Block(BlockU), CompressBC4Block(BlockV));
+}
+
+// Convert a linear RGB block to YCoCg and compress a BC3 block 
+uint4 CompressBC3BlockYCoCg(in float3 Block[16])
+{
+	return BC3YCoCgCompressBlock(Block, BCN_COMPRESS_QUALITY);
+}
+
+// ---- BC6H
+
+float3 Quantize10(float3 X)
+{
+	return (f32tof16(X) * 1024.0f) / (0x7bff + 1.0f);
+}
+
+uint ComputeIndexBC6HIndex(float3 Color, float3 BlockVector, float EndPoint0Pos, float EndPoint1Pos)
+{
+	float Pos = (float)f32tof16(dot(Color, BlockVector));
+	float NormalizedPos = saturate((Pos - EndPoint0Pos) / (EndPoint1Pos - EndPoint0Pos));
+	return (uint)clamp(NormalizedPos * 14.93333f + 0.03333f + 0.5f, 0.0f, 15.0f);
+}
+
+// Compress a BC6H block. Evaluates only mode 11 for performance
+uint4 CompressBC6HBlock(in float3 BlockRGB[16])
+{
+#if (BC_COMPRESSION_FIXES & 16)
+	// mode 11 is unsigned: a negative value sets f32tof16's sign bit and one past the half range gives 0x7C00, either of
+	// which spilled into the next 10-bit endpoint field; NaN becomes 0 (BC_COMPRESSION_FIXES bit 16)
+	for (uint FixIndex = 0; FixIndex < 16; ++FixIndex)
+	{
+		const float3 C = BlockRGB[FixIndex];
+		BlockRGB[FixIndex] = float3(C.x >= 0.0f ? min(C.x, 65504.0f) : 0.0f, C.y >= 0.0f ? min(C.y, 65504.0f) : 0.0f,
+			C.z >= 0.0f ? min(C.z, 65504.0f) : 0.0f);
+	}
+#endif
+	// Compute initial endpoints
+	float3 BlockMin = BlockRGB[0];
+	float3 BlockMax = BlockRGB[0];
+	{
+		for (uint TexelIndex = 1; TexelIndex < 16; ++TexelIndex)
+		{
+			BlockMin = min(BlockMin, BlockRGB[TexelIndex]);
+			BlockMax = max(BlockMax, BlockRGB[TexelIndex]);
+		}
+	}
+
+	float3 BlockVector = BlockMax - BlockMin;
+	BlockVector = BlockVector / (BlockVector.x + BlockVector.y + BlockVector.z);
+
+	float3 Endpoint0 = Quantize10(BlockMin);
+	float3 Endpoint1 = Quantize10(BlockMax);
+	float EndPoint0Pos = (float)f32tof16(dot(BlockMin, BlockVector));
+	float EndPoint1Pos = (float)f32tof16(dot(BlockMax, BlockVector));
+
+	// Check if endpoint swap is required
+	uint FixupIndex = ComputeIndexBC6HIndex(BlockRGB[0], BlockVector, EndPoint0Pos, EndPoint1Pos);
+	if (FixupIndex > 7)
+	{
+		Swap(EndPoint0Pos, EndPoint1Pos);
+		Swap(Endpoint0, Endpoint1);
+	}
+
+	// Compute indices
+	uint Indices[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	for (uint TexelIndex = 0; TexelIndex < 16; ++TexelIndex)
+	{
+		Indices[TexelIndex] = ComputeIndexBC6HIndex(BlockRGB[TexelIndex], BlockVector, EndPoint0Pos, EndPoint1Pos);
+	}
+
+	uint4 Block = 0;
+	{
+		// Encode mode 11 block
+		Block.x = 0x03;
+
+		// Encode endpoints
+		Block.x |= (uint)Endpoint0.x << 5;
+		Block.x |= (uint)Endpoint0.y << 15;
+		Block.x |= (uint)Endpoint0.z << 25;
+		Block.y |= (uint)Endpoint0.z >> 7;
+		Block.y |= (uint)Endpoint1.x << 3;
+		Block.y |= (uint)Endpoint1.y << 13;
+		Block.y |= (uint)Endpoint1.z << 23;
+		Block.z |= (uint)Endpoint1.z >> 9;
+
+		// Encode indices
+		Block.z |= Indices[0] << 1;
+		Block.z |= Indices[1] << 4;
+		Block.z |= Indices[2] << 8;
+		Block.z |= Indices[3] << 12;
+		Block.z |= Indices[4] << 16;
+		Block.z |= Indices[5] << 20;
+		Block.z |= Indices[6] << 24;
+		Block.z |= Indices[7] << 28;
+		Block.w |= Indices[8] << 0;
+		Block.w |= Indices[9] << 4;
+		Block.w |= Indices[10] << 8;
+		Block.w |= Indices[11] << 12;
+		Block.w |= Indices[12] << 16;
+		Block.w |= Indices[13] << 20;
+		Block.w |= Indices[14] << 24;
+		Block.w |= Indices[15] << 28;
+	}
+
+	return Block;
+}
+
+// ---- BC7
+
+#if (BC_COMPRESSION_FIXES & (1 | 64))
+
+// ---- BC7 mode 6 (bits 1 and 64 of BC_COMPRESSION_FIXES, see the top of the file)
+
+// The 7-bit endpoint and its shared p-bit that best rebuild X * 255 (mode 6 stores 7 bits per channel plus one p-bit per
+// endpoint: 8-bit precision). Without bAlpha the alpha channel takes no part in the p-bit's choice and its 7 bits are 127,
+// so alpha decodes as 254 or 255.
+uint4 BCQuantize7P(float4 X, bool bAlpha, out uint P)
+{
+	const float4 E = saturate(X) * 255.0f;
+	const uint4 Q0 = uint4(clamp(round(E * 0.5f), 0.0f, 127.0f));
+	const uint4 Q1 = uint4(clamp(round((E - 1.0f) * 0.5f), 0.0f, 127.0f));
+	float4 D0 = float4(Q0 * 2u) - E;
+	float4 D1 = float4(Q1 * 2u + 1u) - E;
+	if (!bAlpha)
+	{
+		D0.w = 0.0f;
+		D1.w = 0.0f;
+	}
+	P = (dot(D1, D1) < dot(D0, D0)) ? 1u : 0u;
+	uint4 Q = (P == 1u) ? Q1 : Q0;
+	if (!bAlpha)
+	{
+		Q.w = 127u;
+	}
+	return Q;
+}
+
+// the 7-bit endpoint with a given p-bit nearest to X * 255
+uint4 BCQuantize7WithP(float4 X, bool bAlpha, uint P)
+{
+	const float4 E = saturate(X) * 255.0f;
+	uint4 Q = uint4(clamp(round((E - float(P)) * 0.5f), 0.0f, 127.0f));
+	if (!bAlpha)
+	{
+		Q.w = 127u;
+	}
+	return Q;
+}
+
+float4 BCDequant7P(uint4 Q, uint P)
+{
+	return float4(Q * 2u + P) * (1.0f / 255.0f);
+}
+
+// the weights of the 4-bit indices, in 64ths
+static const uint BC7Weights4[16] = { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 };
+
+uint BC7Weight4(uint I)
+{
+	return BC7Weights4[I];
+}
+
+// the 4-bit index whose weight is nearest to T (0 at endpoint 0, 1 at endpoint 1): T * 64 against the weights' midpoints
+uint BC7Index4(float T)
+{
+	const float T64 = T * 64.0f;
+	uint I = 0u;
+	I += (T64 > 2.0f) ? 1u : 0u;
+	I += (T64 > 6.5f) ? 1u : 0u;
+	I += (T64 > 11.0f) ? 1u : 0u;
+	I += (T64 > 15.0f) ? 1u : 0u;
+	I += (T64 > 19.0f) ? 1u : 0u;
+	I += (T64 > 23.5f) ? 1u : 0u;
+	I += (T64 > 28.0f) ? 1u : 0u;
+	I += (T64 > 32.0f) ? 1u : 0u;
+	I += (T64 > 36.0f) ? 1u : 0u;
+	I += (T64 > 40.5f) ? 1u : 0u;
+	I += (T64 > 45.0f) ? 1u : 0u;
+	I += (T64 > 49.0f) ? 1u : 0u;
+	I += (T64 > 53.0f) ? 1u : 0u;
+	I += (T64 > 57.5f) ? 1u : 0u;
+	I += (T64 > 62.0f) ? 1u : 0u;
+	return I;
+}
+
+// Each texel's index against the pair E0, E1 (the palette lies on the segment, so the nearest entry is the one nearest to
+// the texel's projection on it) and the block's squared error; without bAlpha the alpha channel counts nowhere.
+float BC7Indices(in float4 Texels[16], float4 E0, float4 E1, bool bAlpha, out uint Idx[16])
+{
+	float4 V = E1 - E0;
+	if (!bAlpha)
+	{
+		V.w = 0.0f;
+	}
+	const float L = dot(V, V);
+	float Err = 0.0f;
+	for (uint t = 0; t < 16; ++t)
+	{
+		float4 D = Texels[t] - E0;
+		if (!bAlpha)
+		{
+			D.w = 0.0f;
+		}
+		const float T = (L > 0.0f) ? saturate(dot(D, V) / L) : 0.0f;
+		const uint I = BC7Index4(T);
+		Idx[t] = I;
+		const float4 R = D - V * (float(BC7Weight4(I)) * (1.0f / 64.0f));
+		Err += dot(R, R);
+	}
+	return Err;
+}
+
+// The pair that minimises the squared error for fixed indices (least squares on the exact weights). False when every
+// texel takes one weight (the system is singular; in float32 the determinant is then cancellation noise: a relative test).
+bool BC7Refit(in float4 Texels[16], in uint Idx[16], bool bAlpha, inout float4 Lo, inout float4 Hi)
+{
+	float AA = 0.0f;
+	float AB = 0.0f;
+	float BB = 0.0f;
+	float4 AX = 0.0f;
+	float4 BX = 0.0f;
+	for (uint t = 0; t < 16; ++t)
+	{
+		const float B = float(BC7Weight4(Idx[t])) * (1.0f / 64.0f);
+		const float A = 1.0f - B;
+		AA += A * A;
+		AB += A * B;
+		BB += B * B;
+		AX += A * Texels[t];
+		BX += B * Texels[t];
+	}
+	const float Det = AA * BB - AB * AB;
+	if (Det <= 1e-3f * AA * BB)
+	{
+		return false;
+	}
+	Lo = saturate((AX * BB - BX * AB) / Det);
+	Hi = saturate((BX * AA - AX * AB) / Det);
+	if (!bAlpha)
+	{
+		Lo.w = 1.0f;
+		Hi.w = 1.0f;
+	}
+	return true;
+}
+
+uint4 BC7PackMode6(uint4 Q0, uint P0, uint4 Q1, uint P1, in uint Idx[16])
+{
+	uint4 Block = uint4(0x40u, 0u, 0u, 0u);
+	Block.x |= Q0.x << 7;
+	Block.x |= Q1.x << 14;
+	Block.x |= Q0.y << 21;
+	Block.x |= Q1.y << 28;
+	Block.y |= Q1.y >> 4;
+	Block.y |= Q0.z << 3;
+	Block.y |= Q1.z << 10;
+	Block.y |= Q0.w << 17;
+	Block.y |= Q1.w << 24;
+	Block.y |= P0 << 31;
+	Block.z |= P1;
+	Block.z |= Idx[0] << 1;
+	for (uint k = 1; k < 8; ++k)
+	{
+		Block.z |= Idx[k] << (k * 4u);
+	}
+	for (uint k2 = 8; k2 < 16; ++k2)
+	{
+		Block.w |= Idx[k2] << ((k2 - 8u) * 4u);
+	}
+	return Block;
+}
+
+// BC7 mode 6 for an RGB block (bAlpha false: alpha decodes as 254 or 255) or an RGBA block. Start: the colours' principal
+// axis, alpha's range paired with it by the sign of their covariance; one least-squares refit of the start's indices; the
+// endpoints rounded with their p-bits; indices against the decoded endpoints. Bit 64 then refits twice more and tries the
+// four p-bit pairs, keeping the lowest error. The first index is stored with 3 bits, so the pair is swapped when it needs
+// the upper half.
+uint4 BCCompressBC7Fixed(in float4 Block[16], bool bAlpha)
+{
+	float4 Texels[16];
+	float3 Rgb[16];
+	float AMin = 1.0f;
+	float AMax = 0.0f;
+	float AMean = 0.0f;
+	for (uint i = 0; i < 16; ++i)
+	{
+		Texels[i] = saturate(Block[i]);
+		if (!bAlpha)
+		{
+			Texels[i].w = 1.0f;
+		}
+		Rgb[i] = Texels[i].rgb;
+		AMin = min(AMin, Texels[i].w);
+		AMax = max(AMax, Texels[i].w);
+		AMean += Texels[i].w * (1.0f / 16.0f);
+	}
+	float3 Mean;
+	const float3 Axis = BCPrincipalAxis(Rgb, Mean);
+	float TMin = 1e30f;
+	float TMax = -1e30f;
+	float AT = 0.0f;
+	for (uint k = 0; k < 16; ++k)
+	{
+		const float T = dot(Rgb[k] - Mean, Axis);
+		TMin = min(TMin, T);
+		TMax = max(TMax, T);
+		AT += (Texels[k].w - AMean) * T;
+	}
+	float4 Lo = float4(saturate(Mean + Axis * TMin), AT >= 0.0f ? AMin : AMax);
+	float4 Hi = float4(saturate(Mean + Axis * TMax), AT >= 0.0f ? AMax : AMin);
+
+	uint Idx[16];
+	BC7Indices(Texels, Lo, Hi, bAlpha, Idx);
+	BC7Refit(Texels, Idx, bAlpha, Lo, Hi);
+
+	float BestErr = 1e30f;
+	uint4 BestQ0 = 0u;
+	uint4 BestQ1 = 0u;
+	uint BestP0 = 0u;
+	uint BestP1 = 0u;
+	uint BestIdx[16];
+	float4 BestLo = Lo;
+	float4 BestHi = Hi;
+#if (BC_COMPRESSION_FIXES & 64)
+	const uint NumPasses = 3u;
+#else
+	const uint NumPasses = 1u;
+#endif
+	for (uint Iter = 0; Iter < NumPasses; ++Iter)
+	{
+		uint P0, P1;
+		const uint4 Q0 = BCQuantize7P(Lo, bAlpha, P0);
+		const uint4 Q1 = BCQuantize7P(Hi, bAlpha, P1);
+		const float Err = BC7Indices(Texels, BCDequant7P(Q0, P0), BCDequant7P(Q1, P1), bAlpha, Idx);
+		if (Err < BestErr)
+		{
+			BestErr = Err;
+			BestQ0 = Q0;
+			BestQ1 = Q1;
+			BestP0 = P0;
+			BestP1 = P1;
+			BestIdx = Idx;
+			BestLo = Lo;
+			BestHi = Hi;
+		}
+		if (Iter + 1u == NumPasses || !BC7Refit(Texels, Idx, bAlpha, Lo, Hi))
+		{
+			break;
+		}
+	}
+#if (BC_COMPRESSION_FIXES & 64)
+	// the four p-bit pairs around the best unquantized pair
+	for (uint PP = 0; PP < 4; ++PP)
+	{
+		const uint P0 = PP & 1u;
+		const uint P1 = PP >> 1;
+		const uint4 Q0 = BCQuantize7WithP(BestLo, bAlpha, P0);
+		const uint4 Q1 = BCQuantize7WithP(BestHi, bAlpha, P1);
+		const float Err = BC7Indices(Texels, BCDequant7P(Q0, P0), BCDequant7P(Q1, P1), bAlpha, Idx);
+		if (Err < BestErr)
+		{
+			BestErr = Err;
+			BestQ0 = Q0;
+			BestQ1 = Q1;
+			BestP0 = P0;
+			BestP1 = P1;
+			BestIdx = Idx;
+		}
+	}
+#endif
+	if (BestIdx[0] > 7u)
+	{
+		const uint4 TQ = BestQ0;
+		BestQ0 = BestQ1;
+		BestQ1 = TQ;
+		const uint TP = BestP0;
+		BestP0 = BestP1;
+		BestP1 = TP;
+		for (uint t = 0; t < 16; ++t)
+		{
+			BestIdx[t] = 15u - BestIdx[t];
+		}
+	}
+	return BC7PackMode6(BestQ0, BestP0, BestQ1, BestP1, BestIdx);
+}
+
+#endif // BC_COMPRESSION_FIXES & (1 | 64)
+
+uint3 Quantize7(float3 X)
+{
+	return (uint3(X * 0xFF)) >> 1;
+}
+
+uint ComputeBC7Index(float3 Color, float3 BlockVector, float EndPoint0Pos, float EndPoint1Pos)
+{
+	float Pos = dot(Color, BlockVector);
+	float NormalizedPos = saturate((Pos - EndPoint0Pos) / (EndPoint1Pos - EndPoint0Pos));
+	return (uint)clamp(NormalizedPos * 14.93333f + 0.03333f + 0.5f, 0.0f, 15.0f);
+}
+
+// Least squares optimization to find best endpoints for the selected block indices in a mode 6 BC7 block
+void OptimizeEndpointsBC7(float3 Texels[16], inout float3 BlockMin, inout float3 BlockMax)
+{
+	float3 BlockVector = BlockMax - BlockMin;
+
+	float EndPoint0Pos = dot(BlockMin, BlockVector);
+	float EndPoint1Pos = dot(BlockMax, BlockVector);
+
+	float3 AlphaTexelSum = 0.0f;
+	float3 BetaTexelSum = 0.0f;
+	float AlphaBetaSum = 0.0f;
+	float AlphaSqSum = 0.0f;
+	float BetaSqSum = 0.0f;
+
+	for (uint TexelIndex = 0; TexelIndex < 16; ++TexelIndex)
+	{
+		uint Index = ComputeBC7Index(Texels[TexelIndex], BlockVector, EndPoint0Pos, EndPoint1Pos);
+
+		float Beta = saturate(Index / 15.0f);
+		float Alpha = 1.0f - Beta;
+
+		AlphaTexelSum += Alpha * Texels[TexelIndex];
+		BetaTexelSum += Beta * Texels[TexelIndex];
+
+		AlphaBetaSum += Alpha * Beta;
+
+		AlphaSqSum += Alpha * Alpha;
+		BetaSqSum += Beta * Beta;
+	}
+
+	float Det = AlphaSqSum * BetaSqSum - AlphaBetaSum * AlphaBetaSum;
+
+	if (abs(Det) > 0.1f)
+	{
+		float RcpDet = rcp(Det);
+		BlockMin = saturate(RcpDet * (AlphaTexelSum * BetaSqSum - BetaTexelSum * AlphaBetaSum));
+		BlockMax = saturate(RcpDet * (BetaTexelSum * AlphaSqSum - AlphaTexelSum * AlphaBetaSum));
+	}
+}
+
+// Compress a BC7 color only block. Evaluates only mode 6 for performance
+uint4 CompressBC7Block(in float3 BlockRGB[16])
+{
+#if (BC_COMPRESSION_FIXES & (1 | 64))
+	float4 BlockRGBA[16];
+	for (uint i = 0; i < 16; ++i)
+	{
+		BlockRGBA[i] = float4(BlockRGB[i], 1.0f);
+	}
+	return BCCompressBC7Fixed(BlockRGBA, false);
+#else
+	// Compute initial endpoints
+	float3 BlockMin = BlockRGB[0];
+	float3 BlockMax = BlockRGB[0];
+	{
+		for (uint TexelIndex = 1; TexelIndex < 16; ++TexelIndex)
+		{
+			BlockMin = min(BlockMin, BlockRGB[TexelIndex]);
+			BlockMax = max(BlockMax, BlockRGB[TexelIndex]);
+		}
+	}
+
+	#if LEAST_SQUARES_ENDPOINT_OPTIMIZATION
+	{
+		OptimizeEndpointsBC7(BlockRGB, BlockMin, BlockMax);
+	}
+	#endif
+
+	float3 BlockVector = BlockMax - BlockMin;
+
+	uint3 Endpoint0 = Quantize7(BlockMin);
+	uint3 Endpoint1 = Quantize7(BlockMax);
+	float EndPoint0Pos = dot(BlockMin, BlockVector);
+	float EndPoint1Pos = dot(BlockMax, BlockVector);
+
+	// Check if endpoint swap is required
+	uint FixupIndex = ComputeBC7Index(BlockRGB[0], BlockVector, EndPoint0Pos, EndPoint1Pos);
+	if (FixupIndex > 7)
+	{
+		Swap(EndPoint0Pos, EndPoint1Pos);
+		Swap(Endpoint0, Endpoint1);
+	}
+
+	// Compute indices
+	uint Indices[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	for (uint TexelIndex = 0; TexelIndex < 16; ++TexelIndex)
+	{
+		Indices[TexelIndex] = ComputeBC7Index(BlockRGB[TexelIndex], BlockVector, EndPoint0Pos, EndPoint1Pos);
+	}
+
+	uint4 Block = 0;
+	Block.x = 0;
+	Block.y = 0;
+	Block.z = 0;
+	Block.w = 0;
+	{
+		// Encode mode 6 block
+		Block.x = 0x40;
+
+		// Encode endpoints
+		Block.x |= Endpoint0.x << 7;
+		Block.x |= Endpoint1.x << 14;
+		Block.x |= Endpoint0.y << 21;
+		Block.x |= Endpoint1.y << 28;
+		Block.y |= Endpoint1.y >> 4;
+		Block.y |= Endpoint0.z << 3;
+		Block.y |= Endpoint1.z << 10;
+
+		// Encode endpoint p-bit
+
+		// Encode indices
+		Block.z |= Indices[0] << 1;
+		Block.z |= Indices[1] << 4;
+		Block.z |= Indices[2] << 8;
+		Block.z |= Indices[3] << 12;
+		Block.z |= Indices[4] << 16;
+		Block.z |= Indices[5] << 20;
+		Block.z |= Indices[6] << 24;
+		Block.z |= Indices[7] << 28;
+		Block.w |= Indices[8] << 0;
+		Block.w |= Indices[9] << 4;
+		Block.w |= Indices[10] << 8;
+		Block.w |= Indices[11] << 12;
+		Block.w |= Indices[12] << 16;
+		Block.w |= Indices[13] << 20;
+		Block.w |= Indices[14] << 24;
+		Block.w |= Indices[15] << 28;
+	}
+
+	return Block;
+#endif
+}
+
+uint4 Quantize7A(float4 X)
+{
+	return (uint4(X * 0xFF)) >> 1;
+}
+
+uint ComputeBC7AIndex(float4 Color, float4 BlockVector, float EndPoint0Pos, float EndPoint1Pos)
+{
+	float Pos = dot(Color, BlockVector);
+	float NormalizedPos = saturate((Pos - EndPoint0Pos) / (EndPoint1Pos - EndPoint0Pos));
+	return (uint)clamp(NormalizedPos * 14.93333f + 0.03333f + 0.5f, 0.0f, 15.0f);
+}
+
+// Least squares optimization to find best endpoints for the selected block indices in a mode 6 BC7 block
+void OptimizeEndpointsBC7A(float4 Texels[16], inout float4 BlockMin, inout float4 BlockMax)
+{
+	float4 BlockVector = BlockMax - BlockMin;
+
+	float EndPoint0Pos = dot(BlockMin, BlockVector);
+	float EndPoint1Pos = dot(BlockMax, BlockVector);
+
+	float4 AlphaTexelSum = 0.0f;
+	float4 BetaTexelSum = 0.0f;
+	float AlphaBetaSum = 0.0f;
+	float AlphaSqSum = 0.0f;
+	float BetaSqSum = 0.0f;
+
+	for (uint TexelIndex = 0; TexelIndex < 16; ++TexelIndex)
+	{
+		uint Index = ComputeBC7AIndex(Texels[TexelIndex], BlockVector, EndPoint0Pos, EndPoint1Pos);
+
+		float Beta = saturate(Index / 15.0f);
+		float Alpha = 1.0f - Beta;
+
+		AlphaTexelSum += Alpha * Texels[TexelIndex];
+		BetaTexelSum += Beta * Texels[TexelIndex];
+
+		AlphaBetaSum += Alpha * Beta;
+
+		AlphaSqSum += Alpha * Alpha;
+		BetaSqSum += Beta * Beta;
+	}
+
+	float Det = AlphaSqSum * BetaSqSum - AlphaBetaSum * AlphaBetaSum;
+
+	if (abs(Det) > 0.1f)
+	{
+		float RcpDet = rcp(Det);
+		BlockMin = saturate(RcpDet * (AlphaTexelSum * BetaSqSum - BetaTexelSum * AlphaBetaSum));
+		BlockMax = saturate(RcpDet * (BetaTexelSum * AlphaSqSum - AlphaTexelSum * AlphaBetaSum));
+	}
+}
+
+// Compress a BC7 color only block. Evaluates only mode 6 for performance
+uint4 CompressBC7ABlock(in float4 BlockRGBA[16])
+{
+#if (BC_COMPRESSION_FIXES & (1 | 64))
+	return BCCompressBC7Fixed(BlockRGBA, true);
+#else
+	// Compute initial endpoints
+	float4 BlockMin = BlockRGBA[0];
+	float4 BlockMax = BlockRGBA[0];
+	{
+		for (uint TexelIndex = 1; TexelIndex < 16; ++TexelIndex)
+		{
+			BlockMin = min(BlockMin, BlockRGBA[TexelIndex]);
+			BlockMax = max(BlockMax, BlockRGBA[TexelIndex]);
+		}
+	}
+
+	#if LEAST_SQUARES_ENDPOINT_OPTIMIZATION
+	{
+		OptimizeEndpointsBC7A(BlockRGBA, BlockMin, BlockMax);
+	}
+	#endif
+
+	float4 BlockVector = BlockMax - BlockMin;
+	uint4 Endpoint0 = Quantize7A(BlockMin);
+	uint4 Endpoint1 = Quantize7A(BlockMax);
+	float EndPoint0Pos = dot(BlockMin, BlockVector);
+	float EndPoint1Pos = dot(BlockMax, BlockVector);
+
+	// Check if endpoint swap is required
+	uint FixupIndex = ComputeBC7AIndex(BlockRGBA[0], BlockVector, EndPoint0Pos, EndPoint1Pos);
+	if (FixupIndex > 7)
+	{
+		Swap(EndPoint0Pos, EndPoint1Pos);
+		Swap(Endpoint0, Endpoint1);
+	}
+
+	// Compute indices
+	uint Indices[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	for (uint TexelIndex = 0; TexelIndex < 16; ++TexelIndex)
+	{
+		Indices[TexelIndex] = ComputeBC7AIndex(BlockRGBA[TexelIndex], BlockVector, EndPoint0Pos, EndPoint1Pos);
+	}
+
+	uint4 Block = 0;
+	Block.x = 0;
+	Block.y = 0;
+	Block.z = 0;
+	Block.w = 0;
+	{
+		// Encode mode 6 block
+		Block.x = 0x40;
+
+		// Encode endpoints
+		Block.x |= Endpoint0.x << 7;
+		Block.x |= Endpoint1.x << 14;
+		Block.x |= Endpoint0.y << 21;
+		Block.x |= Endpoint1.y << 28;
+		Block.y |= Endpoint1.y >> 4;
+		Block.y |= Endpoint0.z << 3;
+		Block.y |= Endpoint1.z << 10;
+		Block.y |= Endpoint0.w << 17;
+		Block.y |= Endpoint1.w << 24;
+
+		// Encode endpoint p-bit
+
+		// Encode indices
+		Block.z |= Indices[0] << 1;
+		Block.z |= Indices[1] << 4;
+		Block.z |= Indices[2] << 8;
+		Block.z |= Indices[3] << 12;
+		Block.z |= Indices[4] << 16;
+		Block.z |= Indices[5] << 20;
+		Block.z |= Indices[6] << 24;
+		Block.z |= Indices[7] << 28;
+		Block.w |= Indices[8] << 0;
+		Block.w |= Indices[9] << 4;
+		Block.w |= Indices[10] << 8;
+		Block.w |= Indices[11] << 12;
+		Block.w |= Indices[12] << 16;
+		Block.w |= Indices[13] << 20;
+		Block.w |= Indices[14] << 24;
+		Block.w |= Indices[15] << 28;
+	}
+
+	return Block;
+#endif
+}

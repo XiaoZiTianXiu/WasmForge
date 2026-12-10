@@ -1,0 +1,233 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "NaniteDataDecode.ush"
+#include "NaniteCullingQueue.ush"
+#include "NaniteHierarchyTraversalCommon.ush"
+
+#include "NaniteCulling.ush"
+
+#ifndef CULLING_TYPE
+	#error "CULLING_TYPE must be defined."
+#endif
+
+#include "../Common.ush"
+#include "../WaveOpUtil.ush"
+#include "../ComputeShaderUtils.ush"
+
+// The simple class compiles out the features IsComplexNodeClass excludes. Class is per instance, so a subtree never changes class mid-traversal.
+#ifndef NANITE_CULLING_SIMPLE
+	#define NANITE_CULLING_SIMPLE 0
+#endif
+#define NANITE_CULLING_COMPLEX (!NANITE_CULLING_SIMPLE)
+
+#define NANITE_CULLING_CLASS_INDEX NANITE_CULLING_SIMPLE
+
+#ifndef NANITE_SIMPLE_CLUSTER_CULL_DISPATCH_SIZE
+	#define NANITE_SIMPLE_CLUSTER_CULL_DISPATCH_SIZE 64
+#endif
+#ifndef NANITE_COMPLEX_CLUSTER_CULL_DISPATCH_SIZE
+	#define NANITE_COMPLEX_CLUSTER_CULL_DISPATCH_SIZE 64
+#endif
+
+#ifndef NANITE_TRAVERSAL_OUTPUT_CLUSTERS
+	#define NANITE_TRAVERSAL_OUTPUT_CLUSTERS 1
+#endif
+
+#if NANITE_CULLING_SIMPLE
+	#define NANITE_CLUSTER_CULL_DISPATCH_SIZE NANITE_SIMPLE_CLUSTER_CULL_DISPATCH_SIZE
+#else
+	#define NANITE_CLUSTER_CULL_DISPATCH_SIZE NANITE_COMPLEX_CLUSTER_CULL_DISPATCH_SIZE
+#endif
+
+#if CULLING_TYPE == NANITE_CULLING_TYPE_NODES
+	#define NANITE_CULLING_GROUP_SIZE NANITE_NODE_CULLING_GROUP_SIZE
+#elif CULLING_TYPE == NANITE_CULLING_TYPE_CLUSTERS
+	#define NANITE_CULLING_GROUP_SIZE NANITE_CLUSTER_CULL_DISPATCH_SIZE
+#else
+	#error "Unsupported CULLING_TYPE"
+#endif
+
+ByteAddressBuffer				CurrentNodeIndirectArgs;
+RWByteAddressBuffer				NextNodeIndirectArgs;
+RWByteAddressBuffer				OutClusterCullArgs;
+uint							NodeLevel;
+
+void UpdateClusterCullArgs(uint ClusterEnd)
+{
+	if (WaveIsFirstLane())
+	{
+		InterlockedMaxArg(OutClusterCullArgs, NANITE_CULLING_CLASS_INDEX * 4u,
+			(ClusterEnd + NANITE_CLUSTER_CULL_DISPATCH_SIZE - 1u) / NANITE_CLUSTER_CULL_DISPATCH_SIZE);
+	}
+}
+
+template<typename FNaniteTraversalCallback>
+void NodeCull(uint GroupID, uint GroupIndex)
+{
+	const uint CurrentArgOffset			= NANITE_NODE_CULLING_ARG_OFFSET(NANITE_CULLING_CLASS_INDEX, NodeLevel);
+	const uint NumNodes					= LoadArg(CurrentNodeIndirectArgs, CurrentArgOffset + 3u);
+	const uint LevelStartIndex			= LoadArg(CurrentNodeIndirectArgs, CurrentArgOffset + 4u);
+	const uint LevelEndIndex			= min(LevelStartIndex + NumNodes, MaxNodes);
+
+	if (GroupID == 0u && GroupIndex == 0u)
+	{
+		StoreArg(NextNodeIndirectArgs, NANITE_NODE_CULLING_ARG_OFFSET(NANITE_CULLING_CLASS_INDEX, NodeLevel + 1u) + 4u, LevelEndIndex);
+	}
+
+	const FNodeCullSplit Split			= GetNodeCullSplit(NumNodes);
+	const uint BaseDepth				= Split.BaseDepth;
+	const uint UpgradedGroups			= Split.UpgradedGroups;
+	const uint Depth					= (GroupID < UpgradedGroups) ? (BaseDepth + 1u) : BaseDepth;
+	const uint LaneBits					= NANITE_MAX_BVH_NODE_FANOUT_BITS * Depth;
+	const uint LocalNode				= GroupIndex >> LaneBits;
+
+	const uint BaseNodesPerGroup		= uint(NANITE_NODE_CULLING_GROUP_SIZE) >> (NANITE_MAX_BVH_NODE_FANOUT_BITS * BaseDepth);
+	const uint UpgradedNodesPerGroup	= BaseNodesPerGroup >> NANITE_MAX_BVH_NODE_FANOUT_BITS;
+	const uint GroupNodeOffset			= GroupID * BaseNodesPerGroup - min(GroupID, UpgradedGroups) * (BaseNodesPerGroup - UpgradedNodesPerGroup);
+	const uint RootIndex				= LevelStartIndex + GroupNodeOffset + LocalNode;
+	const bool bNodeValid				= RootIndex < LevelEndIndex;
+	const uint NodeStreamIndex			= min(RootIndex, LevelEndIndex - 1u);
+
+	FNaniteTraversalCallback TraversalCallback;
+	TraversalCallback.Init(MapNodeStreamIndex<NANITE_CULLING_CLASS_INDEX>(NodeStreamIndex));
+
+	const uint HierarchyOffset			= TraversalCallback.GetHierarchyBaseOffset();
+	const uint InitialBelowBits 		= NANITE_MAX_BVH_NODE_FANOUT_BITS * (Depth - 1u);
+
+	uint ParentRef						= TraversalCallback.CandidateNode.NodeIndex;
+	uint ParentOffset					= GetHierarchyNodeOffset(HierarchyOffset, ParentRef);
+	uint ChildIndex						= (GroupIndex >> InitialBelowBits) & NANITE_MAX_BVH_NODE_FANOUT_MASK;
+	bool bFrontierValid 				= bNodeValid;
+
+#if CULLING_PASS == CULLING_PASS_OCCLUSION_POST
+	bFrontierValid = bFrontierValid && (TraversalCallback.CandidateNode.EnabledBitmask & (1u << ChildIndex)) != 0u;
+#endif
+
+	bool bWalking = bFrontierValid;		// Keep the unrolled walk predicated. Divergent breaks regress codegen.
+
+	BRANCH
+	if (Depth > 1u)
+	{
+		UNROLL
+		for (uint AncestorLevel = 0u; AncestorLevel < NANITE_NODE_MAX_LEVELS_PER_DISPATCH - 1u; AncestorLevel++)
+		{
+			BRANCH
+			if (bWalking && AncestorLevel + 1u < Depth)
+			{
+				const uint BelowBits = NANITE_MAX_BVH_NODE_FANOUT_BITS * (Depth - 1u - AncestorLevel);
+				const FHierarchyNodeSlice Slice = GetHierarchyNodeSlice(ParentOffset, ChildIndex);
+
+				// Stop at the transition; the next dispatch can continue descending with its carried assembly state.
+				const bool bStopDescent = NANITE_CULLING_COMPLEX && IsValidHierarchyAssemblyTransformIndex(Slice.AssemblyTransformIndex);
+
+				if (!Slice.bLoaded || Slice.bLeaf || bStopDescent)
+				{
+					bWalking = false;
+					bFrontierValid = (GroupIndex & ((1u << BelowBits) - 1u)) == 0u;
+				}
+				else
+				{
+					// LOD bounds and errors are monotonic by construction. Defer their test to the frontier. Following loaded internal nodes has no external side effects.
+					ParentRef = Slice.ChildStartReference;
+					ParentOffset = GetHierarchyNodeOffset(HierarchyOffset, ParentRef);
+					ChildIndex = (GroupIndex >> (BelowBits - NANITE_MAX_BVH_NODE_FANOUT_BITS)) & NANITE_MAX_BVH_NODE_FANOUT_MASK;
+
+				#if CULLING_PASS == CULLING_PASS_OCCLUSION_POST
+					TraversalCallback.CandidateNode.Flags |= NANITE_CULLING_FLAG_TEST_LOD;
+				#endif
+				}
+			}
+		}
+	}
+
+	BRANCH
+	if (bFrontierValid)
+	{
+		const FHierarchyNodeSlice FrontierSlice = GetHierarchyNodeSlice(ParentOffset, ChildIndex);
+
+		const bool bOutput = TraversalCallback.ShouldVisitChild(FrontierSlice, FrontierSlice.bEnabled) && FrontierSlice.bLoaded;
+
+		TraversalCallback.RequestNodeStreaming(FrontierSlice);
+
+		BRANCH
+#if NANITE_TRAVERSAL_OUTPUT_CLUSTERS
+		if (bOutput && FrontierSlice.bLeaf && MaxCandidateClusters != 0u)
+		{
+			uint CandidateRecordIndex;
+			uint ClusterStreamEnd;
+			uint StoredClusterCount;
+			if (AllocateCandidateClusterRange<NANITE_PASS_INDEX, NANITE_CULLING_CLASS_INDEX>(
+				FrontierSlice.NumChildren,
+				CandidateRecordIndex,
+				ClusterStreamEnd,
+				StoredClusterCount))
+			{
+				UpdateClusterCullArgs(ClusterStreamEnd);
+
+				const uint BaseClusterIndex = FrontierSlice.ChildStartReference & NANITE_MAX_CLUSTERS_PER_PAGE_MASK;
+			#if NANITE_CANDIDATE_RANGE_RECORDS
+				TraversalCallback.StoreCandidateRangeRecord(CandidateRecordIndex, FrontierSlice, BaseClusterIndex);
+			#else
+				LOOP
+				for (uint ClusterOffset = 0u; ClusterOffset < StoredClusterCount; ClusterOffset++)
+				{
+					const uint RecordIndex = NANITE_CULLING_CLASS_INDEX != 0u ? CandidateRecordIndex - ClusterOffset : CandidateRecordIndex + ClusterOffset;
+					TraversalCallback.StoreCandidateRangeRecord(RecordIndex, FrontierSlice, BaseClusterIndex + ClusterOffset);
+				}
+			#endif
+			}
+		}
+		else
+#endif
+		if (bOutput && !FrontierSlice.bLeaf)
+		{
+			uint CandidateNodeIndex;
+			uint NodeStreamEnd;
+			BRANCH
+			if (AllocateCandidateNode<NANITE_PASS_INDEX, NANITE_CULLING_CLASS_INDEX>(CandidateNodeIndex, NodeStreamEnd))
+			{
+				UpdateNodeCullArgs(NextNodeIndirectArgs, NANITE_CULLING_CLASS_INDEX, NodeLevel + 1u, NodeStreamEnd - LevelEndIndex);
+
+				TraversalCallback.StoreChildNode(CandidateNodeIndex, FrontierSlice);
+			}
+		}
+	}
+
+#if CULLING_PASS == CULLING_PASS_OCCLUSION_MAIN
+	const uint2 OccBallot = WaveActiveBallot(TraversalCallback.bOccluded).xy;
+	const bool bCoalesceChildren = bWalking;
+	uint OccludedMask = 0u;
+	if (bCoalesceChildren && ChildIndex == 0u)
+	{
+		const uint BallotLane = WaveGetLaneIndex();
+		OccludedMask = ((BallotLane < 32u ? OccBallot.x : OccBallot.y) >> (BallotLane & 31u)) & NANITE_BVH_NODE_ENABLE_MASK;
+	}
+	else if (!bCoalesceChildren && TraversalCallback.bOccluded)
+	{
+		OccludedMask = 1u << ChildIndex;
+	}
+
+	if (OccludedMask != 0u)
+	{
+		TraversalCallback.EmitOccludedNode(ParentRef, OccludedMask);
+	}
+#endif
+}
+
+template<typename FNaniteTraversalCallback>
+void ClusterCull(uint GroupID, uint GroupIndex)
+{
+	const uint NumCandidateClusters = GetCandidateClusterCount<NANITE_PASS_INDEX, NANITE_CULLING_CLASS_INDEX>();
+	const uint CandidateIndex = GroupID * NANITE_CLUSTER_CULL_DISPATCH_SIZE + GroupIndex;
+
+	BRANCH
+	if (CandidateIndex < NumCandidateClusters)
+	{
+		FNaniteTraversalCallback TraversalCallback;
+		const FCandidateRecordRef Ref = ResolveCandidateRecord<NANITE_PASS_INDEX, NANITE_CULLING_CLASS_INDEX>(CandidateIndex);
+		TraversalCallback.ProcessCandidate(Ref.RecordIndex, Ref.ClusterOffset);
+	}
+}

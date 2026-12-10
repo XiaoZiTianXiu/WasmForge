@@ -1,0 +1,31 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "ShaderPrint.ush"
+#include "ShadingCommon.ush"
+
+void PrintShadingModel(inout FShaderPrintContext Ctx, uint ShadingModelID, FFontColor Color)
+{
+	switch (ShadingModelID)
+	{
+	case SHADINGMODELID_UNLIT:					Print(Ctx, TEXT("Unlit"), Color); break;
+	case SHADINGMODELID_DEFAULT_LIT:			Print(Ctx, TEXT("DefaultLit"), Color); break;
+	case SHADINGMODELID_SUBSURFACE:				Print(Ctx, TEXT("Subsurface"), Color); break;
+	case SHADINGMODELID_PREINTEGRATED_SKIN:		Print(Ctx, TEXT("PreintegratedSkin"), Color); break;
+	case SHADINGMODELID_CLEAR_COAT:				Print(Ctx, TEXT("ClearCoat"), Color); break;
+	case SHADINGMODELID_SUBSURFACE_PROFILE:		Print(Ctx, TEXT("SubsurfaceProfile"), Color); break;
+	case SHADINGMODELID_TWOSIDED_FOLIAGE:		Print(Ctx, TEXT("TwoSidedFoliage"), Color); break;
+	case SHADINGMODELID_HAIR:					Print(Ctx, TEXT("Hair"), Color); break;
+	case SHADINGMODELID_CLOTH:					Print(Ctx, TEXT("Cloth"), Color); break;
+	case SHADINGMODELID_EYE:					Print(Ctx, TEXT("Eye"), Color); break;
+	case SHADINGMODELID_SINGLELAYERWATER:		Print(Ctx, TEXT("SingleLayerWater"), Color); break;
+	case SHADINGMODELID_THIN_TRANSLUCENT:		Print(Ctx, TEXT("ThinTranslucent"), Color); break;
+	case SHADINGMODELID_SUBSTRATE:				Print(Ctx, TEXT("Substrate"), Color); break;
+	case SHADINGMODELID_SUBSTRATE_TOON:			Print(Ctx, TEXT("Toon"), Color); break;
+	case SHADINGMODELID_NUM:					Print(Ctx, TEXT("Num"), Color); break;
+	case SHADINGMODELID_MASK:					Print(Ctx, TEXT("Mask"), Color); break;
+	default:									Print(Ctx, TEXT("Unknown"), Color); break;
+	}
+}

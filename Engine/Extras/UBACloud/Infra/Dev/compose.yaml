@@ -1,0 +1,32 @@
+# Dev-only stack: a fake-cloud broker and one Docker helper on this machine.
+# Usage: docker compose -f Engine/Extras/UBACloud/Infra/Dev/compose.yaml up -d --build
+# Steps and evidence: Collab Hub page "UBACloud dev loop" (https://leela.on.epicgames.com/w/9f0dd19f-2553-4a32-8ef5-902c7044dc04/p/ubacloud-dev-loop)
+
+x-image: &image
+  image: ubacloud-dev:local
+  build:
+    context: ../../../../..
+    dockerfile: Engine/Extras/UBACloud/Infra/Dev/Dockerfile
+
+services:
+  broker:
+    <<: *image
+    command: ["serve"]
+    environment:
+      ASPNETCORE_URLS: http://0.0.0.0:7345
+      UBACloud__Cloud: fake
+      UBACloud__Install: dev
+      UBACloud__StaticHelpers: "true"
+      UBACloud__ClientIpSource: SourceAddress
+      UBACloud__Fake__AdminSecret: dev-admin
+    ports:
+      - "127.0.0.1:7345:7345"
+
+  helper:
+    <<: *image
+    command: ["agent", "--cloud", "fake", "--instance-id", "dev-helper-1", "--broker-url", "http://broker:7345", "--advertise-ip", "127.0.0.1", "--compute-port", "7000"]
+    depends_on:
+      - broker
+    shm_size: 8gb
+    ports:
+      - "127.0.0.1:7000-7002:7000-7002"

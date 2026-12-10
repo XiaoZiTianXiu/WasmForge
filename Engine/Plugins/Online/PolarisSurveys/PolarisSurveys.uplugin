@@ -1,0 +1,26 @@
+﻿{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Polaris Surveys",
+	"Description": "In-product surveys served by Polaris (PRM): fetch, present, and report survey interactions and answers. Products plug in their own auth, targeting context, analytics and endpoint providers.",
+	"Category": "Online",
+	"CreatedBy": "Epic Games, Inc.",
+	"CreatedByURL": "https://epicgames.com",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+
+	"Modules": [
+		{
+			"Name": "PolarisSurveys",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [ "Win64", "Mac", "Linux" ]
+		},
+		{
+			"Name": "PolarisSurveysEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	]
+}

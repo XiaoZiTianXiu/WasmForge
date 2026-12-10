@@ -1,0 +1,39 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "material/MaterialFactory.h"
+
+#include "UObject/ObjectMacros.h"
+
+class UMaterial;
+struct FMDLMaterialProperty;
+namespace Generator
+{
+	class FMaterialTextureFactory;
+}
+namespace Mdl
+{
+	struct FMaterial;
+}
+
+class FMDLMaterialPropertyFactory
+{
+public:
+	FMDLMaterialPropertyFactory();
+	~FMDLMaterialPropertyFactory();
+
+	void SetTextureFactory(Generator::FMaterialTextureFactory* Factory);
+
+	Mat::FParameterMap CreateProperties(EObjectFlags Flags, const Mdl::FMaterial& MdlMaterial, UMaterial& Material);
+
+private:
+	TArray<FMDLMaterialProperty>        MaterialProperties;
+	Generator::FMaterialTextureFactory* TextureFactory;
+};
+
+inline void FMDLMaterialPropertyFactory::SetTextureFactory(Generator::FMaterialTextureFactory* Factory)
+{
+	TextureFactory = Factory;
+}

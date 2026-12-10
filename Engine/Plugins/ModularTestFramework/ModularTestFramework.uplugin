@@ -1,0 +1,49 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Modular Test Framework",
+	"Description": "Engine-level framework for authoring and running scoped plugin tests.",
+	"Category": "Testing",
+	"IsExperimentalVersion": true,
+	"CanContainContent": false,
+	"EnabledByDefault": false,
+	"TestPlugin": true,
+	"TestConfig":
+	{
+		"TestPlugin": "ModularTestFrameworkTests"
+	},
+	"Modules": [
+		{
+			"Name": "ModularTestFramework",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"TargetConfigurationDenyList": [ "Shipping" ]
+		},
+		{
+			"Name": "ModularTestRunner",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"TargetConfigurationDenyList": [ "Shipping" ]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ModularTestResolver",
+			"Enabled": true
+		},
+		{
+			"Name": "ControlFlows",
+			"Enabled": true
+		},
+		{
+			"Name": "GameFeatures",
+			"Enabled": true
+		},
+		{
+			"Name": "PythonScriptPlugin",
+			"Enabled": true,
+			"Optional": true
+		}
+	]
+}

@@ -1,0 +1,22 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+
+Texture2D<float4> SrcAOV;
+uint SS;
+
+void DownsampleCompositePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	const int2 DstPixel   = int2(SvPosition.xy);
+	const int  SampleRate = (int)SS;
+	float4 Accum = 0.0f;
+	[loop] for (int SampleY = 0; SampleY < SampleRate; ++SampleY)
+	{
+		[loop] for (int SampleX = 0; SampleX < SampleRate; ++SampleX)
+		{
+			Accum += SrcAOV.Load(int3(DstPixel.x * SampleRate + SampleX, DstPixel.y * SampleRate + SampleY, 0));
+		}
+	}
+	OutColor = Accum / (float)max(SampleRate * SampleRate, 1);
+}

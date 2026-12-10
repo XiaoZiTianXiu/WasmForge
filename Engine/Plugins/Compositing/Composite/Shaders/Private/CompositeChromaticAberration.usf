@@ -1,0 +1,270 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "CompositeCommon.ush"
+
+Texture2D Input_Texture;
+SamplerState Input_Sampler;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+SCREEN_PASS_TEXTURE_VIEWPORT(Output)
+float4 Spectrum[64];
+StructuredBuffer<float4> SpectralLUT;
+StructuredBuffer<float4> SpreadLUT;
+StructuredBuffer<float> MaterialCurveLUT;
+uint DitherFrame;
+float2 Center;
+float ReferenceRadius;
+float CenterFalloff;
+float2 MaterialCurveRange;
+uint bCustomCurve;
+float SpreadExtent;
+uint SpreadClippedSides;
+uint bShowSpreadGraph;
+float OverlayOpacity;
+int NumSamples;
+uint bIdentity;
+uint bInvertedAlpha;
+uint SourceEncoding;
+float2 DisplayGamma;
+// DecodePS only: set when the decoded target is FP16.
+uint bClampToHalf;
+
+float4 ReadTexel(float2 UV)
+{
+	float4 C = Input_Texture.SampleLevel(Input_Sampler, clamp(UV, Input_UVViewportBilinearMin, Input_UVViewportBilinearMax), 0);
+	C.a = InvertAlpha(C.a, bInvertedAlpha);
+	return C;
+}
+
+float4 ReadInput(float2 ViewUV)
+{
+	float2 UV = (ViewUV * Input_ViewportSize + Input_ViewportMin) * Input_ExtentInverse;
+	UV = clamp(UV, Input_UVViewportBilinearMin, Input_UVViewportBilinearMax);
+	return ReadTexel(UV);
+}
+
+#if CHROMATIC_DEBUG
+float GraphLine(float Y, float Target, float Width)
+{
+	return 1 - smoothstep(Width, Width * 2, abs(Y - Target));
+}
+
+// 3x5 glyph masks, read row-major from bit 14 (top-left) to bit 0.
+// Small procedural numerals keep the graph's scale legible without an extra texture.
+float Digit(float2 P, uint N)
+{
+	const uint Bits[10] = {31599, 9362, 29671, 29391, 23497, 31183, 31215, 29257, 31727, 31695};
+	int2 Q = int2(floor(P));
+	if (any(Q < 0) || Q.x >= 3 || Q.y >= 5) { return 0; }
+	return (Bits[N % 10] >> (14 - (Q.y * 3 + Q.x))) & 1;
+}
+
+float Number(float2 P, uint N)
+{
+	if (N < 10) { return Digit(P, N); }
+	if (N < 100) { return max(Digit(P, N / 10), Digit(P - float2(4, 0), N)); }
+	if (N < 1000) { return max(Digit(P, N / 100), max(Digit(P - float2(4, 0), N / 10), Digit(P - float2(8, 0), N))); }
+	return max(max(Digit(P, N / 1000), Digit(P - float2(4, 0), N / 100)), max(Digit(P - float2(8, 0), N / 10), Digit(P - float2(12, 0), N)));
+}
+
+// Signed axis values with four decimal places, using the procedural digit glyphs.
+float AxisValue(float2 P, float Value)
+{
+	uint V = (uint)round(abs(Value) * 10000);
+	float Mark = Value < 0 && P.x >= 0 && P.x < 3 && P.y >= 2 && P.y < 3;
+	P -= float2(4, 0);
+	Mark += Digit(P, V / 10000);
+	Mark += P.x >= 4 && P.x < 5 && P.y >= 4 && P.y < 5;
+	Mark += Digit(P - float2(7, 0), V / 1000);
+	Mark += Digit(P - float2(11, 0), V / 100);
+	Mark += Digit(P - float2(15, 0), V / 10);
+	return Mark + Digit(P - float2(19, 0), V);
+}
+
+// Glyph masks encode a 3x5 bitmap font, using the same row-major format as Digit.
+// Packed labels use five bits per letter: space=0, A=1 through Z=26, first letter in the low bits.
+float Label(float2 P, uint Packed, uint Count)
+{
+	const uint Bits[27] = {0, 11245, 27566, 14627, 27502, 31143, 31140, 14699, 23533, 29847, 4714, 23469, 18727, 24557, 24573, 11114, 27556, 11131, 27565, 14478, 29842, 23407, 23402, 23549, 23213, 23186, 29351};
+	int2 Q = int2(floor(P));
+	if (any(Q < 0) || Q.x >= int(Count) * 4 || Q.y >= 5 || Q.x % 4 >= 3) { return 0; }
+	uint Letter = (Packed >> (5u * uint(Q.x / 4))) & 31u;
+	return (Bits[min(Letter, 26u)] >> (14 - (Q.y * 3 + Q.x % 4))) & 1;
+}
+
+// Panel placement uses image UVs; internal layout is hand-tuned in normalized panel coordinates.
+// Lookup endpoints match FCompositeChromaticSpectrum::LUTSize and SpreadSize.
+static const float2 PanelOrigin = float2(0.025, 0.59);
+static const float2 PanelSize = float2(0.43, 0.38);
+static const int MaterialCurveLastIndex = 128;
+static const int SpreadLastIndex = 256;
+
+float4 DrawGraph(float4 Color, float2 ViewUV)
+{
+	// Published material curve and normalized radial spread, independent of tap count/noise.
+	float2 Q = (ViewUV - PanelOrigin) / PanelSize;
+	if (any(Q < 0) || any(Q > 1)) { return Color; }
+	float2 Pixel = rcp(max(Output_ViewportSize * PanelSize, 1));
+	float3 Graph = float3(0.025, 0.025, 0.025);
+	float X = saturate((Q.x - 0.08) / 0.86);
+	float CurveX = saturate((Q.x - 0.27) / 0.67);
+	float Index = CurveX * MaterialCurveLastIndex;
+	int I0 = (int)floor(Index);
+	float Curve = lerp(MaterialCurveLUT[I0], MaterialCurveLUT[min(I0 + 1, MaterialCurveLastIndex)], frac(Index));
+	float Width = max(Pixel.y * 1.1, 0.003);
+	float2 FontScale = max(Pixel * 2, float2(0.004, 0.008));
+	float2 Title = (Q - float2(0.08, 0.045)) / FontScale;
+	if (bCustomCurve != 0)
+	{
+		Graph += 0.7 * (Label(Title, 452611747u, 6) + Label(Title - float2(28, 0), 21177619u, 5)); // CUSTOM SHIFT
+	}
+	else
+	{
+		Graph += 0.7 * (Label(Title, 102308018u, 6) + Label(Title - float2(24, 0), 186676u, 4) + Label(Title - float2(44, 0), 25334217u, 5)); // REFRACTIVE INDEX
+	}
+	Graph += 0.55 * AxisValue((Q - float2(0.06, 0.14)) / FontScale, MaterialCurveRange.y);
+	Graph += 0.55 * AxisValue((Q - float2(0.06, 0.335)) / FontScale, MaterialCurveRange.x);
+	if (Q.x >= 0.08 && Q.x <= 0.94)
+	{
+		if (Q.x >= 0.27 && Q.y >= 0.13 && Q.y <= 0.39)
+		{
+			float Y = 0.38 - 0.24 * saturate((Curve - MaterialCurveRange.x) / (MaterialCurveRange.y - MaterialCurveRange.x));
+			Graph += float3(0.65, 0.85, 1.0) * GraphLine(Q.y, Y, Width);
+			Graph += 0.12 * (GraphLine(Q.y, 0.38, Width) + GraphLine(Q.y, 0.14, Width));
+		}
+		if (Q.y >= 0.64 && Q.y <= 0.84)
+		{
+			float SpreadIndex = X * SpreadLastIndex;
+			int J = (int)floor(SpreadIndex);
+			float3 Spread = lerp(SpreadLUT[J].rgb, SpreadLUT[min(J + 1, SpreadLastIndex)].rgb, frac(SpreadIndex));
+			float Guide = GraphLine(X, 0.5, Pixel.x / 0.86) * step(0.5, frac(Q.y / (Pixel.y * 6)));
+			if (bShowSpreadGraph != 0)
+			{
+				float3 Y = 0.83 - 0.18 * Spread;
+				Graph += 0.08 * step(Y, Q.y);
+				Graph += smoothstep(0.005, 0.025, Spread) * float3(GraphLine(Q.y, Y.r, Width), GraphLine(Q.y, Y.g, Width), GraphLine(Q.y, Y.b, Width));
+				Graph += 0.12 * GraphLine(Q.y, 0.83, Width);
+			}
+			else
+			{
+				// A thin white line dispersed radially; a common normalization preserves
+				// relative RGB response. This is a schematic, not a live scene thumbnail.
+				Graph += Spread;
+			}
+			Graph += 0.18 * Guide;
+		}
+		Graph += 0.10 * GraphLine(Q.y, 0.49, Width);
+	}
+	Graph += 0.65 * Number((Q - float2(0.27, 0.415)) / FontScale, 380);
+	Graph += 0.65 * Number((Q - float2(0.82, 0.415)) / FontScale, 780);
+	Graph += 0.45 * Label((Q - float2(0.49, 0.415)) / FontScale, 430u, 2); // NM
+	float2 LowerTitle = (Q - float2(0.08, 0.535)) / FontScale;
+	if (bShowSpreadGraph != 0)
+	{
+		Graph += 0.7 * (Label(LowerTitle, 2290u, 3) + Label(LowerTitle - float2(16, 0), 135449107u, 6)); // RGB SPREAD
+	}
+	else
+	{
+		Graph += 0.7 * (Label(LowerTitle, 5907735u, 5) + Label(LowerTitle - float2(24, 0), 178476u, 4)); // WHITE LINE
+	}
+	// Outward chevrons identify spread beyond the fixed axis without folding it into edge bins.
+	if (Q.y >= 0.69 && Q.y <= 0.79)
+	{
+		float ArrowX = 0.035 + abs(Q.y - 0.74) * 0.45;
+		if ((SpreadClippedSides & 1u) != 0) { Graph += float3(0.8, 0.55, 0.2) * GraphLine(Q.x, ArrowX, Pixel.x); }
+		if ((SpreadClippedSides & 2u) != 0) { Graph += float3(0.8, 0.55, 0.2) * GraphLine(Q.x, 1.02 - ArrowX, Pixel.x); }
+	}
+	// Fixed reference units; Preview Range alone changes the axis labels.
+	float2 Units = (Q - float2(0.61, 0.535)) / FontScale;
+	Graph += 0.4 * (Label(Units, 784u, 2) + Label(Units - float2(12, 0), 641u, 2)); // PX AT
+	float2 Resolution = (Q - float2(0.61, 0.585)) / FontScale;
+	Graph += 0.4 * (Digit(Resolution, 1) + Digit(Resolution - float2(4, 0), 9) + Digit(Resolution - float2(8, 0), 2) + Digit(Resolution - float2(12, 0), 0) + Label(Resolution - float2(16, 0), 23u, 1));
+	Graph += 0.6 * Label((Q - float2(0.08, 0.865)) / FontScale, 153148873u, 6); // INWARD
+	float2 OutLabel = (Q - float2(0.66, 0.865)) / FontScale;
+	Graph += 0.6 * (Label(OutLabel, 21167u, 3) + Label(OutLabel - float2(12, 0), 149559u, 4)); // OUTWARD
+	float2 Negative = (Q - float2(0.08, 0.93)) / FontScale;
+	uint Digits = SpreadExtent >= 1000 ? 4 : SpreadExtent >= 100 ? 3 : SpreadExtent >= 10 ? 2 : 1;
+	float2 Positive = (Q - float2(0.94 - (Digits * 4 + 3) * FontScale.x, 0.93)) / FontScale;
+	Graph += 0.55 * (Number(Negative - float2(4, 0), (uint)SpreadExtent) + Number(Positive - float2(4, 0), (uint)SpreadExtent));
+	Graph += 0.55 * (all(floor(Negative) >= int2(0, 2)) && all(floor(Negative) <= int2(2, 2)));
+	Graph += 0.55 * ((Positive.x >= 0 && Positive.x < 3 && Positive.y >= 2 && Positive.y < 3) || (Positive.x >= 1 && Positive.x < 2 && Positive.y >= 1 && Positive.y < 4));
+	Graph += 0.6 * Digit((Q - float2(0.5, 0.93)) / FontScale, 0);
+	// Premultiplied source-over. Alpha is intentionally updated inside the debug panel.
+	return float4(Graph * OverlayOpacity + Color.rgb * (1 - OverlayOpacity), OverlayOpacity + Color.a * (1 - OverlayOpacity));
+}
+#endif
+
+void MainPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	float2 UV = (SvPosition.xy - Output_ViewportMin) * Output_ViewportSizeInverse;
+	float4 Color = 0;
+	if (bIdentity != 0)
+	{
+		Color = ReadInput(UV);
+	}
+	else
+	{
+		// Circular in pixel space, normalized to the image half-diagonal. An offset
+		// Center uses the same radius; beyond it the original full strength is retained.
+		float Radius = saturate(2 * length((UV - Center) * Output_ViewportSize) / length(Output_ViewportSize));
+		float RadialWeight = lerp(1.0, Radius * Radius * (3 - 2 * Radius), CenterFalloff);
+		// Smoothstep reaches full strength with zero slope. Unlike a steep power
+		// falloff, this also keeps the radial lookup monotonic at the allowed shifts.
+#if CHROMATIC_DITHER
+		// Independent pseudorandom offsets for each pixel, frame and wavelength bin.
+		// View-relative coordinates keep output padding from changing the pattern.
+		uint2 Pixel = uint2(floor(SvPosition.xy - Output_ViewportMin));
+		float3 WeightSum = 0;
+#endif
+		LOOP
+		for (int I = 0; I < NumSamples; ++I)
+		{
+#if CHROMATIC_DITHER
+			// Each wavelength bin gets an engine PCG hash of pixel, frame and bin.
+			// Keep bins in spectral order; do not cyclically permute them with a shared phase.
+			uint SampleSeed = DitherFrame + uint(I) * 0x9e3779b9u;
+			float Jitter = float(Rand3DPCG16(int3(Pixel, SampleSeed)).x) * (1.0 / 65536.0);
+			float T = (I + Jitter) / NumSamples;
+			float LutPosition = T * 128;
+			int L = min((int)LutPosition, 127);
+			float4 S = lerp(SpectralLUT[L], SpectralLUT[L + 1], LutPosition - L);
+			WeightSum += S.rgb;
+#else
+			float4 S = Spectrum[I];
+#endif
+			float Scale = 1 + S.w * RadialWeight / ReferenceRadius;
+			float4 Tap = ReadInput(Center + (UV - Center) / Scale);
+			Color.rgb += Tap.rgb * S.rgb;
+			Color.a += Tap.a;
+		}
+#if CHROMATIC_DITHER
+		// Jitter changes BOTH offsets and RGB weights. Normalize per pixel so flat
+		// colors stay constant rather than flashing as the samples move.
+		Color.rgb /= max(WeightSum, 1e-8);
+#endif
+		// Scalar coverage is the unweighted mean of the sampled alpha values.
+		Color.a /= NumSamples;
+	}
+#if CHROMATIC_DEBUG
+	Color = DrawGraph(Color, UV);
+#endif
+	Color.rgb = CompositeEncode(Color.rgb, SourceEncoding, DisplayGamma.y);
+	Color.a = InvertAlpha(Color.a, bInvertedAlpha);
+	OutColor = Color;
+}
+
+void DecodePS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+	float2 UV = (SvPosition.xy - Output_ViewportMin) * Output_ViewportSizeInverse;
+	float2 InputUV = (UV * Input_ViewportSize + Input_ViewportMin) * Input_ExtentInverse;
+	float4 C = Input_Texture.SampleLevel(Input_Sampler, clamp(InputUV, Input_UVViewportBilinearMin, Input_UVViewportBilinearMax), 0);
+	// RGB encoding is independent of alpha convention; leave stored alpha unchanged here.
+	C.rgb = CompositeDecode(C.rgb, SourceEncoding, DisplayGamma.x);
+	if (bClampToHalf != 0)
+	{
+		C.rgb = CompositeClampToHalf(C.rgb);
+	}
+	OutColor = C;
+}

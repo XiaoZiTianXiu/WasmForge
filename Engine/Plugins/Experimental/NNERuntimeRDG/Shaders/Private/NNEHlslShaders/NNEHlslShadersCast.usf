@@ -1,0 +1,19 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+
+Buffer<INPUT_TYPE> Input;
+RWBuffer<OUTPUT_TYPE> Output;
+uint Num;
+uint ThreadCountX;
+
+[numthreads(THREADGROUP_SIZE_X, 1, 1)]
+void Cast(in const uint3 DispatchThreadID : SV_DispatchThreadID)
+{
+	const uint Index = DispatchThreadID.y * ThreadCountX + DispatchThreadID.x;
+	if (Index < Num)
+	{
+		Output[Index] = (OUTPUT_TYPE) Input[Index];
+	}
+}

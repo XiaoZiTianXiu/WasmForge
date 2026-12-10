@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ROBOMERGE - skip (mock)</title>
+<link rel="icon" href="/img/robo-r.png" type="image/png">
+<link rel="stylesheet" href="/css/fontawesome.5.9.0.all.min.css">
+<link rel="stylesheet" href="/css/bootstrap.min.css">
+<link rel="stylesheet" href="/css/main.css">
+<link rel="stylesheet" href="/css/darkmode.css">
+<link rel="stylesheet" href="/css/table.css">
+
+<script src="/js/dark-mode.js"></script>
+<script src="/js/jquery-3.4.1.min.js"></script>
+<script src="/js/bootstrap.bundle.min.js"></script>
+
+<script src="/mocks/mock-data.js"></script>
+<script>
+	// Pre-set query parameters so processQueryParameters() finds them, then
+	// shim $.ajax to serve canned data for /api/bot/.../branch/...
+	(function () {
+		const params = new URLSearchParams({
+			bot: 'TEST',
+			branch: 'Dev-Beta-Staging',
+			cl: '53193322',
+			edge: 'Dev-Beta'
+		});
+		history.replaceState(null, '', '/mocks/skip.html?' + params.toString());
+
+		const origAjax = $.ajax.bind($);
+		$.ajax = function (settings) {
+			if (typeof settings === 'string') settings = { url: settings };
+			const url = settings.url || '';
+			const reply = (data) => {
+				const success = settings.success;
+				if (typeof success === 'function') success(data);
+				else if (Array.isArray(success)) success.forEach(fn => fn && fn(data));
+				return $.Deferred().resolve(data).promise();
+			};
+
+			if (url === '/api/branches') return reply(window.__mockBranchData);
+			if (url.startsWith('/api/bot/TEST/branch/Dev-Beta-Staging')) {
+				const branch = window.__mockBranchData.branches.find(b =>
+					b.bot === 'TEST' && b.def.name === 'Dev-Beta-Staging');
+				return reply({ user: window.__mockBranchData.user, branch });
+			}
+			return origAjax(settings);
+		};
+	})();
+</script>
+
+<script src="/js/ui-helpers.js"></script>
+<script src="/js/boilerplate.js"></script>
+<script src="/js/skip.js"></script>
+<script>
+	$(function() { skipVerify() });
+</script>
+</head>
+<body>
+
+<div class="mock-banner">
+	<strong>MOCK · /skip</strong>
+	<span>— preview of the skip flow with canned data. The "Skip" button does nothing.</span>
+	<a href="/mocks/">dashboard</a>
+	<a href="/mocks/approve.html">approve</a>
+	<a href="/mocks/allbots.html">allbots</a>
+	<a href="/mocks/stomp.html">stomp</a>
+	<a href="/mocks/backout.html">backout</a>
+	<a href="/mocks/trackchange.html">trackchange</a>
+	<a href="/mocks/admin.html">admin</a>
+	<a href="/mocks/seasonal.html">seasonal</a>
+</div>
+
+<div class="text">
+	<div id="preview"></div>
+	<div id="reasonSelectDiv" style="display:none;" align="center">
+		<h3>Please select a reason you are skipping <strong class="changelist"></strong>:</h3>
+		<form id="reasonForm" style="display: inline-block; text-align: left">
+			<label>
+				<input type="radio" id="notrelevant" class="reasonRadio" name="reason" value="notrelevant">
+				Work is not relevant to the target branch.
+			</label>
+			<br />
+			<label>
+				<input type="radio" id="willredo" class="reasonRadio" name="reason" value="willredo">
+				I will manually redo work in the merge targets.
+			</label>
+		</form>
+	</div>
+	<div id="result"></div>
+	<button id="returnbutton" class="initiallyHidden btn btn-lg btn-block btn-info" onclick="goHome()">Return to RoboMerge homepage</button>
+</div>
+
+<style>
+	.mock-banner {
+		position: sticky; top: 0; z-index: 1050;
+		padding: 0.4em 1em;
+		background: #ffeeba; color: #856404;
+		border-bottom: 2px solid #f0ad4e;
+		font-size: 0.9rem;
+	}
+	.mock-banner a { margin-left: 0.75em; color: inherit; text-decoration: underline; }
+	html.dark .mock-banner {
+		background: #4a3a1f; color: #ffeeba; border-bottom-color: #6a5a2f;
+	}
+</style>
+
+</body>
+</html>

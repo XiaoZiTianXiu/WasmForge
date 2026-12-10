@@ -1,0 +1,77 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="..\..\Shared\UnrealEngine.csproj.props" />
+
+  <!-- When cross-publishing for linux-x64 on a Windows agent, RuntimeIdentifier starts with 'linux';
+       in that case use the plain net10.0 TFM without WindowsForms so the published assembly does not
+       require Microsoft.WindowsDesktop.App (which does not exist on Linux). -->
+  <Choose>
+    <When Condition="'$(IsWindows)' == 'true' And !$(RuntimeIdentifier.StartsWith('linux'))">
+      <PropertyGroup>
+        <TargetFramework>net10.0-windows</TargetFramework>
+        <UseWindowsForms>true</UseWindowsForms>
+      </PropertyGroup>
+    </When>
+    <Otherwise>
+      <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+      </PropertyGroup>
+    </Otherwise>
+  </Choose>
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <RootNamespace>AutomationTool</RootNamespace>
+    <AssemblyName>AutomationTool</AssemblyName>
+    <AssemblyTitle>AutomationTool</AssemblyTitle>
+    <WarningsNotAsErrors>612,618</WarningsNotAsErrors>
+    <NoWarn>$(NoWarn);NETSDK1206</NoWarn>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages> <!-- remove non english resource languages -->
+    <DefineConstants>$(DefineConstants);TRACE</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="fastJSON">
+      <HintPath>..\..\..\..\Binaries\ThirdParty\fastJSON\netstandard2.0\fastJSON.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- This set of dependencies should be kept as small as possible -->
+  <ItemGroup>
+    <Compile Include="..\..\Shared\MetaData.cs">
+      <Link>Properties\MetaData.cs</Link>
+    </Compile>
+    <Compile Include="..\..\..\..\Restricted\*\Source\Programs\AutomationTool\AutomationUtils/Program.cs" />
+    <None Include="..\..\..\..\Intermediate\ProjectFiles\AutomationTool.csproj.References" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="AWSSDK.S3" />
+    <PackageReference Include="AWSSDK.SecurityToken" />
+    <PackageReference Include="Magick.NET-Q16-HDRI-AnyCPU" />
+    <PackageReference Include="Microsoft.Build" ExcludeAssets="runtime" PrivateAssets="all">
+      <IncludeAssets>compile; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+    <PackageReference Include="Microsoft.Build.Locator" />
+    <!-- Added as a temporary workaround to running from visual studio where the system version of dotnet is run. 
+         Adding a loader context resolves many of the issues, but it still fails when MSBuild tries to write the json -->
+    <PackageReference Include="Newtonsoft.Json" />
+  </ItemGroup>
+
+  <!-- This set of dependencies should be kept as small as possible -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\Shared\EpicGames.Core\EpicGames.Core.csproj" PrivateAssets="all" />
+    <ProjectReference Include="..\..\Shared\EpicGames.Build\EpicGames.Build.csproj" PrivateAssets="all" />
+    <ProjectReference Include="..\..\UnrealBuildTool\UnrealBuildTool.csproj" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- Various batch files and shell scripts that build or run AutomationTool -->
+  <ItemGroup Condition="'$(DesignTimeBuild)' == 'true'">
+    <None Include="..\..\..\..\Build\BatchFiles\**\*.*">
+      <Link>$([System.Text.RegularExpressions.Regex]::Replace(%(FullPath), '^.+?[\\/]BatchFiles[\\/]', 'BatchFiles/'))</Link>
+    </None>
+  </ItemGroup>
+</Project>

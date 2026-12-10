@@ -1,0 +1,249 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+//
+// Hash + free-list primitives for DynamicWind. Each asset gets its
+// own region within shared buffers; HashCapacity is power-of-two for mask-based
+// probing. Hash uses MurmurMix from Hash.ush.
+//
+// Must not depend on SceneData.ush or GPUSceneWriter.ush: Emit includes neither. Helpers that need them live in
+// DynamicWindInstanceOverlap.ush (SceneData) and DynamicWindSceneWrite.ush (GPUSceneWriter).
+
+#pragma once
+
+#include "/Engine/Private/Hash.ush"
+#include "/Plugin/DynamicWind/Shared/DynamicWindCommon.h"
+
+// --- Debug pipeline diagnostics ------------------------------------------------
+//
+// Compiled only into the DYNAMIC_WIND_DEBUG_PIPELINE permutation, which the runtime selects solely in
+// builds with debug drawing and only while a pipeline view is enabled. Everywhere else the macros are empty.
+
+#ifndef DYNAMIC_WIND_DEBUG_PIPELINE
+#define DYNAMIC_WIND_DEBUG_PIPELINE 0
+#endif
+
+#if DYNAMIC_WIND_DEBUG_PIPELINE
+#include "/Engine/Private/WaveOpUtil.ush"
+
+RWBuffer<uint>                  DebugCounters;
+RWStructuredBuffer<uint2>       DebugInstanceStates;   // (InstanceId, DYNAMIC_WIND_DEBUG_STATE_*)
+
+// 0 unless the instance-state overlay is on; the counters alone (tracks HUD) need no per-instance writes.
+uint                            DebugInstanceStatesCapacity;
+
+void DynamicWindDebugWriteInstanceState(uint Index, uint InstanceId, uint State)
+{
+	if (Index < DebugInstanceStatesCapacity)
+	{
+		DebugInstanceStates[Index] = uint2(InstanceId, State);
+	}
+}
+
+#define DYNAMIC_WIND_DEBUG_COUNT(Index) WaveInterlockedAddScalar(DebugCounters[Index], 1u)
+#define DYNAMIC_WIND_DEBUG_STATE(Index, InstanceId, State) DynamicWindDebugWriteInstanceState(Index, InstanceId, State)
+#else
+#define DYNAMIC_WIND_DEBUG_COUNT(Index)
+#define DYNAMIC_WIND_DEBUG_STATE(Index, InstanceId, State)
+#endif
+
+// --- Slot allocator (per-asset occupancy bitmap, lowest-first) ------------------
+//
+// One bit per relative slot (set = occupied). Alloc claims the lowest free bit within
+// [0, CommittedSlots) so live slots stay packed low and the top drains when
+// demand falls (which is what makes tail trimming possible).
+
+// Claim the lowest free slot in [0, CommittedSlots). Returns an absolute slot index, or
+// DYNAMIC_WIND_INVALID_SLOT if that range is full (pool exhausted).
+uint DynamicWindSlotAlloc(RWStructuredBuffer<uint> Bitmap, uint BaseOffset, uint SlotPoolBaseOffset, uint CommittedSlots)
+{
+	const uint NumWords = (CommittedSlots + 31u) / 32u;
+	for (uint Word = 0u; Word < NumWords; ++Word)
+	{
+		const uint SlotsBelow  = Word * 32u;
+		const uint SlotsInWord = min(CommittedSlots - SlotsBelow, 32u);
+		const uint ValidMask   = (SlotsInWord >= 32u) ? 0xFFFFFFFFu : ((1u << SlotsInWord) - 1u);
+
+		[loop]
+		[allow_uav_condition]
+		for (uint Spin = 0u; Spin < 32u; ++Spin)
+		{
+			const uint Bits     = Bitmap[BaseOffset + Word];
+			const uint FreeBits = (~Bits) & ValidMask;
+			if (FreeBits == 0u)
+			{
+				break; // word full within the valid range — advance to the next word
+			}
+
+			const uint Bit = firstbitlow(FreeBits);
+			uint Prev;
+			InterlockedCompareExchange(Bitmap[BaseOffset + Word], Bits, Bits | (1u << Bit), Prev);
+			if (Prev == Bits)
+			{
+				return SlotPoolBaseOffset + SlotsBelow + Bit;
+			}
+		}
+	}
+	return DYNAMIC_WIND_INVALID_SLOT;
+}
+
+// Release a slot (clear its bit). Single atomic — no reserve-then-write hazard.
+void DynamicWindSlotFree(RWStructuredBuffer<uint> Bitmap, uint BaseOffset, uint RelativeSlot)
+{
+	InterlockedAnd(Bitmap[BaseOffset + (RelativeSlot >> 5u)], ~(1u << (RelativeSlot & 31u)));
+}
+
+// --- Hash table ---------------------------------------------------------------
+//
+// Linear-probing, EMPTY-only sentinel. The table is cleared each frame and Sweep
+// rebuilds it from surviving TrackSlots, so removals are implicit.
+
+uint DynamicWindHashLookup(
+	RWStructuredBuffer<FDynamicWindHashEntry> HashTable,
+	uint HashBaseOffset,
+	uint HashCapacity,
+	uint Key)
+{
+	const uint Mask = HashCapacity - 1u;
+	uint Index = MurmurMix(Key) & Mask;
+
+	[loop]
+	for (uint Step = 0; Step < HashCapacity; ++Step)
+	{
+		FDynamicWindHashEntry Entry = HashTable[HashBaseOffset + Index];
+		if (Entry.Key == Key)                    { return Entry.Slot; }
+		if (Entry.Key == DYNAMIC_WIND_HASH_EMPTY) { return DYNAMIC_WIND_INVALID_SLOT; }
+		Index = (Index + 1u) & Mask;
+	}
+	return DYNAMIC_WIND_INVALID_SLOT;
+}
+
+// Insert (Key, Slot). Returns the slot now associated with Key; caller must free
+// its own slot back to the free list if the return differs from the input Slot.
+uint DynamicWindHashInsert(
+	RWStructuredBuffer<FDynamicWindHashEntry> HashTable,
+	uint HashBaseOffset,
+	uint HashCapacity,
+	uint Key,
+	uint Slot)
+{
+	const uint Mask = HashCapacity - 1u;
+	uint Index = MurmurMix(Key) & Mask;
+
+	[loop]
+	for (uint Step = 0; Step < HashCapacity; ++Step)
+	{
+		const uint Idx = HashBaseOffset + Index;
+		uint Prev;
+		InterlockedCompareExchange(HashTable[Idx].Key, DYNAMIC_WIND_HASH_EMPTY, Key, Prev);
+		if (Prev == DYNAMIC_WIND_HASH_EMPTY)
+		{
+			HashTable[Idx].Slot = Slot;
+			return Slot;
+		}
+		if (Prev == Key)
+		{
+			// Race: another thread won the Key CAS. Spin until they write Slot.
+			// Initial Slot=INVALID is written by HashClearMain each frame.
+			[allow_uav_condition]
+			for (uint S = 0; S < 1024u; ++S)
+			{
+				const uint Existing = HashTable[Idx].Slot;
+				if (Existing != DYNAMIC_WIND_INVALID_SLOT) { return Existing; }
+			}
+			return DYNAMIC_WIND_INVALID_SLOT;
+		}
+		Index = (Index + 1u) & Mask;
+	}
+	return DYNAMIC_WIND_INVALID_SLOT;
+}
+
+// --- Cardinal yaw quantization ----------------------------------------------
+//
+// Quantizes world-space yaw into DYNAMIC_WIND_DIRECTIONALITY_SLICES bins (8 of 45° each).
+// MUST match UDynamicWindData::GetSkinningDataOffset on the CPU side, which computes
+// the same bin via FMath::RoundToInt32(Yaw/45) (half-up, despite the round-to-even SSE
+// instruction it's built on — see UnrealPlatformMathSSE.h). Mismatch would cause the
+// instance to read the wrong cardinal slot, producing a one-frame pop on promotion.
+// For pure yaw rotations (typical foliage) FQuat::Euler().Z and atan2(M[0][1], M[0][0])
+// agree exactly.
+
+uint GetCardinalDirectionality(FDFMatrix LocalToWorldDF)
+{
+	const float4x4 LocalToWorld = DFDemoteAffine(LocalToWorldDF);
+	const float YawRadians      = atan2(LocalToWorld[0][1], LocalToWorld[0][0]);
+	const float YawDegrees      = YawRadians * (180.0f / PI);
+	const int   ZRoundDown      = (int)floor(YawDegrees / 45.0f + 0.5f) * 45;
+	return ((uint)(ZRoundDown + 360) % 360u) / 45u;
+}
+
+// --- AnimationIndex writeback ----------------------------------------------
+
+uint GetSlotDirectionality(uint Flags)
+{
+	return (Flags >> DYNAMIC_WIND_SLOT_DIRECTIONALITY_SHIFT) & 0x7u;
+}
+
+uint SetSlotDirectionality(uint Flags, uint DirectionalityIndex)
+{
+	return (Flags & ~DYNAMIC_WIND_SLOT_DIRECTIONALITY_MASK)
+	     | ((DirectionalityIndex & 0x7u) << DYNAMIC_WIND_SLOT_DIRECTIONALITY_SHIFT);
+}
+
+// --- Slot field packers ----------------------------------------------------
+
+uint PackFrameCounters(uint LastSeenFrame, uint PromoteFrame)
+{
+	return (LastSeenFrame & 0xFFFFu) | ((PromoteFrame & 0xFFFFu) << 16);
+}
+uint GetSlotPromoteFrame (uint PackedFrameCounters) { return (PackedFrameCounters >> 16) & 0xFFFFu; }
+
+// PackedRanges layout: (ForceOffset:12, ForceCount:4, CapsuleOffset:12, CapsuleCount:4)
+// Constants live in Shared/DynamicWindCommon.h so C++ and HLSL agree on the caps.
+uint PackSlotRanges(uint ForceOffset, uint ForceCount, uint CapsuleOffset, uint CapsuleCount)
+{
+	return  (ForceOffset   & DYNAMIC_WIND_MAX_RANGE_OFFSET)
+		 | ((ForceCount    & DYNAMIC_WIND_MAX_RANGE_COUNT)  << 12u)
+		 | ((CapsuleOffset & DYNAMIC_WIND_MAX_RANGE_OFFSET) << 16u)
+		 | ((CapsuleCount  & DYNAMIC_WIND_MAX_RANGE_COUNT)  << 28u);
+}
+
+uint GetSlotForceOffset  (uint Packed) { return  Packed         & DYNAMIC_WIND_MAX_RANGE_OFFSET; }
+uint GetSlotForceCount   (uint Packed) { return (Packed >> 12u) & DYNAMIC_WIND_MAX_RANGE_COUNT; }
+uint GetSlotCapsuleOffset(uint Packed) { return (Packed >> 16u) & DYNAMIC_WIND_MAX_RANGE_OFFSET; }
+uint GetSlotCapsuleCount (uint Packed) { return (Packed >> 28u) & DYNAMIC_WIND_MAX_RANGE_COUNT; }
+
+// Widen a packed slot range (12-bit offset + 4-bit count, two pairs per uint32) into the
+// integrator's PackedForceRange / PackedPushCapsuleRange header format (16-bit offset +
+// 16-bit count). Used by EmitTrackHeaders to translate from slot-local packing to header-wide.
+uint WidenSlotForceRangeToHeader(uint PackedRanges)
+{
+	return (GetSlotForceOffset(PackedRanges) & 0xFFFFu) | ((GetSlotForceCount(PackedRanges) & 0xFFFFu) << 16u);
+}
+
+uint WidenSlotCapsuleRangeToHeader(uint PackedRanges)
+{
+	return (GetSlotCapsuleOffset(PackedRanges) & 0xFFFFu) | ((GetSlotCapsuleCount(PackedRanges) & 0xFFFFu) << 16u);
+}
+
+float DynamicWindPointSegmentDistSq(float3 P, float3 A, float3 B)
+{
+	const float3 AB = B - A;
+	const float LengthSq = dot(AB, AB);
+	const float T = (LengthSq > 1e-8f) ? saturate(dot(P - A, AB) / LengthSq) : 0.0f;
+	const float3 Delta = P - (A + AB * T);
+	return dot(Delta, Delta);
+}
+
+bool DynamicWindConeRejects(float3 Center, float ConservativeRadius, float3 Apex, float3 Axis, float ConeLength, float CosHalfAngle)
+{
+	const float3 ToCenter  = Center - Apex;
+	const float  AxialDist = dot(ToCenter, Axis);
+	if (AxialDist - ConservativeRadius > ConeLength)
+	{
+		return true;
+	}
+
+	const float  PerpDist     = length(ToCenter - Axis * AxialDist);
+	const float  SinHalfAngle = sqrt(saturate(1.0f - CosHalfAngle * CosHalfAngle));
+	return (CosHalfAngle * PerpDist - SinHalfAngle * AxialDist) > ConservativeRadius;
+}

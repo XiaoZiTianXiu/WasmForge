@@ -1,0 +1,62 @@
+Serilog:
+  MinimumLevel:
+    Default:
+      Information # Toogle this to Debug to get debug logging, can be quite a lot
+
+Auth:
+  Enabled: false
+Jupiter:
+  CurrentSite: docker-compose
+
+Replication:
+  CurrentSite: docker-compose
+Nginx:
+  UseNginxRedirect: true
+
+UnrealCloudDDC:
+  ReferencesDbImplementation: DataStore
+  ContentIdStoreImplementation: DataStore
+  BlobIndexImplementation: DataStore
+
+  BuildStoreImplementation: Memory # TODO: Needs a datastore implementation
+  ReplicationLogWriterImplementations: Memory # TODO: Needs a datastore implementation
+
+  DataStoreImplementation: Redis
+  EventImplementation: Redis
+
+  StorageImplementations:
+  - Filesystem
+  - S3
+
+S3:
+  ConnectionString: http://minio:9000
+  ForceAWSPathStyle: true
+  BucketName: docker-bucket
+  SetBucketPolicies: false
+
+Filesystem:
+  RootDir: /data/blob-store
+
+#Scylla:
+#  LocalDatacenterName: datacenter1
+#  LocalKeyspaceSuffix: dc1
+
+Redis:
+  Enabled: true
+  ConnectionString: redis:6379,password=1cea56e1-c66c-41d3-92ac-79966145c1b5
+
+AWSCredentials:
+  # NOTE: These are not real AWS credentials, but credentials for the local MinIO instance set up below.
+  AwsAccessKey: FSYPTVCPKC2IV5D1U8RE
+  AwsSecretKey: WaUf4Zq+J6YMlvbCVvTRkQJIPc7DvZwTm5UP0tPJ
+Namespaces:
+  Policies:
+    # Define a single namespace that is open to anyone with a valid credential to use
+    # As auth is disabled in this config this doesn't really matter and is provided mostly for reference
+    test-namespace:
+    - acls:
+      actions:
+      - ReadObject
+      - WriteObject
+      claims:
+      - "*"

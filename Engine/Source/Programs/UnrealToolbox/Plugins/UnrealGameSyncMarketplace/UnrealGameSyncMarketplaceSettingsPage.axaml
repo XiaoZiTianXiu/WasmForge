@@ -1,0 +1,24 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+	xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+	xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+	xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+	xmlns:local="using:UnrealToolbox.Plugins.UnrealGameSyncMarketplace"
+	mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="600"
+	x:Class="UnrealToolbox.Plugins.UnrealGameSyncMarketplace.UnrealGameSyncMarketplaceSettingsPage"
+	x:DataType="local:UnrealGameSyncMarketplaceSettingsViewModel"
+	Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+
+	<UserControl.Styles>
+		<StyleInclude Source="/Styles.axaml"/>
+	</UserControl.Styles>
+
+	<ScrollViewer>
+		<StackPanel Margin="20" Spacing="5">
+
+			<TextBlock Theme="{StaticResource SubtitleTextBlockStyle}" Margin="0 0 0 0">UnrealGameSync Marketplace</TextBlock>
+
+			<TextBlock Classes="SettingHelp" Margin="0 0 0 10">Discovers tools published via UnrealGameSync.</TextBlock>
+
+		</StackPanel>
+	</ScrollViewer>
+</UserControl>

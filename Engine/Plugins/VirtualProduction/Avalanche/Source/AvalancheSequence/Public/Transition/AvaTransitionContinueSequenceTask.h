@@ -1,0 +1,23 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "AvaTransitionSequenceTask.h"
+#include "AvaTransitionContinueSequenceTask.generated.h"
+
+USTRUCT(DisplayName = "Continue Sequence", Category="Sequence Playback")
+struct AVALANCHESEQUENCE_API FAvaTransitionContinueSequenceTask : public FAvaTransitionSequenceTask
+{
+	GENERATED_BODY()
+
+	//~ Begin FStateTreeNodeBase
+#if WITH_EDITOR
+	virtual FText GetDescription(const FGuid& InId, FStateTreeDataView InInstanceDataView, const IStateTreeBindingLookup& InBindingLookup, EStateTreeNodeFormatting InFormatting) const override;
+#endif
+	//~ End FStateTreeNodeBase
+
+	//~ Begin FAvaTransitionSequenceTaskBase
+	virtual TArray<UAvaSequencePlayer*> ExecuteSequenceTask(FStateTreeExecutionContext& InContext) const override;
+	//~ End FAvaTransitionSequenceTaskBase
+};

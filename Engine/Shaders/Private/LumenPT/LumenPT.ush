@@ -1,0 +1,90 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+// Change this to force recompilation of all LumenPT shaders
+#pragma message("UESHADERMETADATA_VERSION A3BA4D05-AF25-15E9-9B99-2F8A89EA1425")
+
+#define LUMEN_PT_MAX_TRAVERSAL_ITERATIONS	8192
+
+#define DEBUG_MODE_DIRECT_LIGHTING			1
+#define DEBUG_MODE_INDIRECT_LIGHTING_OPAQUE	2
+#define DEBUG_MODE_WORLD_CACHE				3
+
+struct FPathWorldCacheEntryAndFlags
+{
+	uint WorldCacheEntryIndex;
+	bool bDiffuse;
+	bool bSeparateSubsurface;
+};
+
+uint PackPathWorldCacheEntryIndexAndFlags(FPathWorldCacheEntryAndFlags PathWorldCacheEntryAndFlags)
+{
+	uint Packed = 0;
+	BitFieldSetU32(Packed, PathWorldCacheEntryAndFlags.WorldCacheEntryIndex, 30, 0);
+	BitFieldSetU32(Packed, PathWorldCacheEntryAndFlags.bDiffuse ? 1u : 0u, 1, 30);
+	BitFieldSetU32(Packed, PathWorldCacheEntryAndFlags.bSeparateSubsurface ? 1u : 0u, 1, 31);
+	return Packed;
+}
+
+FPathWorldCacheEntryAndFlags UnpackPathWorldCacheEntryAndFlags(uint Packed)
+{
+	FPathWorldCacheEntryAndFlags PathWorldCacheEntryAndFlags;
+	PathWorldCacheEntryAndFlags.WorldCacheEntryIndex = BitFieldExtractU32(Packed, 30, 0);
+	PathWorldCacheEntryAndFlags.bDiffuse = BitFieldExtractU32(Packed, 1, 30) ? true : false;
+	PathWorldCacheEntryAndFlags.bSeparateSubsurface = BitFieldExtractU32(Packed, 1, 31) ? true : false;
+	return PathWorldCacheEntryAndFlags;
+}
+
+#if DEBUG_MODE
+	#include "../ShaderPrint.ush"
+	#define FontValue FontWhite
+	#define FontSelected FontRed
+	#define FontTitle FontEmerald
+	#define FontBackground float4(0, 0, 0, 0.25f)
+	typedef FShaderPrintContext FDebugContext;
+#else
+	struct FDebugContext
+	{
+	};
+#endif
+
+int2 GetDebugScreenCoord()
+{
+	return all(View.CursorPosition >= 0) ? int2(View.CursorPosition * View.ViewResolutionFraction) : -1;
+}
+
+FDebugContext InitDebugContext(uint2 ScreenCoord, float2 StartPos)
+{
+	FDebugContext DebugContext;
+
+#if DEBUG_MODE
+	DebugContext = InitShaderPrintContext(
+		all(ScreenCoord == GetDebugScreenCoord()),
+		StartPos);
+
+	if (DebugContext.IsDrawLocked())
+	{
+		DebugContext.bIsActive = false;
+	}
+#endif
+
+	return DebugContext;
+}
+
+FDebugContext InitDebugContext(bool bEnable, float2 StartPos)
+{
+	FDebugContext DebugContext;
+
+#if DEBUG_MODE
+	DebugContext = InitShaderPrintContext(bEnable, StartPos);
+
+	if (DebugContext.IsDrawLocked())
+	{
+		DebugContext.bIsActive = false;
+	}
+#endif
+
+	return DebugContext;
+}

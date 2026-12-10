@@ -1,0 +1,145 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "DynamicMeshSelectionTriangleVisibility.ush"
+#include "DynamicMeshSelectableSelectionMask.ush"
+
+#ifndef OVERLAY_XRAY
+#define OVERLAY_XRAY 0
+#endif
+
+float4x4 LocalToClip;
+float2 ViewSize;
+int2 ViewRectMin;
+float2 SceneDepthJitterPixels;
+
+float4 UnselectedColor;
+float4 SelectedColor;
+float4 HoverOverSelectedColor;
+float4 HoverOverUnselectedColor;
+
+float SceneDeviceDepthMinimumTolerance;
+float SceneDeviceDepthRelativeTolerance;
+float OcclusionSlopeWeight;
+
+float OccludedBrightness;
+float DepthNudgeViewUnitsPerPixel;
+float OrthoDeviceDepthPerViewUnit;
+uint bPerspectiveView;
+
+Texture2D<uint> VisibilityTriangleIndex;
+Texture2D<float> VisibilityDepth;
+Texture2D<float2> VisibilityDepthGradient;
+Texture2D<float> SceneDepth;
+
+float GetSurfaceDeviceDepth(int2 InSamplePosition, float2 InPixelPosition, float2 InSurfaceDeviceDepthGradient)
+{
+	const float SurfaceDeviceDepth = VisibilityDepth.Load(int3(InSamplePosition, 0));
+	const float2 SampleOffset = InPixelPosition - (float2(InSamplePosition) + 0.5f);
+	return saturate(SurfaceDeviceDepth + dot(InSurfaceDeviceDepthGradient, SampleOffset));
+}
+
+bool TryGetSurfaceDeviceDepth(float2 InViewPixelPosition, out float OutSurfaceDeviceDepth)
+{
+	const float2 VisibilityPixelPosition = InViewPixelPosition - SceneDepthJitterPixels;
+	OutSurfaceDeviceDepth = 0.0f;
+
+	if (all(VisibilityPixelPosition >= 0.0f) && all(VisibilityPixelPosition < ViewSize))
+	{
+		const int2 SamplePosition = int2(VisibilityPixelPosition);
+		const uint TriangleIndex = UnpackTriangleIndex(VisibilityTriangleIndex.Load(int3(SamplePosition, 0)));
+		if (TriangleIndex != NoTriangle)
+		{
+			const float2 SurfaceDeviceDepthGradient = VisibilityDepthGradient.Load(int3(SamplePosition, 0));
+			OutSurfaceDeviceDepth = GetSurfaceDeviceDepth(SamplePosition, VisibilityPixelPosition, SurfaceDeviceDepthGradient);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+float LoadSceneDeviceDepth(int2 InViewPixelPosition)
+{
+	const int2 TexturePixelPosition = ViewRectMin + clamp(InViewPixelPosition, int2(0, 0), int2(ViewSize) - 1);
+	return SceneDepth.Load(int3(TexturePixelPosition, 0));
+}
+
+bool IsOccludedByScene(float InSceneTestDeviceDepth, int2 InViewPixelPosition)
+{
+	const float SceneDeviceDepth = LoadSceneDeviceDepth(InViewPixelPosition);
+	if (SceneDeviceDepth <= 0.0f)
+	{
+		return false;
+	}
+
+	const int HorizontalOffset = InViewPixelPosition.x + 1 < int(ViewSize.x) ? 1 : -1;
+	const int VerticalOffset = InViewPixelPosition.y + 1 < int(ViewSize.y) ? 1 : -1;
+
+	const float SceneDeviceDepthHorizontal = LoadSceneDeviceDepth(InViewPixelPosition + int2(HorizontalOffset, 0));
+	const float SceneDeviceDepthVertical = LoadSceneDeviceDepth(InViewPixelPosition + int2(0, VerticalOffset));
+
+	const float SceneDeviceDepthSlope = abs(SceneDeviceDepthHorizontal - SceneDeviceDepth) + abs(SceneDeviceDepthVertical - SceneDeviceDepth);
+	const float DeviceDepthTolerance =
+		max(SceneDeviceDepthMinimumTolerance, max(InSceneTestDeviceDepth, SceneDeviceDepth) * SceneDeviceDepthRelativeTolerance)
+		+ SceneDeviceDepthSlope * OcclusionSlopeWeight;
+
+	return SceneDeviceDepth > InSceneTestDeviceDepth + DeviceDepthTolerance;
+}
+
+bool IsBehindTargetSurface(float InDeviceDepth, float2 InViewPixelPosition)
+{
+	const float2 VisibilityPixelPosition = InViewPixelPosition - SceneDepthJitterPixels;
+	if (any(VisibilityPixelPosition < 0.0f) || any(VisibilityPixelPosition >= ViewSize))
+	{
+		return false;
+	}
+
+	const int2 SamplePosition = int2(VisibilityPixelPosition);
+	const uint TriangleIndex = UnpackTriangleIndex(VisibilityTriangleIndex.Load(int3(SamplePosition, 0)));
+	if (TriangleIndex == NoTriangle)
+	{
+		return false;
+	}
+
+	// Depth rather than triangle index comparison, so pixels on shared edges don't read as occluded by the neighbor
+	const float2 SurfaceDeviceDepthGradient = VisibilityDepthGradient.Load(int3(SamplePosition, 0));
+	const float SurfaceDeviceDepth = GetSurfaceDeviceDepth(SamplePosition, VisibilityPixelPosition, SurfaceDeviceDepthGradient);
+	const float DeviceDepthTolerance =
+		max(SceneDeviceDepthMinimumTolerance, max(InDeviceDepth, SurfaceDeviceDepth) * SceneDeviceDepthRelativeTolerance)
+		+ (abs(SurfaceDeviceDepthGradient.x) + abs(SurfaceDeviceDepthGradient.y)) * OcclusionSlopeWeight;
+
+	return SurfaceDeviceDepth > InDeviceDepth + DeviceDepthTolerance;
+}
+
+float4 DimOccludedOverlayColor(float4 InOverlayColor)
+{
+	return float4(InOverlayColor.rgb * OccludedBrightness, InOverlayColor.a);
+}
+
+// Move a device depth toward the camera by about InNudgePixels screen pixels' worth of view distance
+float NudgeDeviceDepthTowardView(float InDeviceDepth, float InNudgePixels)
+{
+	const float ViewNudge = InNudgePixels * DepthNudgeViewUnitsPerPixel;
+	if (bPerspectiveView != 0u)
+	{
+		// Reversed-Z perspective depth is proportional to 1 / view distance, and a pixel spans a fixed fraction of it
+		return saturate(InDeviceDepth / max(1.0f - ViewNudge, 0.5f));
+	}
+
+	return saturate(InDeviceDepth + ViewNudge * OrthoDeviceDepthPerViewUnit);
+}
+
+float4 GetOverlayColor(bool bInSelected, bool bInHovered, float4 InNotSelectedColor)
+{
+	return bInHovered
+		? (bInSelected ? HoverOverSelectedColor : HoverOverUnselectedColor)
+		: (bInSelected ? SelectedColor : InNotSelectedColor);
+}
+
+float4 PremultiplyOverlayColor(float4 InOverlayColor, float InAlpha)
+{
+	return float4(InOverlayColor.rgb * InAlpha, InAlpha);
+}

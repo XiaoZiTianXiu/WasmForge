@@ -1,0 +1,18 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "HAL/Platform.h"
+
+namespace UE::StormSync::AvaBridgeCommon
+{
+	/** The user data key to store storm sync server address id */
+	static constexpr const TCHAR* StormSyncServerAddressKey = TEXT("StormSyncServerAddress");
+
+	/** The user data key to store storm sync discovery manager address id */
+	static constexpr const TCHAR* StormSyncClientAddressKey = TEXT("StormSyncClientAddress");
+
+	/** The user data key to store storm sync discovery manager address id */
+	static constexpr const TCHAR* StormSyncDiscoveryAddressKey = TEXT("StormSyncDiscoveryAddress");
+}

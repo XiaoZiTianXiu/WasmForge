@@ -1,0 +1,38 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma  once
+
+#include "LumenCardMaterial.ush"
+
+struct FLumenCardBasePassOutput
+{
+	float4 Target0;
+	float4 Target1;
+	float4 Target2;
+};
+
+FLumenCardBasePassOutput LumenCardBasePass(FPixelMaterialInputs PixelMaterialInputs, FMaterialPixelParameters MaterialParameters, float4 SvPosition)
+{
+	const FLumenCardMaterial CardMaterial = GetLumenCardMaterial(PixelMaterialInputs, MaterialParameters, SvPosition);
+	const float3 DiffuseColor = CardMaterial.DiffuseColor;
+	const float3 Emissive = CardMaterial.Emissive;
+	const float Opacity = CardMaterial.Opacity;
+	float3 WorldNormal = CardMaterial.WorldNormal;
+
+	// Normals are stored in local card space
+	float3 CardSpaceNormal = float3(0, 0, 1);
+
+	// As of 04/06/2022 sometimes we get NaN normals from Nanite meshes with WPO
+	if (all(IsFinite(WorldNormal)))
+	{
+		WorldNormal = normalize(WorldNormal);
+		CardSpaceNormal = mul(float4(WorldNormal, 0.0f), ResolvedView.TranslatedWorldToView).xyz;
+	}
+
+	FLumenCardBasePassOutput ShadedPixel;
+	ShadedPixel.Target0 = float4(sqrt(DiffuseColor), Opacity);
+	ShadedPixel.Target1 = float4(CardSpaceNormal.xy * 0.5f + 0.5f, 0.0f, /* bValid */ 1.0f);
+	ShadedPixel.Target2 = float4(Emissive * LumenCardPass.CachedLightingPreExposure, 0.0f);
+	return ShadedPixel;
+}

@@ -1,0 +1,29 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "LayersDragDropOp.h"
+
+#include "HAL/Platform.h"
+#include "Internationalization/Internationalization.h"
+#include "Internationalization/Text.h"
+#include "Styling/AppStyle.h"
+
+struct FSlateBrush;
+
+
+void FLayersDragDropOp::Construct()
+{
+	const FSlateBrush* Icon = FAppStyle::GetBrush(TEXT("Layer.Icon16x"));
+	if (Layers.Num() == 1)
+	{
+		SetToolTip(FText::FromName(Layers[0]), Icon);
+	}
+	else
+	{
+		FText Text = FText::Format(NSLOCTEXT("FLayersDragDropOp", "MultipleFormat", "{0} Layers"), Layers.Num());
+		SetToolTip(Text, Icon);
+	}
+
+	SetupDefaults();
+	FDecoratedDragDropOp::Construct();
+}

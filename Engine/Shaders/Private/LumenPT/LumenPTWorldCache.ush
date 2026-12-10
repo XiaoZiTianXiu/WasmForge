@@ -1,0 +1,512 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "../Hash.ush"
+#include "../OctahedralCommon.ush"
+#include "../PackUnpack.ush"
+#include "../Quantization.ush"
+
+#ifndef WORLD_CACHE_RW_LIGHTING
+	#define WORLD_CACHE_RW_LIGHTING 0
+#endif
+
+#ifndef WORLD_CACHE_RW_HEADER
+	#define WORLD_CACHE_RW_HEADER 0
+#endif
+
+#define WORLD_CACHE_INVALID_HASH_KEY			0
+#define WORLD_CACHE_MAX_ENTRY_INDEX				0xFFFFFFFF
+#define WORLD_CACHE_MAX_LAST_USED				0xFFFFFFFF
+#define WORLD_CACHE_MAX_USED					16 // Max number of frames to keep cells around
+#define WORLD_CACHE_MAX_LINEAR_PROBING_STEPS	4
+
+#define WORLD_CACHE_HEADER_MARKED		0x1
+#define WORLD_CACHE_HEADER_VALID_DATA	0x2
+
+#define WORLD_CACHE_DEBUG_MODE_SPAWN_RAY		0
+#define WORLD_CACHE_DEBUG_MODE_DIRECT_RAYS		1
+#define WORLD_CACHE_DEBUG_MODE_INDIRECT_RAYS	2
+
+#define WORLD_CACHE_KEY_NUM_CLIPMAP_BITS	5
+#define WORLD_CACHE_KEY_MIN_CLIPMAP			8
+#define WORLD_CACHE_KEY_MAX_CLIPMAP			31 // 2^5
+
+// Small bias in order to avoid issues with flat planes placed exactly at 0
+#define WORLD_CACHE_POSITION_BIAS			0.01
+
+RWStructuredBuffer<uint> RWLumenPTWorldCacheHashTable;
+RWStructuredBuffer<uint> RWLumenPTWorldCacheHeader;
+RWStructuredBuffer<uint4> RWLumenPTWorldCacheData;
+RWStructuredBuffer<uint2> RWLumenPTWorldCacheMaterial;
+RWBuffer<float3> RWLumenPTWorldCacheLighting;
+RWStructuredBuffer<uint4> RWLumenPTWorldCacheDebugData;
+
+StructuredBuffer<uint> LumenPTWorldCacheHashTable;
+StructuredBuffer<uint> LumenPTWorldCacheHeader;
+StructuredBuffer<uint4> LumenPTWorldCacheData;
+StructuredBuffer<uint2> LumenPTWorldCacheMaterial;
+Buffer<float3> LumenPTWorldCacheLighting;
+StructuredBuffer<uint4> LumenPTWorldCacheDebugData;
+
+uint WorldCacheMaxEntries;
+uint WorldCacheDebugMaxEntries;
+float3 WorldCacheDebugOriginOffset; // Offset used for freezing World Cache updates
+uint bLumenPTWorldCacheMark;
+float OneOverWorldCacheCellSizeScale;
+float LumenPTCachedLightingPreExposure;
+float LumenPTOneOverCachedLightingPreExposure;
+float3 LumenPTLightingQuantizationError;
+
+uint GetWorldCacheClipmapIndex(float3 TranslatedWorldPosition)
+{
+	TranslatedWorldPosition += WorldCacheDebugOriginOffset;
+
+	// #LUMEN_PT_TODO: clipmap bias instead of clamp in order to use all the bits
+	float DistanceSq = dot(TranslatedWorldPosition, TranslatedWorldPosition);
+	return clamp(0.5 * log2(DistanceSq), WORLD_CACHE_KEY_MIN_CLIPMAP, WORLD_CACHE_KEY_MAX_CLIPMAP);
+}
+
+float GetWorldCacheCellSize(uint ClipmapIndex)
+{
+	return exp2(ClipmapIndex) * OneOverWorldCacheCellSizeScale;
+}
+
+uint DirToCubeFaceIndex(float3 Dir)
+{
+    float3 AbsDir = abs(Dir);
+    float MaxDir = max3(AbsDir.x, AbsDir.y, AbsDir.z);
+
+	uint FaceIndex = 0;
+
+	if (AbsDir.x == MaxDir)
+	{
+		FaceIndex = Dir.x > 0 ? 0 : 1;
+	}
+	else if (AbsDir.y == MaxDir)
+	{
+		FaceIndex = Dir.y > 0 ? 2 : 3;
+	}
+	else
+	{
+		FaceIndex = Dir.z > 0 ? 4 : 5;
+	}
+
+	return FaceIndex;
+}
+
+uint GetHashTableKey(float3 TranslatedWorldPosition, float3 WorldNormal, float3 Jitter)
+{
+	TranslatedWorldPosition += WORLD_CACHE_POSITION_BIAS;
+
+	// Quantize and hash position
+	uint ClipmapIndex = GetWorldCacheClipmapIndex(TranslatedWorldPosition);
+	float CellSize = GetWorldCacheCellSize(ClipmapIndex);
+
+	// #LUMEN_PT_TODO: support LWC
+	// Snap world space position to clipmap origin in order to make cache stable in world space
+	float3 WorldPosition = TranslatedWorldPosition - DFHackToFloat(PrimaryView.PreViewTranslation) + Jitter * CellSize;
+
+	// Wrap cell coord into 8 bits
+	uint3 CellCoord = uint3(int3(floor(WorldPosition / CellSize))) & 0xFF;
+
+	uint HashKey = 0;
+
+	// Set quantized position bits
+	BitFieldSetU32(HashKey, CellCoord.x, 8, 0);
+	BitFieldSetU32(HashKey, CellCoord.y, 8, 8);
+	BitFieldSetU32(HashKey, CellCoord.z, 8, 16);
+
+	// Set clipmap index
+	BitFieldSetU32(HashKey, ClipmapIndex, WORLD_CACHE_KEY_NUM_CLIPMAP_BITS, 24);
+
+	// Set normal bits
+	const uint CubeFaceIndex = DirToCubeFaceIndex(WorldNormal);
+	BitFieldSetU32(HashKey, CubeFaceIndex, 3, 29);
+
+	return HashKey;
+}
+
+struct FHashTableKey
+{
+	uint ClipmapIndex;
+	int3 Coord;
+	float3 Normal;
+};
+
+FHashTableKey UnpackHashTableKey(uint HashKey)
+{
+	FHashTableKey Key;
+
+	Key.Coord.x = BitFieldExtractU32(HashKey, 8, 0);
+	Key.Coord.y = BitFieldExtractU32(HashKey, 8, 8);
+	Key.Coord.z = BitFieldExtractU32(HashKey, 8, 16);
+
+	Key.ClipmapIndex = BitFieldExtractU32(HashKey, 5, 24);
+
+	Key.Normal = float3(0, 0, 1);//CubeFaceIndexToDir(BitFieldExtractU32(HashKey, 3, 29));
+
+	return Key;
+}
+
+uint GetHashTableIndex(uint HashTableKey)
+{
+	// #LUMEN_PT_TODO: Optimize divide
+	// #LUMEN_PT_TODO: Guard against 0 key
+	return XXHash32(HashTableKey) % WorldCacheMaxEntries;
+}
+
+struct FWorldCacheHeader
+{
+	bool bMarked;
+	bool bValidData;
+	uint LastUsed;
+	uint NumFramesAccumulated;
+};
+
+FWorldCacheHeader UnpackWorldCacheHeader(uint PackedHeader)
+{
+	FWorldCacheHeader Header;
+	Header.bMarked = PackedHeader & WORLD_CACHE_HEADER_MARKED;
+	Header.bValidData = PackedHeader & WORLD_CACHE_HEADER_VALID_DATA;
+	Header.LastUsed = BitFieldExtractU32(PackedHeader, 8, 16);
+	Header.NumFramesAccumulated = BitFieldExtractU32(PackedHeader, 8, 24);
+	return Header;
+}
+
+uint PackWorldCacheHeader(FWorldCacheHeader Header)
+{
+	uint PackedHeader = 0;
+	PackedHeader |= Header.bMarked ? WORLD_CACHE_HEADER_MARKED : 0;
+	PackedHeader |= Header.bValidData ? WORLD_CACHE_HEADER_VALID_DATA : 0;
+	BitFieldSetU32(PackedHeader, Header.LastUsed, 8, 16);
+	BitFieldSetU32(PackedHeader, Header.NumFramesAccumulated, 8, 24);
+	return PackedHeader;
+}
+
+struct FWorldCacheEntry
+{
+	float3 TranslatedWorldPosition;
+	float3 WorldNormal;
+};
+
+uint4 PackWorldCacheEntry(FWorldCacheEntry WorldCacheEntry)
+{
+	uint4 PackedEntry = 0;
+
+	// #LUMEN_PT_TODO: support LWC and minimize storage by storing position relative to clipmap position
+	WorldCacheEntry.TranslatedWorldPosition -= DFHackToFloat(PrimaryView.PreViewTranslation);
+	PackedEntry.x = asuint(WorldCacheEntry.TranslatedWorldPosition.x);
+	PackedEntry.y = asuint(WorldCacheEntry.TranslatedWorldPosition.y);
+	PackedEntry.z = asuint(WorldCacheEntry.TranslatedWorldPosition.z);
+
+	uint2 OctahedronNormal = round(saturate(UnitVectorToOctahedron(WorldCacheEntry.WorldNormal) * 0.5 + 0.5) * 65535.0f);
+	BitFieldSetU32(PackedEntry.w, OctahedronNormal.x, 16, 0);
+	BitFieldSetU32(PackedEntry.w, OctahedronNormal.y, 16, 16);
+
+	return PackedEntry;
+}
+
+FWorldCacheEntry UnpackWorldCacheEntry(uint4 PackedEntry)
+{
+	FWorldCacheEntry WorldCacheEntry;
+
+	// #LUMEN_PT_TODO: support LWC and minimize storage by storing position relative to clipmap position
+	WorldCacheEntry.TranslatedWorldPosition.x = asfloat(PackedEntry.x);
+	WorldCacheEntry.TranslatedWorldPosition.y = asfloat(PackedEntry.y);
+	WorldCacheEntry.TranslatedWorldPosition.z = asfloat(PackedEntry.z);
+	WorldCacheEntry.TranslatedWorldPosition += DFHackToFloat(PrimaryView.PreViewTranslation);
+
+	float2 OctahedronNormal;
+	OctahedronNormal.x = BitFieldExtractU32(PackedEntry.w, 16, 0) / 65535.0;
+	OctahedronNormal.y = BitFieldExtractU32(PackedEntry.w, 16, 16) / 65535.0;
+	WorldCacheEntry.WorldNormal = OctahedronToUnitVector(OctahedronNormal * 2.0 - 1.0);
+
+	return WorldCacheEntry;
+}
+
+struct FWorldCacheMaterial
+{
+	float3 BaseColor;
+	float3 Emissive;
+};
+
+uint2 PackWorldCacheMaterial(FWorldCacheMaterial Material)
+{
+	uint2 PackedMaterial;
+
+	PackedMaterial.x = PackRGBA8(float4(sqrt(Material.BaseColor), 0.0));
+	PackedMaterial.y = PackR11G11B10F(Material.Emissive * LumenPTCachedLightingPreExposure);
+
+	return PackedMaterial;
+}
+
+FWorldCacheMaterial UnpackWorldCacheMaterial(uint2 PackedMaterial)
+{
+	FWorldCacheMaterial Material;
+	Material.BaseColor = Pow2(UnpackRGBA8(PackedMaterial.x).xyz);
+	Material.Emissive = UnpackR11G11B10F(PackedMaterial.y) * LumenPTOneOverCachedLightingPreExposure;
+	return Material;
+}
+
+struct FWorldCacheDebugData
+{
+	bool bValid;
+	float3 RayTranslatedWorldOrigin;
+};
+
+uint4 PackWorldCacheDebugData(FWorldCacheDebugData DebugData)
+{
+	// #LUMEN_PT_TODO: support LWC and minimize storage by storing position relative to clipmap position
+	DebugData.RayTranslatedWorldOrigin -= DFHackToFloat(PrimaryView.PreViewTranslation);
+
+	uint4 PackedDebugData;
+	PackedDebugData.x = asuint(DebugData.RayTranslatedWorldOrigin.x);
+	PackedDebugData.y = asuint(DebugData.RayTranslatedWorldOrigin.y);
+	PackedDebugData.z = asuint(DebugData.RayTranslatedWorldOrigin.z);
+	PackedDebugData.w = DebugData.bValid ? 1u : 0u;
+	return PackedDebugData;
+}
+
+FWorldCacheDebugData UnpackWorldCacheDebugData(uint4 PackedDebugData)
+{
+	FWorldCacheDebugData DebugData;
+	DebugData.RayTranslatedWorldOrigin = asfloat(PackedDebugData.xyz);
+	DebugData.RayTranslatedWorldOrigin += DFHackToFloat(PrimaryView.PreViewTranslation);
+	DebugData.bValid = PackedDebugData.w != 0;
+	return DebugData;
+}
+
+float3 PackWorldCacheLighting(float3 Lighting, float RandomScalar)
+{
+	return QuantizeFloatColor(Lighting * LumenPTCachedLightingPreExposure, LumenPTLightingQuantizationError, RandomScalar);
+}
+
+float3 UnpackWorldCacheLighting(float3 PackedLighting)
+{
+	return PackedLighting * LumenPTOneOverCachedLightingPreExposure;
+}
+
+struct FWorldCacheSample
+{
+	bool bValid;
+	bool bCollision;
+	float3 Lighting;
+
+	uint HashTableIndex;
+	uint HashTableKey;
+	uint LastUsed;
+	uint NumFramesAccumulated;
+
+	float3 BaseColor;
+	float3 Emissive;
+
+	float3 TranslatedWorldPosition;
+	float3 WorldNormal;
+
+	float3 CellMinTranslatedWorldPosition;
+	float3 CellSize;
+};
+
+FWorldCacheSample InitWorldCacheSample()
+{
+	FWorldCacheSample WorldCacheSample;
+
+	WorldCacheSample.bValid = false;
+	WorldCacheSample.bCollision = false;
+	WorldCacheSample.Lighting = 0.0;
+
+	WorldCacheSample.HashTableIndex = 0;
+	WorldCacheSample.HashTableKey = WORLD_CACHE_INVALID_HASH_KEY;
+	WorldCacheSample.LastUsed = WORLD_CACHE_MAX_LAST_USED;
+	WorldCacheSample.NumFramesAccumulated = 0;
+
+	WorldCacheSample.BaseColor = 0.0;
+	WorldCacheSample.Emissive = 0.0;
+
+	WorldCacheSample.TranslatedWorldPosition = 0.0;
+	WorldCacheSample.WorldNormal = 0.0;
+
+	WorldCacheSample.CellMinTranslatedWorldPosition = 0.0;
+	WorldCacheSample.CellSize = 0.0;
+
+	return WorldCacheSample;
+}
+
+uint MarkWorldCache(float3 RayOrigin, float3 TranslatedWorldPosition, float3 WorldNormal, float3 Jitter)
+{
+	if (WorldCacheMaxEntries > 0)
+	{
+		const uint HashTableKey = GetHashTableKey(TranslatedWorldPosition, WorldNormal, Jitter);
+		uint HashTableIndex = GetHashTableIndex(HashTableKey);
+	
+		// Try to find existing key in cache
+		// Need to check all entries as some could be deleted out of order
+		bool bKeyFound = false;
+		for (uint LinearProbingStep = 0; LinearProbingStep < WORLD_CACHE_MAX_LINEAR_PROBING_STEPS; ++LinearProbingStep)
+		{
+			if (RWLumenPTWorldCacheHashTable[HashTableIndex] == HashTableKey)
+			{
+				bKeyFound = true;
+				break;
+			}
+			else
+			{
+				++HashTableIndex;
+				HashTableIndex = HashTableIndex < WorldCacheMaxEntries ? HashTableIndex : 0;
+			}
+		}
+
+		// Insert if key wasn't found
+		if (!bKeyFound && bLumenPTWorldCacheMark != 0)
+		{
+			HashTableIndex = GetHashTableIndex(HashTableKey);
+
+			for (uint LinearProbingStep = 0; LinearProbingStep < WORLD_CACHE_MAX_LINEAR_PROBING_STEPS; ++LinearProbingStep)
+			{
+				uint PrevHashTableKey = WORLD_CACHE_INVALID_HASH_KEY;
+				InterlockedCompareExchange(RWLumenPTWorldCacheHashTable[HashTableIndex], 0, HashTableKey, PrevHashTableKey);
+
+				if (PrevHashTableKey == WORLD_CACHE_INVALID_HASH_KEY || PrevHashTableKey == HashTableKey)
+				{
+					bKeyFound = true;
+					break;
+				}
+				else
+				{
+					++HashTableIndex;
+					HashTableIndex = HashTableIndex < WorldCacheMaxEntries ? HashTableIndex : 0;
+				}
+			}
+		}
+
+		if (bKeyFound)
+		{
+			uint PrevHeader = 0;
+			InterlockedOr(RWLumenPTWorldCacheHeader[HashTableIndex], WORLD_CACHE_HEADER_MARKED, PrevHeader);
+
+			if ((PrevHeader & WORLD_CACHE_HEADER_MARKED) == 0)
+			{
+				FWorldCacheEntry WorldCacheEntry;
+				WorldCacheEntry.TranslatedWorldPosition = TranslatedWorldPosition;
+				WorldCacheEntry.WorldNormal = WorldNormal;
+				RWLumenPTWorldCacheData[HashTableIndex] = PackWorldCacheEntry(WorldCacheEntry);
+
+				#if DEBUG_MODE
+				if (WorldCacheDebugMaxEntries > 0)
+				{
+					FWorldCacheDebugData DebugData;
+					DebugData.bValid = true;
+					DebugData.RayTranslatedWorldOrigin = RayOrigin;
+					RWLumenPTWorldCacheDebugData[HashTableIndex] = PackWorldCacheDebugData(DebugData);
+				}
+				#endif
+			}
+
+			return HashTableIndex;
+		}
+	}
+
+	return WORLD_CACHE_MAX_ENTRY_INDEX;
+}
+
+float3 SampleWorldCacheLighting(uint HashTableIndex)
+{
+	float3 Lighting = 0.0;
+	
+	if (WorldCacheMaxEntries > 0)
+	{
+	#if WORLD_CACHE_RW_LIGHTING
+		Lighting = UnpackWorldCacheLighting(RWLumenPTWorldCacheLighting[HashTableIndex]);
+	#else
+		Lighting = UnpackWorldCacheLighting(LumenPTWorldCacheLighting[HashTableIndex]);
+	#endif
+	}
+
+	return Lighting;
+}
+
+FWorldCacheSample SampleWorldCache(float3 TranslatedWorldPosition, float3 WorldNormal, float3 Jitter)
+{
+	FWorldCacheSample WorldCacheSample = InitWorldCacheSample();
+
+	if (WorldCacheMaxEntries > 0)
+	{
+		const uint HashTableKey = GetHashTableKey(TranslatedWorldPosition, WorldNormal, Jitter);
+		uint HashTableIndex = GetHashTableIndex(HashTableKey);
+
+		// Try to find existing key in cache
+		// Need to check all entries as some could be deleted out of order
+		bool bKeyFound = false;
+		bool bKeyCollision = true;
+		for (uint LinearProbingStep = 0; LinearProbingStep < WORLD_CACHE_MAX_LINEAR_PROBING_STEPS; ++LinearProbingStep)
+		{
+			const uint KeyLookup = LumenPTWorldCacheHashTable[HashTableIndex];
+			if (KeyLookup == HashTableKey)
+			{
+				bKeyFound = true;
+				bKeyCollision = false;
+				break;
+			}
+			else
+			{
+				if (KeyLookup == WORLD_CACHE_INVALID_HASH_KEY)
+				{
+					bKeyCollision = false;
+				}
+
+				++HashTableIndex;
+				HashTableIndex = HashTableIndex < WorldCacheMaxEntries ? HashTableIndex : 0;
+			}
+		}
+
+		WorldCacheSample.HashTableIndex = HashTableIndex;
+		WorldCacheSample.HashTableKey = HashTableKey;
+		WorldCacheSample.bCollision = bKeyCollision;
+
+		if (bKeyFound)
+		{
+		#if WORLD_CACHE_RW_HEADER
+			FWorldCacheHeader Header = UnpackWorldCacheHeader(RWLumenPTWorldCacheHeader[HashTableIndex]);
+		#else
+			FWorldCacheHeader Header = UnpackWorldCacheHeader(LumenPTWorldCacheHeader[HashTableIndex]);
+		#endif
+
+			// #LUMEN_PT_TODO: is this test needed for each query?
+			if (Header.bValidData)
+			{
+				WorldCacheSample.bValid = true;
+				WorldCacheSample.LastUsed = Header.LastUsed;
+				WorldCacheSample.NumFramesAccumulated = Header.NumFramesAccumulated;
+
+			#if WORLD_CACHE_RW_LIGHTING
+				WorldCacheSample.Lighting = UnpackWorldCacheLighting(RWLumenPTWorldCacheLighting[HashTableIndex]);
+			#else
+				WorldCacheSample.Lighting = UnpackWorldCacheLighting(LumenPTWorldCacheLighting[HashTableIndex]);
+			#endif
+
+				FWorldCacheMaterial WorldCacheMaterial = UnpackWorldCacheMaterial(LumenPTWorldCacheMaterial[HashTableIndex]);
+				WorldCacheSample.BaseColor = WorldCacheMaterial.BaseColor;
+				WorldCacheSample.Emissive = WorldCacheMaterial.Emissive;
+
+				FWorldCacheEntry WorldCacheEntry = UnpackWorldCacheEntry(LumenPTWorldCacheData[HashTableIndex]);
+				WorldCacheSample.TranslatedWorldPosition = WorldCacheEntry.TranslatedWorldPosition;
+				WorldCacheSample.WorldNormal = WorldCacheEntry.WorldNormal;
+
+				const FHashTableKey UnpackedHashTableKey = UnpackHashTableKey(HashTableKey);
+				float CellSize = GetWorldCacheCellSize(UnpackedHashTableKey.ClipmapIndex);
+
+				// #LUMEN_PT_TODO: support LWC
+				float3 CameraWorldPosition = -DFHackToFloat(PrimaryView.PreViewTranslation);
+				int3 CameraCellCoord = int3(floor(CameraWorldPosition / CellSize));
+				int3 CellCoord = CameraCellCoord + ((((UnpackedHashTableKey.Coord - CameraCellCoord) & 0xFF) + 128) & 0xFF) - 128;
+
+				WorldCacheSample.CellSize = CellSize;
+				WorldCacheSample.CellMinTranslatedWorldPosition = CellCoord * CellSize + DFHackToFloat(PrimaryView.PreViewTranslation);
+			}
+		}
+	}
+
+	return WorldCacheSample;
+}

@@ -1,0 +1,18 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+	xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+	xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+	xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+	xmlns:toolbox="using:UnrealToolbox"
+	mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="1000"
+	x:Class="UnrealToolbox.Plugins.Tools.ToolsSettingsPage"
+	Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+
+	<UserControl.Styles>
+		<StyleInclude Source="/Styles.axaml"/>
+	</UserControl.Styles>
+
+	<Grid RowDefinitions="Auto,*">
+		<TextBlock Grid.Row="0" Margin="20 20 20 0" Theme="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" Text="Tools"/>
+		<ContentControl x:Name="_toolsHost" Grid.Row="1"/>
+	</Grid>
+</UserControl>

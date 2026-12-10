@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+	APL definitions consumed by Unreal's Android packaging pipeline when
+	this plugin is enabled for an Android target.
+-->
+<root xmlns:android="http://schemas.android.com/apk/res/android">
+
+	<init>
+		<log text="OpenXRSpatialEntities APL applied"/>
+	</init>
+
+	<androidManifestUpdates>
+		<addPermission android:name="horizonos.permission.USE_ANCHOR_API"/>
+		<addPermission android:name="horizonos.permission.USE_SCENE"/>
+		<addPermission android:name="horizonos.permission.IMPORT_EXPORT_IOT_MAP_DATA"/>
+		<addPermission android:name="android.permission.SCENE_UNDERSTANDING_FINE"/>
+		<addPermission android:name="android.permission.IMPORT_XR_ANCHOR"/>
+		<addPermission android:name="android.permission.XR_TRACKING_IN_BACKGROUND"/>
+		<addPermission android:name="com.oculus.permission.USE_ANCHOR_API"/>
+		<addPermission android:name="com.oculus.permission.IMPORT_EXPORT_IOT_MAP_DATA"/>
+		<addPermission android:name="com.oculus.permission.PLANE_TRACKING"/>
+		<addPermission android:name="com.picovr.permission.SPATIAL_DATA"/>
+	</androidManifestUpdates>
+
+</root>

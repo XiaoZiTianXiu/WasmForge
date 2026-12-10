@@ -1,0 +1,45 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Converters/GLTFTextureConverters.h"
+#include "Tasks/GLTFDelayedTextureTasks.h"
+
+FGLTFJsonTexture* FGLTFTexture2DConverter::Convert(const UTexture2D* Texture2D, bool bToSRGB, TextureAddress WrapS, TextureAddress WrapT)
+{
+	if (Builder.ExportOptions->TextureImageFormat == EGLTFTextureImageFormat::None)
+	{
+		return nullptr;
+	}
+
+	FGLTFJsonTexture* JsonTexture = Builder.AddTexture();
+	Builder.ScheduleSlowTask<FGLTFDelayedTexture2DTask>(Builder, Texture2D, bToSRGB, JsonTexture, WrapS, WrapT);
+	return JsonTexture;
+}
+
+FGLTFJsonTexture* FGLTFTextureRenderTarget2DConverter::Convert(const UTextureRenderTarget2D* RenderTarget2D, bool bToSRGB)
+{
+	if (Builder.ExportOptions->TextureImageFormat == EGLTFTextureImageFormat::None)
+	{
+		return nullptr;
+	}
+
+	FGLTFJsonTexture* JsonTexture = Builder.AddTexture();
+	Builder.ScheduleSlowTask<FGLTFDelayedTextureRenderTarget2DTask>(Builder, RenderTarget2D, bToSRGB, JsonTexture);
+	return JsonTexture;
+}
+
+FGLTFJsonTexture* FGLTFTextureLightMapConverter::Convert(const ULightMapTexture2D* LightMap)
+{
+	if (Builder.ExportOptions->TextureImageFormat == EGLTFTextureImageFormat::None)
+	{
+		return nullptr;
+	}
+
+#if WITH_EDITOR
+	FGLTFJsonTexture* JsonTexture = Builder.AddTexture();
+	Builder.ScheduleSlowTask<FGLTFDelayedTextureLightMapTask>(Builder, LightMap, JsonTexture);
+	return JsonTexture;
+#else
+	return nullptr;
+#endif
+}

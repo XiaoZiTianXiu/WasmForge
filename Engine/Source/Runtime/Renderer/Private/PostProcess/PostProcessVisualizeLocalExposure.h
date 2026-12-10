@@ -1,0 +1,32 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "OverridePassSequence.h"
+
+class FEyeAdaptationParameters;
+class FLocalExposureParameters;
+
+struct FExposureFusionData;
+
+struct FVisualizeLocalExposureInputs
+{
+	// [Optional] Render to the specified output. If invalid, a new texture is created and returned.
+	FScreenPassRenderTarget OverrideOutput;
+
+	FScreenPassTexture SceneColor;
+	FScreenPassTexture HDRSceneColor;
+
+	FRDGBufferRef EyeAdaptationBuffer = nullptr;
+
+	const FEyeAdaptationParameters* EyeAdaptationParameters = nullptr;
+	const FLocalExposureParameters* LocalExposureParameters = nullptr;
+
+	FRDGTextureRef LumBilateralGridTexture = nullptr;
+	FRDGTextureRef BlurredLumTexture = nullptr;
+
+	FExposureFusionData* ExposureFusionData = nullptr;
+};
+
+FScreenPassTexture AddVisualizeLocalExposurePass(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FVisualizeLocalExposureInputs& Inputs);

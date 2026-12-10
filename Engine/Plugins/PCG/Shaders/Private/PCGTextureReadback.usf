@@ -1,0 +1,30 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// Texture readback path: samples the source and writes via the ROP to a render target, then the caller reads back that target.
+// Used instead of a compute shader that image-stores into a UAV, because single-channel (r8) is not a legal image-store format on
+// OpenGL ES 3.1 (Adreno) and returns zero there. Sampling + render-target write is supported for all formats on those platforms.
+
+#include "/Engine/Private/Common.ush"
+
+#if ARRAY_SOURCE
+Texture2DArray SourceTextureArray;
+#else
+Texture2D SourceTexture;
+#endif
+
+SamplerState SourceSampler;
+float2 SourceDimensions;
+int SourceTextureIndex;
+uint2 DestCellOffset;
+
+float4 PCGTextureReadbackPS(float4 SvPosition : SV_POSITION) : SV_Target0
+{
+	const float2 UV = ((float2)((uint2)SvPosition.xy - DestCellOffset) + 0.5f) / SourceDimensions;
+
+#if ARRAY_SOURCE
+	return SourceTextureArray.SampleLevel(SourceSampler, float3(UV, (float)SourceTextureIndex), 0);
+#else
+	return SourceTexture.SampleLevel(SourceSampler, UV, 0);
+#endif
+}

@@ -1,0 +1,158 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Shared/RayTracingTypes.h"
+#include "../Common.ush"
+#include "../SceneTextureParameters.ush"
+#include "../RayTracing/RayTracingCommon.ush"
+#if !COMPUTESHADER
+	#include "../RayTracing/RayTracingDeferredShadingCommon.ush"
+#endif
+#include "../Lumen/LumenHardwareRayTracingPayloadCommon.ush"
+#include "../Lumen/LumenHardwareRayTracingCommon.ush"
+#include "LumenPT.ush"
+#include "LumenPTWorldCache.ush"
+#include "LumenPTRayTracing.ush"
+
+RaytracingAccelerationStructure TLAS;
+RaytracingAccelerationStructure FarFieldTLAS;
+
+StructuredBuffer<FHitGroupRootConstants> HitGroupData;
+StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata;
+RWStructuredBuffer<uint> RWInstanceHitCountBuffer;
+
+StructuredBuffer<uint> WorldCacheCompactedEntryCount;
+RWStructuredBuffer<uint> RWWorldCacheSelectedEntry;
+
+float LumenPTMaxTraceDistance;
+uint WorldCacheDebugMode;
+int DebugMode;
+
+LUMEN_HARDWARE_RAY_TRACING_ENTRY(LumenPTWorldCacheVisualize)
+{
+	// Debug pass tracing a single ray for the pixel under the mouse cursor
+	const int2 DebugScreenCoord = GetDebugScreenCoord();
+
+	if (any(DispatchThreadIndex.xy != 0) || any(DebugScreenCoord < 0))
+	{
+		return;
+	}
+
+	// Map the debug pixel to a full-viewport camera ray. Remove sub-pixel jitter as we run after TSR.
+	float2 ViewportUV = (DebugScreenCoord - View.ViewRectMin.xy + 0.5) * View.ViewSizeAndInvSize.zw + float2(0.5, -0.5) * View.TemporalAAJitter.xy;
+	float2 ScreenPosition = float2(2.0, -2.0) * ViewportUV + float2(-1.0, 1.0);
+	float3 ScreenVector = ScreenVectorFromScreenRect(float4(ScreenPosition, 1, 0));
+	float3 CameraVector = normalize(ScreenVector);
+
+	FRayDesc Ray;
+	Ray.Origin = View.TranslatedWorldCameraOrigin;
+	Ray.Direction = CameraVector;
+	Ray.TMin = 0.0f;
+	Ray.TMax = LumenPTMaxTraceDistance;
+
+	FRayCone RayCone = (FRayCone)0;
+	FRayTracedLightingContext Context = CreateRayTracedLightingContext(
+		RayCone,
+		DebugScreenCoord,
+		/*LinearCoord*/ 0,
+		RAY_FLAG_NONE,
+		LUMEN_PT_MAX_TRAVERSAL_ITERATIONS,
+		/*bMeshSectionVisibilityTest*/ true);
+
+	Context.HitGroupData = HitGroupData;
+	Context.RayTracingSceneMetadata = RayTracingSceneMetadata;
+	Context.RWInstanceHitCountBuffer = RWInstanceHitCountBuffer;
+
+	FHitObjectRayResult RayResult = TraceHitObject(TLAS, Ray, Context);
+
+	FDebugContext DebugContext = InitDebugContext(true, float2(0.7, 0.05));
+	Print(DebugContext, TEXT("WorldCache"), FontTitle);
+	Newline(DebugContext);
+
+	Print(DebugContext, TEXT("ActiveEntries  : "));
+	Print(DebugContext, WorldCacheCompactedEntryCount[0], FontValue);
+	Newline(DebugContext);
+	Print(DebugContext, TEXT("MaxEntries     : "));
+	Print(DebugContext, WorldCacheMaxEntries, FontValue);
+	Newline(DebugContext);
+
+	Print(DebugContext, TEXT("Usage          : %"));
+	Print(DebugContext, (WorldCacheCompactedEntryCount[0] * 100.0) / WorldCacheMaxEntries, FontValue, 6, 2);
+	Newline(DebugContext);
+
+	if (RayResult.bHit)
+	{
+		bool bValidRayHit = RayResult.bFrontFace || RayResult.bTwoSided;
+		float3 HitTranslatedWorldPosition = Ray.Origin + Ray.Direction * RayResult.HitT;
+
+		float3 Jitter = 0.0;
+		FWorldCacheSample WorldCacheSample = SampleWorldCache(HitTranslatedWorldPosition, RayResult.WorldGeometryNormal, Jitter);
+
+		Print(DebugContext, TEXT("VisHit         : "));
+		Print(DebugContext, HitTranslatedWorldPosition, FontValue, 12, 3);
+		Newline(DebugContext);
+		Print(DebugContext, TEXT("VisHitNormal   : "));
+		Print(DebugContext, RayResult.WorldGeometryNormal, FontValue, 8, 3);
+		Newline(DebugContext);
+
+		const uint HashTableClipmapIndex = GetWorldCacheClipmapIndex(HitTranslatedWorldPosition);
+		const float HashTableCellSize = GetWorldCacheCellSize(HashTableClipmapIndex);
+
+		Print(DebugContext, TEXT("HashClipmap    : "));
+		Print(DebugContext, HashTableClipmapIndex, FontValue, 8, 3);
+		Newline(DebugContext);
+		Print(DebugContext, TEXT("HashCellSize   : "));
+		Print(DebugContext, HashTableCellSize, FontValue, 8, 3);
+		Newline(DebugContext);
+
+		if (WorldCacheSample.bValid && bValidRayHit)
+		{
+			// Output the selected cell for other debug passes (e.g. world cache lighting trace visualization)
+			RWWorldCacheSelectedEntry[0] = WorldCacheSample.HashTableIndex;
+
+			if (DebugMode == DEBUG_MODE_WORLD_CACHE)
+			{
+				AddCrossTWS(DebugContext, WorldCacheSample.TranslatedWorldPosition, 5.0, ColorYellow);
+				AddLineTWS(DebugContext, WorldCacheSample.TranslatedWorldPosition, WorldCacheSample.TranslatedWorldPosition + 50.0 * WorldCacheSample.WorldNormal, ColorBlue);
+				AddAABBTWS(DebugContext, WorldCacheSample.CellMinTranslatedWorldPosition, WorldCacheSample.CellMinTranslatedWorldPosition + WorldCacheSample.CellSize, ColorGreen);
+
+				// Visualize ray which marked this entry
+				if (WorldCacheDebugMode == WORLD_CACHE_DEBUG_MODE_SPAWN_RAY)
+				{
+					FWorldCacheDebugData EntryDebugData = UnpackWorldCacheDebugData(LumenPTWorldCacheDebugData[WorldCacheSample.HashTableIndex]);
+					if (EntryDebugData.bValid)
+					{
+						AddLineTWS(DebugContext, EntryDebugData.RayTranslatedWorldOrigin, WorldCacheSample.TranslatedWorldPosition, ColorOrange);
+					}
+				}
+			}
+
+			Print(DebugContext, TEXT("HashIndex      : "));
+			Print(DebugContext, WorldCacheSample.HashTableIndex, FontValue, 8, 3);
+			Newline(DebugContext);
+			Print(DebugContext, TEXT("LastUsed       : "));
+			Print(DebugContext, WorldCacheSample.LastUsed, FontValue, 8, 3);
+			Newline(DebugContext);
+			Print(DebugContext, TEXT("NumFramesAccum : "));
+			Print(DebugContext, WorldCacheSample.NumFramesAccumulated, FontValue, 8, 3);
+			Newline(DebugContext);
+			Print(DebugContext, TEXT("WorldNormal    : "));
+			Print(DebugContext, WorldCacheSample.WorldNormal, FontValue, 8, 3);
+			Newline(DebugContext);
+			Print(DebugContext, TEXT("TransWorldPos  : "));
+			Print(DebugContext, WorldCacheSample.TranslatedWorldPosition, FontValue, 10, 3);
+			Newline(DebugContext);
+
+			Print(DebugContext, TEXT("BaseColor      : "));
+			Print(DebugContext, WorldCacheSample.BaseColor, FontValue, 8, 3);
+			Newline(DebugContext);
+			Print(DebugContext, TEXT("Emissive       : "));
+			Print(DebugContext, WorldCacheSample.Emissive, FontValue, 8, 3);
+			Newline(DebugContext);
+			Print(DebugContext, TEXT("Lighting       : "));
+			Print(DebugContext, WorldCacheSample.Lighting, FontValue, 8, 3);
+		}
+	}
+
+	AddTextBackground(DebugContext, FontBackground);
+}

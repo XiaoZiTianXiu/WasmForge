@@ -1,0 +1,33 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "ExportClient/Communication/ExportHeader.h"
+
+class FExportRequest final
+{
+public:
+
+	FExportRequest() = default;
+	FExportRequest(FString InTakeName, FString InFileName, uint64 InOffset);
+	
+	FExportRequest(const FExportRequest& InOther) = default;
+	FExportRequest(FExportRequest&& InOther) = default;
+
+	FExportRequest& operator=(const FExportRequest& InOther) = default;
+	FExportRequest& operator=(FExportRequest&& InOther) = default;
+
+	static TProtocolResult<FExportRequest> Deserialize(ITcpSocketReader& InReader);
+	static TProtocolResult<void> Serialize(const FExportRequest& InRequest, ITcpSocketWriter& InWriter);
+
+	const FString& GetTakeName() const;
+	const FString& GetFileName() const;
+	uint64 GetOffset() const;
+
+private:
+
+	FString TakeName;
+	FString FileName;
+	uint64 Offset;
+};

@@ -1,0 +1,157 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Rigs/RigHierarchyMetadata.h"
+
+#include "ControlRigObjectVersion.h"
+
+#include UE_INLINE_GENERATED_CPP_BY_NAME(RigHierarchyMetadata)
+
+////////////////////////////////////////////////////////////////////////////////
+// FRigBaseMetadata
+////////////////////////////////////////////////////////////////////////////////
+
+UScriptStruct* FRigBaseMetadata::GetMetadataStruct() const
+{
+	return GetMetadataStruct(GetType());
+}
+
+UScriptStruct* FRigBaseMetadata::GetMetadataStruct(const ERigMetadataType& InType)
+{
+	switch(InType)
+	{
+		case ERigMetadataType::Bool:
+		{
+			return FRigBoolMetadata::StaticStruct();
+		}
+		case ERigMetadataType::BoolArray:
+		{
+			return FRigBoolArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::Float:
+		{
+			return FRigFloatMetadata::StaticStruct();
+		}
+		case ERigMetadataType::FloatArray:
+		{
+			return FRigFloatArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::Int32:
+		{
+			return FRigInt32Metadata::StaticStruct();
+		}
+		case ERigMetadataType::Int32Array:
+		{
+			return FRigInt32ArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::Name:
+		{
+			return FRigNameMetadata::StaticStruct();
+		}
+		case ERigMetadataType::NameArray:
+		{
+			return FRigNameArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::Vector:
+		{
+			return FRigVectorMetadata::StaticStruct();
+		}
+		case ERigMetadataType::VectorArray:
+		{
+			return FRigVectorArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::Rotator:
+		{
+			return FRigRotatorMetadata::StaticStruct();
+		}
+		case ERigMetadataType::RotatorArray:
+		{
+			return FRigRotatorArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::Quat:
+		{
+			return FRigQuatMetadata::StaticStruct();
+		}
+		case ERigMetadataType::QuatArray:
+		{
+			return FRigQuatArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::Transform:
+		{
+			return FRigTransformMetadata::StaticStruct();
+		}
+		case ERigMetadataType::TransformArray:
+		{
+			return FRigTransformArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::LinearColor:
+		{
+			return FRigLinearColorMetadata::StaticStruct();
+		}
+		case ERigMetadataType::LinearColorArray:
+		{
+			return FRigLinearColorArrayMetadata::StaticStruct();
+		}
+		case ERigMetadataType::RigElementKey:
+		{
+			return FRigElementKeyMetadata::StaticStruct();
+		}
+		case ERigMetadataType::RigElementKeyArray:
+		{
+			return FRigElementKeyArrayMetadata::StaticStruct();
+		}
+		default:
+		{
+			break;
+		}
+	}
+	return StaticStruct();
+}
+
+FRigBaseMetadata* FRigBaseMetadata::MakeMetadata(const FName& InName, ERigMetadataType InType)
+{
+	LLM_SCOPE_BYTAG(ControlRig_Hierarchy_Metadata);
+	check(InType != ERigMetadataType::Invalid);
+	
+	const UScriptStruct* Struct = GetMetadataStruct(InType);
+	check(Struct);
+	
+	FRigBaseMetadata* Md = static_cast<FRigBaseMetadata*>(FMemory::Malloc(Struct->GetStructureSize()));
+	Struct->InitializeStruct(Md, 1);
+
+	Md->Name = InName;
+	Md->Type = InType;
+	return Md;
+}
+
+void FRigBaseMetadata::DestroyMetadata(FRigBaseMetadata** Metadata)
+{
+	check(Metadata);
+	FRigBaseMetadata* Md = *Metadata;
+	check(Md);
+	if(const UScriptStruct* Struct = Md->GetMetadataStruct())
+	{
+		Struct->DestroyStruct(Md, 1);
+	}
+	FMemory::Free(Md);
+	Md = nullptr;
+}
+
+FRigBaseMetadata* FRigBaseMetadata::CopyMetadata(const FRigBaseMetadata* InSource)
+{
+	LLM_SCOPE_BYTAG(ControlRig_Hierarchy_Metadata);
+	check(InSource);
+	const UScriptStruct* Struct = GetMetadataStruct(InSource->GetType());
+	check(Struct);
+	FRigBaseMetadata* Copy = static_cast<FRigBaseMetadata*>(FMemory::Malloc(Struct->GetStructureSize()));
+	Struct->InitializeStruct(Copy, 1);
+	Struct->CopyScriptStruct(Copy, InSource, 1);
+	return Copy;
+}
+
+void FRigBaseMetadata::Serialize(FArchive& Ar)
+{
+	Ar.UsingCustomVersion(FControlRigObjectVersion::GUID);
+	Ar << Name;
+	Ar << Type;
+}

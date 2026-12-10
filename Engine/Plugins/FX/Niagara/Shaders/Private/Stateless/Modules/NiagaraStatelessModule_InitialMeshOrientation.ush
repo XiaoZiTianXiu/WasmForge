@@ -1,0 +1,12 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+float3	InitialMeshOrientation_RotationScale;
+float3	InitialMeshOrientation_RotationBias;
+
+void InitialMeshOrientation_Simulate(inout FStatelessParticle Particle)
+{
+	const float3 InitialRotation		= RandomScaleBiasFloat(0, InitialMeshOrientation_RotationScale, InitialMeshOrientation_RotationBias);
+	Particle.MeshOrientation			= RotatorToQuat(InitialRotation);
+	Particle.PreviousMeshOrientation	= Particle.MeshOrientation;
+}

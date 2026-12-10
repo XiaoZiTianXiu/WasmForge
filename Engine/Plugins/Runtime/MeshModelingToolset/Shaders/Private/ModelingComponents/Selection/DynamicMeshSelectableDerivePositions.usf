@@ -1,0 +1,29 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+
+Buffer<float> MeshPositions;
+Buffer<uint> MeshVertexIDPerRenderableVertex;
+
+RWBuffer<float> OutRenderablePositions;
+
+uint NumRenderableVertices;
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void DeriveRenderablePositionsCS(uint3 InDispatchThreadId : SV_DispatchThreadID)
+{
+	const uint RenderableVertexIndex = InDispatchThreadId.x;
+	if (RenderableVertexIndex >= NumRenderableVertices)
+	{
+		return;
+	}
+
+	const uint MeshVertexID = MeshVertexIDPerRenderableVertex[RenderableVertexIndex];
+	const uint SourceBase = MeshVertexID * 3u;
+	const uint DestBase = RenderableVertexIndex * 3u;
+
+	OutRenderablePositions[DestBase + 0u] = MeshPositions[SourceBase + 0u];
+	OutRenderablePositions[DestBase + 1u] = MeshPositions[SourceBase + 1u];
+	OutRenderablePositions[DestBase + 2u] = MeshPositions[SourceBase + 2u];
+}

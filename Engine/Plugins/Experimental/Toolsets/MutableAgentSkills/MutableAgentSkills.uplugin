@@ -1,0 +1,33 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Mutable Agent Skills",
+	"Description": "AI agent skills for authoring Mutable Customizable Objects with the CustomizableObjectEditor.CustomizableObjectScriptingSubsystem toolset",
+	"Category": "Mutable",
+	"NoRedist": true,
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"NoCode": false,
+	"Modules": [
+		{
+			"Name": "MutableAgentSkills",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": ["Editor"]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "Mutable",
+			"Enabled": true
+		},
+		{
+			"Name": "ToolsetRegistry",
+			"Enabled": true
+		}
+	]
+}

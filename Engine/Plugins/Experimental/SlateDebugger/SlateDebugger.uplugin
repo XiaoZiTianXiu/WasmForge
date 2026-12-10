@@ -1,0 +1,30 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Slate Debugger",
+	"Description": "Records Slate focus and navigation events in the editor and exposes them to Python and AI tools through USlateDebuggerSubsystem.",
+	"Category": "UI",
+	"CreatedBy": "Epic Games, Inc.",
+	"EditorOnly": true,
+	"EnabledByDefault": true,
+	"IsExperimentalVersion": true,
+	"Modules": [
+		{
+			"Name": "SlateDebugger",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": ["Editor"]
+		},
+		{
+			"Name": "SlateDebuggerCommonUI",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"TargetAllowList": ["Editor"]
+		}
+	],
+	"Plugins": [
+		{ "Name": "CommonUI", "Enabled": true },
+		{ "Name": "ToolsetRegistry", "Enabled": true, "TargetAllowList": ["Editor"] }
+	]
+}

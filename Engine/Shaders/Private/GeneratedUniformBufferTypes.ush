@@ -1,0 +1,19 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+// Define types used by Generated Uniform buffers (which is pulled in by Common.ush)
+
+// Nanite
+#include "Nanite/NanitePackedNaniteView.ush"
+
+// Hair Strands
+#include "HairStrands/HairStrandsVisibilityCommonStruct.ush"
+#include "HairStrands/HairStrandsVoxelPageCommonStruct.ush"
+#include "HairStrands/HairStrandsDeepShadowCommonStruct.ush"
+
+#include "/Engine/Shared/LightSceneData.h"
+#include "/Engine/Shared/LightViewData.h"
+#include "/Engine/Shared/RayTracingTypes.h"
+#include "/Engine/Shared/NaniteDefinitions.h"

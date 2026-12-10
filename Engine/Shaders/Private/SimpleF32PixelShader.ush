@@ -1,0 +1,14 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	SimplePixelShader_F32.usf:  pixel shader source.
+=============================================================================*/
+
+sampler2D SourceTexture;
+
+void main( float2 UV : TEXCOORD0, out float4 OutColor : COLOR0 )
+{
+	float Result = tex2D( SourceTexture, UV ).r;
+	OutColor = float4( Result, Result, Result, Result );
+}

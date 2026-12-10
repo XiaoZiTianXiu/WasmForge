@@ -1,0 +1,45 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Public/Platform.ush"
+#include "/UnrealCanvasAnnotationsCapture/UnrealCanvasCommon.ush"
+
+Texture2D<float>   InputDepth;
+RWTexture2D<float> OutputDepth;
+RWBuffer<uint>     MinDepth;
+RWBuffer<uint>     MaxDepth;
+uint InputWidth;
+uint InputHeight;
+uint InputOffsetX;
+uint InputOffsetY;
+uint OutputWidth;
+uint OutputHeight;
+float NearClipCm;
+
+static float SampleDepthBilinear(float2 SrcCoord)
+{
+	int2 TexelCoord = int2(floor(SrcCoord));
+	float DepthTL = InputDepth.Load(int3(UnrealCanvasClampLoadCoord(TexelCoord,              InputWidth, InputHeight, InputOffsetX, InputOffsetY), 0));
+	float DepthTR = InputDepth.Load(int3(UnrealCanvasClampLoadCoord(TexelCoord + int2(1, 0), InputWidth, InputHeight, InputOffsetX, InputOffsetY), 0));
+	float DepthBL = InputDepth.Load(int3(UnrealCanvasClampLoadCoord(TexelCoord + int2(0, 1), InputWidth, InputHeight, InputOffsetX, InputOffsetY), 0));
+	float DepthBR = InputDepth.Load(int3(UnrealCanvasClampLoadCoord(TexelCoord + int2(1, 1), InputWidth, InputHeight, InputOffsetX, InputOffsetY), 0));
+	float2 LerpFrac = SrcCoord - floor(SrcCoord);
+	return lerp(lerp(DepthTL, DepthTR, LerpFrac.x), lerp(DepthBL, DepthBR, LerpFrac.x), LerpFrac.y);
+}
+
+[numthreads(8, 8, 1)]
+void CopyDepthCS(uint3 ThreadId : SV_DispatchThreadID)
+{
+	if (ThreadId.x >= OutputWidth || ThreadId.y >= OutputHeight) { return; }
+	float2 SrcCoord = UnrealCanvasSrcCoord(ThreadId.xy, uint2(InputWidth, InputHeight), uint2(OutputWidth, OutputHeight));
+	const float Ndc = SampleDepthBilinear(SrcCoord);
+	const bool  bReal = Ndc > 1e-6f;
+	const float DepthCm = bReal ? (NearClipCm / Ndc) : 1.0e7f;
+	OutputDepth[ThreadId.xy] = DepthCm;
+	if (bReal)
+	{
+		const uint DepthBits = asuint(DepthCm);
+		InterlockedMin(MinDepth[0], DepthBits);
+		InterlockedMax(MaxDepth[0], DepthBits);
+	}
+}

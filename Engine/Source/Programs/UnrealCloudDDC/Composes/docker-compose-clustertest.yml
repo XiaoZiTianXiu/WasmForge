@@ -1,0 +1,80 @@
+version: '3'
+services:
+  loadbalancer:
+    image: "nginx"
+    ports:
+    - "80:80"
+    - "8008:8008"
+    networks:
+    - network_jupiter
+    depends_on: 
+      - unreal_cloud_ddc
+    volumes:
+     - jupiter-storage-volume:/data/blob-store
+     - nginx-shared-volume:/nginx
+    configs:
+    - source: nginx_config
+      target: /etc/nginx/nginx.conf
+  minio:
+    image: "minio/minio"
+    #logging:
+    #  driver: none
+    command: "minio server /data"
+    environment:
+    - "MINIO_ACCESS_KEY=FSYPTVCPKC2IV5D1U8RE"
+    - "MINIO_SECRET_KEY=WaUf4Zq+J6YMlvbCVvTRkQJIPc7DvZwTm5UP0tPJ"
+    volumes:
+    - s3-volume:/data
+    networks:
+    - network_minio
+  redis:
+    image: redis
+    restart: always
+    command: redis-server --requirepass 1cea56e1-c66c-41d3-92ac-79966145c1b5 
+    networks:
+    - network_redis
+  unreal_cloud_ddc:
+    build:
+      context: "../../../"
+      dockerfile: Programs/UnrealCloudDDC/dockerfile
+    deploy:
+      mode: replicated
+      replicas: 2
+    ports:
+    - "8081-8082:8080"
+    networks:
+    - network_jupiter
+    - network_minio
+    - network_redis
+    configs:
+    - source: cloud_ddc_config
+      target: /config/appsettings.Local.yaml
+    environment:
+    - CORECLR_ENABLE_PROFILING=0
+    - AWS_ACCESS_KEY_ID=FSYPTVCPKC2IV5D1U8RE
+    - AWS_SECRET_ACCESS_KEY=WaUf4Zq+J6YMlvbCVvTRkQJIPc7DvZwTm5UP0tPJ
+    links:
+    - redis
+    - minio
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"csharp", "service": "jupiter"}]'
+    volumes:
+     - jupiter-storage-volume:/data/blob-store
+     - nginx-shared-volume:/nginx
+volumes:
+  jupiter-storage-volume:
+  nginx-shared-volume:
+  s3-volume:
+networks:
+  network_jupiter:
+    driver: bridge
+  network_minio:
+    driver: bridge
+  network_redis:
+    driver: bridge
+
+configs:
+  cloud_ddc_config:
+    file: appsettings.Cluster.Local.yaml
+  nginx_config:
+    file: nginx_cluster.conf

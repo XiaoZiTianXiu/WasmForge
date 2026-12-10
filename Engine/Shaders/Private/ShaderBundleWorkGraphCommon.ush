@@ -1,0 +1,12 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Common.ush"
+
+#pragma message("UESHADERMETADATA_VERSION 3EA3DFAD-BDA9-4554-B218-E9F05711625D")
+
+/** Record passed to shader bundle work graph nodes .*/
+struct FShaderBundleNodeRecord
+{
+	uint DispatchGridSize : SV_DispatchGrid;
+};

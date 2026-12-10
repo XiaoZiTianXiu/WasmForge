@@ -1,0 +1,35 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+static const uint TriangleIndexMask = 0x7FFFFFFFu;
+static const uint BackFaceFlag = 0x80000000u;
+static const uint NoTriangle = TriangleIndexMask;
+
+static const float4 CulledClipPosition = float4(0.0f, 0.0f, -1.0f, 1.0f);
+
+uint UnpackTriangleIndex(uint InPacked)
+{
+	return InPacked & TriangleIndexMask;
+}
+
+bool IsTriangleBackFacing(uint InPacked)
+{
+	return (InPacked & BackFaceFlag) != 0u;
+}
+
+bool IsFrontFacing(uint bInUseFrontFacingMask, StructuredBuffer<uint> InFrontFacingMask, uint InElementIndex)
+{
+	if (bInUseFrontFacingMask == 0u)
+	{
+		return true;
+	}
+
+	return (InFrontFacingMask[InElementIndex >> 5u] & (1u << (InElementIndex & 31u))) != 0u;
+}
+
+float2 ClipToViewPixelPosition(float4 InClipPosition, float2 InViewSize)
+{
+	return (InClipPosition.xy / InClipPosition.w * float2(0.5f, -0.5f) + 0.5f) * InViewSize;
+}

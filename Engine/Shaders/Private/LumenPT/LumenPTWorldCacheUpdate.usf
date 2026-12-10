@@ -1,0 +1,71 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "../Common.ush"
+#include "../ComputeShaderUtils.ush"
+#include "LumenPT.ush"
+#include "LumenPTWorldCache.ush"
+
+#ifndef THREADGROUP_SIZE
+	#define THREADGROUP_SIZE 1
+#endif
+
+RWStructuredBuffer<uint> RWWorldCacheCompactedEntryList;
+RWStructuredBuffer<uint> RWWorldCacheCompactedEntryCount;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void LumenPTWorldCacheUpdateCS(
+	uint3 GroupId : SV_GroupID,
+	uint GroupThreadIndex : SV_GroupIndex)
+{
+	const uint HashTableIndex = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE);
+
+	if (HashTableIndex < WorldCacheMaxEntries)
+	{
+		uint HashKey = RWLumenPTWorldCacheHashTable[HashTableIndex];
+		if (HashKey != WORLD_CACHE_INVALID_HASH_KEY)
+		{
+			FWorldCacheHeader EntryHeader = UnpackWorldCacheHeader(RWLumenPTWorldCacheHeader[HashTableIndex]);
+
+			++EntryHeader.LastUsed;
+
+			// Reset last used and clear marked bit
+			if (EntryHeader.bMarked)
+			{
+				EntryHeader.LastUsed = 0;
+				EntryHeader.bMarked = false;
+				EntryHeader.bValidData = true;
+			}
+
+			if (EntryHeader.LastUsed > WORLD_CACHE_MAX_USED)
+			{
+				// Remove entries which weren't used recently
+				EntryHeader.LastUsed = 0;
+				EntryHeader.NumFramesAccumulated = 0;
+				EntryHeader.bMarked = false;
+				EntryHeader.bValidData = false;
+
+				RWLumenPTWorldCacheHashTable[HashTableIndex] = WORLD_CACHE_INVALID_HASH_KEY;
+			}
+			else
+			{
+				uint CompactedEntryIndex = 0;
+				InterlockedAdd(RWWorldCacheCompactedEntryCount[0], 1, CompactedEntryIndex);
+				RWWorldCacheCompactedEntryList[CompactedEntryIndex] = HashTableIndex;
+			}
+
+			RWLumenPTWorldCacheHeader[HashTableIndex] = PackWorldCacheHeader(EntryHeader);
+		}
+	}
+}
+
+StructuredBuffer<uint> WorldCacheCompactedEntryCount;
+RWBuffer<uint> RWWorldCacheCompactedEntryIndirectArgs;
+uint OutputThreadGroupSize;
+
+[numthreads(1, 1, 1)]
+void LumenPTWorldCacheInitIndirectArgsCS()
+{
+	const uint NumCompactedEntries = WorldCacheCompactedEntryCount[0];
+	WriteDispatchIndirectArgs(RWWorldCacheCompactedEntryIndirectArgs, 0, DivideAndRoundUp(NumCompactedEntries, OutputThreadGroupSize), 1, 1);
+}

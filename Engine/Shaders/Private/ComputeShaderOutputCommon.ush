@@ -1,0 +1,485 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+ComputeShaderOutputCommon.ush: To allow CS input/output passed into functions 
+through a single struct, allowing for a more readable code
+(less #ifdefs, reducing the boolean hell)
+=============================================================================*/
+
+COMPILER_ALLOW_CS_DERIVATIVES
+
+#if IS_NANITE_PASS
+MAX_OCCUPANCY
+DISABLE_TARGET_OCCUPANCY_WARNING
+#endif
+
+#include "ShaderOutputCommon.ush"
+#include "GammaCorrectionCommon.ush"
+#include "VariableRateShading/VRSShadingRateCommon.ush"
+#include "Nanite/NaniteShadeCommon.ush"
+
+#if WORKGRAPH_NODE
+#include "ShaderBundleWorkGraphCommon.ush"
+#endif
+
+#include "/Engine/Public/RootConstants.ush"
+
+// Export render-target-major instead of pixel-major (better store coalescing on some hardware).
+#ifndef NANITE_EXPORT_MRT_MAJOR
+#define NANITE_EXPORT_MRT_MAJOR 0
+#endif
+
+// Redistribute VRS multi-pixel exports across the wave to improve store coalescing and reduce the number of store instructions issued.
+#ifndef NANITE_EXPORT_COMPACT
+#define NANITE_EXPORT_COMPACT 1
+#endif
+
+uint GetShadingGroup()			{ return GetRootConstant0(); }
+uint GetShadingGroupCount()		{ return GetRootConstant1(); }
+uint GetShadingBinCount()		{ return GetRootConstant2(); }
+bool GetQuadBinning()			{ return (GetRootConstant3() & 1u) != 0u; }
+bool GetHighPrecision()			{ return (GetRootConstant3() & 2u) != 0u; }
+
+
+uint GetShadingBinMetaOffset()
+{
+	return GetShadingGroupCount() * 16;
+}
+
+uint GetShadingBinDataOffset()
+{
+	return GetShadingBinMetaOffset() + GetShadingBinCount() * NANITE_SHADING_BIN_META_BYTES;
+}
+
+#define SUBSTRATE_OPAQUE_DEFERRED_ADAPTATIVE_GBUFFER (SUBSTRATE_OPAQUE_DEFERRED && SUBSTRATE_GBUFFER_FORMAT==1)
+
+#if SUBSTRATE_OPAQUE_DEFERRED_ADAPTATIVE_GBUFFER
+	#if SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT != 3
+		#error Substrate SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT has been updated but not the uint MRTs
+	#endif
+	#if PIXELSHADEROUTPUT_MRT4
+		#error Substrate cannot map to such a case
+	#endif
+	#if SUBSTRATE_FIRST_MRT_INDEX > 4
+		#error Substrate doesn't currently handle more than 4 base GBuffer MRTs
+	#endif
+#endif
+
+FPixelShaderOut ShadePixel(const float2 SVPositionXY, uint QuadIndex, uint QuadPixelWriteMask, uint2 QuadPixelPos)
+{
+	// Note: Driven by bHighPrecisionGBuffers in GBufferInfo.cpp
+	const bool bHighPrecision = GetHighPrecision();
+
+#if PIXELSHADEROUTPUT_INTERPOLANTS || PIXELSHADEROUTPUT_BASEPASS
+#if IS_NANITE_PASS
+	FNaniteFullscreenVSToPS NaniteInterpolants = (FNaniteFullscreenVSToPS)0;
+	NaniteInterpolants.TileIndex = QuadIndex;
+#else
+	FVertexFactoryInterpolantsVSToPS Interpolants = (FVertexFactoryInterpolantsVSToPS)0;
+#endif
+#endif
+
+	const float4 SvPosition = float4(SVPositionXY, 0.0f, 1.0f);
+	uint EyeIndex = 0;
+
+#if IS_NANITE_PASS && (PIXELSHADEROUTPUT_INTERPOLANTS || PIXELSHADEROUTPUT_BASEPASS)
+	FVertexFactoryInterpolantsVSToPS Interpolants = (FVertexFactoryInterpolantsVSToPS)0;
+	Interpolants.PixelPos = int2(SVPositionXY);
+	Interpolants.ViewIndex = NaniteInterpolants.ViewIndex; // TODO: NANITE_MATERIAL_MULTIVIEW
+
+#if INSTANCED_STEREO
+	// Revisit if we need to support > 1 instanced view or non side-by-side views
+	Interpolants.EyeIndex = (SvPosition.x >= (View.ViewRectMin.x + View.ViewSizeAndInvSize.x)) ? 1 : 0;
+	StereoSetupCS(Interpolants.EyeIndex);
+	EyeIndex = Interpolants.EyeIndex;
+#else
+	StereoSetupCS();
+#endif
+#endif
+
+	FPixelShaderIn PixelShaderIn = (FPixelShaderIn)0;
+	FPixelShaderOut PixelShaderOut = (FPixelShaderOut)0;
+
+	PixelShaderIn.SvPosition = SvPosition;
+
+	// Nanite does not support OPTIONAL_IsFrontFace, Instead, Nanite determines this in GetMaterialPixelParameters().
+	PixelShaderIn.bIsFrontFace = false;
+
+#if PIXELSHADEROUTPUT_BASEPASS
+	FBasePassInterpolantsVSToPS BasePassInterpolants = (FBasePassInterpolantsVSToPS)0;
+	FPixelShaderInOut_MainPS(Interpolants, BasePassInterpolants, PixelShaderIn, PixelShaderOut, EyeIndex, QuadPixelWriteMask, QuadPixelPos, true/*QuadShadingEnabled*/);
+#endif
+
+#if !SUBSTRATE_ENABLED || (SUBSTRATE_ENABLED && SUBSTRATE_GBUFFER_FORMAT == 0)
+	if (!bHighPrecision)
+	{
+		PixelShaderOut.MRT[3] = float4(LinearToSrgb(PixelShaderOut.MRT[3].rgb), PixelShaderOut.MRT[3].a); // BaseColor is sRGB
+	}
+#endif
+
+	return PixelShaderOut;
+}
+
+#define NANITE_EXPORT_OUTPUT_BITS 9
+
+void ExportPixel(const uint2 PixelPos, FPixelShaderOut ShadedPixel, uint OutputMask)
+{
+#if PIXELSHADEROUTPUT_COVERAGE || PIXELSHADEROUTPUT_A2C
+	// TODO: OutCoverage = PixelShaderOut.Coverage;
+#endif
+
+#if OUTPUT_PIXEL_DEPTH_OFFSET
+	// TODO: OutDepth = PixelShaderOut.Depth;
+#endif
+
+#if PIXELSHADEROUTPUT_MRT0
+	if (OutputMask & (1u << 0u)) ComputeShadingOutputs.OutTarget0[PixelPos] = ShadedPixel.MRT[0];
+#endif
+#if PIXELSHADEROUTPUT_MRT1
+	if (OutputMask & (1u << 1u)) ComputeShadingOutputs.OutTarget1[PixelPos] = ShadedPixel.MRT[1];
+#endif
+#if PIXELSHADEROUTPUT_MRT2
+	if (OutputMask & (1u << 2u)) ComputeShadingOutputs.OutTarget2[PixelPos] = ShadedPixel.MRT[2];
+#endif
+#if PIXELSHADEROUTPUT_MRT3
+	if (OutputMask & (1u << 3u)) ComputeShadingOutputs.OutTarget3[PixelPos] = ShadedPixel.MRT[3];
+#endif
+
+#if SUBSTRATE_OPAQUE_DEFERRED_ADAPTATIVE_GBUFFER
+	UNROLL
+	for (uint LayerIndex = 0u; LayerIndex < SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT; ++LayerIndex)
+	{
+		if (OutputMask & (1u << (4u + LayerIndex)))
+		{
+			ComputeShadingOutputs.OutTargets[uint3(PixelPos, LayerIndex)] = ShadedPixel.SubstrateOutput[LayerIndex];
+		}
+	}
+	if (OutputMask & (1u << (4u + SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT)))
+	{
+		ComputeShadingOutputs.OutTopLayerTarget[PixelPos] = ShadedPixel.SubstrateTopLayerData;
+	}
+#else
+#if PIXELSHADEROUTPUT_MRT4
+	if (OutputMask & (1u << 4u)) ComputeShadingOutputs.OutTarget4[PixelPos] = ShadedPixel.MRT[4];
+#endif
+#if PIXELSHADEROUTPUT_MRT5
+	if (OutputMask & (1u << 5u)) ComputeShadingOutputs.OutTarget5[PixelPos] = ShadedPixel.MRT[5];
+#endif
+#if PIXELSHADEROUTPUT_MRT6
+	if (OutputMask & (1u << 6u)) ComputeShadingOutputs.OutTarget6[PixelPos] = ShadedPixel.MRT[6];
+#endif
+#if PIXELSHADEROUTPUT_MRT7
+	if (OutputMask & (1u << 7u)) ComputeShadingOutputs.OutTarget7[PixelPos] = ShadedPixel.MRT[7];
+#endif
+#if NANITE_USE_ANALYTIC_SGGX && PIXELSHADEROUTPUT_BASEPASS && MATERIAL_SHADINGMODEL_TWOSIDED_FOLIAGE
+	if (OutputMask & (1u << 8u)) ComputeShadingOutputs.OutSGGX[PixelPos] = ShadedPixel.SGGX;
+#endif
+#endif
+}
+
+void ExportPixels(const uint2 PixelPos, uint PixelWriteMask, FPixelShaderOut ShadedPixel, uint OutputMask)
+{
+	BRANCH if (PixelWriteMask & 1u) ExportPixel(PixelPos, ShadedPixel, OutputMask);
+	BRANCH if (PixelWriteMask & 2u) ExportPixel(PixelPos + uint2(1u, 0u), ShadedPixel, OutputMask);
+	BRANCH if (PixelWriteMask & 4u) ExportPixel(PixelPos + uint2(0u, 1u), ShadedPixel, OutputMask);
+	BRANCH if (PixelWriteMask & 8u) ExportPixel(PixelPos + uint2(1u, 1u), ShadedPixel, OutputMask);
+}
+
+void ExportPixelsMRTMajor(const uint2 PixelPos, uint PixelWriteMask, FPixelShaderOut ShadedPixel)
+{
+	UNROLL
+	for (uint OutputIndex = 0u; OutputIndex < NANITE_EXPORT_OUTPUT_BITS; ++OutputIndex)
+	{
+		ExportPixels(PixelPos, PixelWriteMask, ShadedPixel, 1u << OutputIndex);
+	}
+}
+
+FPixelShaderOut WaveReadShadedPixelAt(FPixelShaderOut ShadedPixel, uint SourceLaneIndex)
+{
+	FPixelShaderOut SourceShadedPixel = (FPixelShaderOut)0;
+
+#if PIXELSHADEROUTPUT_MRT0
+	SourceShadedPixel.MRT[0] = WaveReadLaneAt(ShadedPixel.MRT[0], SourceLaneIndex);
+#endif
+#if PIXELSHADEROUTPUT_MRT1
+	SourceShadedPixel.MRT[1] = WaveReadLaneAt(ShadedPixel.MRT[1], SourceLaneIndex);
+#endif
+#if PIXELSHADEROUTPUT_MRT2
+	SourceShadedPixel.MRT[2] = WaveReadLaneAt(ShadedPixel.MRT[2], SourceLaneIndex);
+#endif
+#if PIXELSHADEROUTPUT_MRT3
+	SourceShadedPixel.MRT[3] = WaveReadLaneAt(ShadedPixel.MRT[3], SourceLaneIndex);
+#endif
+#if PIXELSHADEROUTPUT_MRT4
+	SourceShadedPixel.MRT[4] = WaveReadLaneAt(ShadedPixel.MRT[4], SourceLaneIndex);
+#endif
+#if PIXELSHADEROUTPUT_MRT5
+	SourceShadedPixel.MRT[5] = WaveReadLaneAt(ShadedPixel.MRT[5], SourceLaneIndex);
+#endif
+#if PIXELSHADEROUTPUT_MRT6
+	SourceShadedPixel.MRT[6] = WaveReadLaneAt(ShadedPixel.MRT[6], SourceLaneIndex);
+#endif
+#if PIXELSHADEROUTPUT_MRT7
+	SourceShadedPixel.MRT[7] = WaveReadLaneAt(ShadedPixel.MRT[7], SourceLaneIndex);
+#endif
+#if NANITE_USE_ANALYTIC_SGGX && PIXELSHADEROUTPUT_BASEPASS && MATERIAL_SHADINGMODEL_TWOSIDED_FOLIAGE && !SUBSTRATE_OPAQUE_DEFERRED_ADAPTATIVE_GBUFFER
+	SourceShadedPixel.SGGX = WaveReadLaneAt(ShadedPixel.SGGX, SourceLaneIndex);
+#endif
+#if SUBSTRATE_OPAQUE_DEFERRED_ADAPTATIVE_GBUFFER
+	UNROLL
+	for (uint LayerIndex = 0u; LayerIndex < SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT; ++LayerIndex)
+	{
+		SourceShadedPixel.SubstrateOutput[LayerIndex] = WaveReadLaneAt(ShadedPixel.SubstrateOutput[LayerIndex], SourceLaneIndex);
+	}
+	SourceShadedPixel.SubstrateTopLayerData = WaveReadLaneAt(ShadedPixel.SubstrateTopLayerData, SourceLaneIndex);
+#endif
+
+	return SourceShadedPixel;
+}
+
+// WaveActiveBitOr, but limit reduction to at most 32 lanes for wavesize > 32
+uint WaveActiveBitOr32(uint Value, uint PartitionBaseLane)
+{
+	if (WaveGetLaneCount() <= 32u)
+	{
+		return WaveActiveBitOr(Value);
+	}
+	else
+	{
+		const bool bLowerPartition = PartitionBaseLane == 0u;
+		const uint Lower = WaveActiveBitOr(bLowerPartition ? Value : 0u);
+		const uint Upper = WaveActiveBitOr(bLowerPartition ? 0u : Value);
+		return bLowerPartition ? Lower : Upper;
+	}
+}
+
+uint SelectNthSetBit4(uint Mask, uint Index)
+{
+	UNROLL
+	for (uint ItemIndex = 0u; ItemIndex < 3u; ++ItemIndex)
+	{
+		Mask = ItemIndex < Index ? (Mask & (Mask - 1u)) : Mask;
+	}
+	return firstbitlow(Mask);
+}
+
+// Redistribute exports, so coarse pixel footprint is always written from consecutive lanes, while otherwise preserving the original order,
+// which is expected to be Morton'ish from the binning phase.
+// Waves wider than 32 run as two independent 32-lane partitions to avoid 64-bit masks
+void ExportPixelsCompacted(
+	uint2 PixelPos,
+	uint PixelWriteMask,
+	FPixelShaderOut ShadedPixel)
+{
+	const uint NumWorkItems = max(countbits(PixelWriteMask), 1u); // Quad mode helper lanes have empty masks. Use disabled lane write to avoid complexities of having empty queues.
+	const uint WaveLaneCount = WaveGetLaneCount();
+	const uint WaveLaneIndex = WaveGetLaneIndex();
+	const uint LaneCount = min(WaveLaneCount, 32u);
+	const uint LaneIndex = WaveLaneIndex & (LaneCount - 1u);
+	const uint PartitionBaseLane = WaveLaneIndex - LaneIndex;
+
+	// WavePrefixSum spans the entire hardware wave, so rebase each partition to start at zero.
+	uint WorkStart = WavePrefixSum(NumWorkItems);
+	if (WaveLaneCount > 32u)
+	{
+		WorkStart -= WaveReadLaneAt(WorkStart, PartitionBaseLane);
+	}
+	const uint WorkEnd = WorkStart + NumWorkItems;
+	const uint WorkCount = WaveReadLaneAt(WorkEnd, PartitionBaseLane + LaneCount - 1u);
+	const uint PackedExport = PixelPos.x | (PixelPos.y << 14u) | (PixelWriteMask << 28u);	// 14:14:4 = x:y:mask
+
+	uint SourceHead = 0u;
+	LOOP
+	for (uint WorkHead = 0u; WorkHead < WorkCount; WorkHead += LaneCount)
+	{
+		const uint LastItemIndex = WorkEnd - WorkHead - 1u; 	// Consumed sources wrap LastItemIndex past LaneCount and contribute no boundary bit
+		const uint BoundaryBit = LastItemIndex < LaneCount ? (1u << LastItemIndex) : 0u;
+		const uint BoundaryMask = WaveActiveBitOr32(BoundaryBit, PartitionBaseLane);
+
+		const uint WorkItemIndex = WorkHead + LaneIndex;
+		const bool bActive = WorkItemIndex < WorkCount;
+		const uint SourceQueueIndex = (SourceHead + countbits(BoundaryMask & ((1u << LaneIndex) - 1u))) & (LaneCount - 1u); // & to make index safe for invalid lanes
+		const uint SourceLaneIndex = PartitionBaseLane + SourceQueueIndex;
+
+		const uint SourceWorkStart = WaveReadLaneAt(WorkStart, SourceLaneIndex);
+		const uint SourceExport = WaveReadLaneAt(PackedExport, SourceLaneIndex);
+		const uint LocalItemIndex = WorkItemIndex - SourceWorkStart;
+		const uint2 SourcePixelPos = uint2(SourceExport & 0x3fffu, (SourceExport >> 14u) & 0x3fffu);
+		const uint SourceWriteMask = SourceExport >> 28u;
+		const FPixelShaderOut SourceShadedPixel = WaveReadShadedPixelAt(ShadedPixel, SourceLaneIndex);
+
+		if (bActive && SourceWriteMask != 0u)
+		{
+			const uint WriteBit = SelectNthSetBit4(SourceWriteMask, LocalItemIndex);
+			ExportPixel(SourcePixelPos + uint2(WriteBit & 1u, WriteBit >> 1u), SourceShadedPixel, ~0u);
+		}
+
+		SourceHead += countbits(BoundaryMask);
+	}
+}
+
+#define VIS_HELPER_LANES 0
+
+void ProcessPixel(uint ShadingBin, const uint2 PixelPos, const float2 SVPositionXY, uint QuadIndex, uint DispatchIndex, uint PixelWriteMask, uint HelperLaneCount)
+{
+	// All lanes shade (regardless of export - so ddx/ddy are valid)
+	FPixelShaderOut ShadedPixel = ShadePixel(SVPositionXY, QuadIndex, PixelWriteMask, PixelPos /*QuadPixelPos*/);
+
+#if VIS_HELPER_LANES
+	ShadedPixel.MRT[3].rgb = ColorMapTurbo(float(HelperLaneCount) / 4.0f);
+#elif 0
+	ShadedPixel.MRT[3].rgb = ColorMapTurbo(50.0);
+#elif 0
+	// Coherency vis
+	float R =  (DispatchIndex & 0xFFu) / 255.0f;
+	float G = ((DispatchIndex & 0xFF00u) >> 8u) / 255.0f;
+	float B = ((DispatchIndex & 0xFF0000u) >> 16u) / 255.0f;
+	ShadedPixel.MRT[3].rgb = float3(R, G, B);
+#elif 0
+	ShadedPixel.MRT[3].rgb = IntToColor(ShadingBin);
+#elif 0
+	ShadedPixel.MRT[3].rgb = IntToColor(QuadIndex);
+#elif 0
+	ShadedPixel.MRT[3].rgb = VisualizeShadingRate(ShadingRate).rgb;
+#endif
+
+#if NANITE_EXPORT_MRT_MAJOR
+	ExportPixelsMRTMajor(PixelPos, PixelWriteMask, ShadedPixel);
+#else
+#if NANITE_EXPORT_COMPACT
+	const uint ExpectedActiveLanes = min(WaveGetLaneCount(), COMPUTE_MATERIAL_GROUP_SIZE);
+
+	BRANCH
+	if (WaveActiveCountBits(true) == ExpectedActiveLanes && WaveActiveAnyTrue(countbits(PixelWriteMask) > 1u))
+	{
+		ExportPixelsCompacted(PixelPos, PixelWriteMask, ShadedPixel);
+	}
+	else
+#endif
+	{
+		ExportPixels(PixelPos, PixelWriteMask, ShadedPixel, 0xFFFFFFFFu);
+	}
+#endif
+}
+
+FNaniteShadingBinMeta GetShadingBinMeta(uint ShadingBin)
+{
+	return NaniteShading.ShadingBinData.Load<FNaniteShadingBinMeta>(GetShadingBinMetaOffset() + ShadingBin * NANITE_SHADING_BIN_META_BYTES);
+}
+
+#if WORKGRAPH_NODE
+[Shader("node")]
+[NodeLaunch("broadcasting")]
+[NodeMaxDispatchGrid(65535,1,1)]
+#endif
+[numthreads(COMPUTE_MATERIAL_GROUP_SIZE, 1, 1)]
+void MainCS(
+	uint ThreadIndex : SV_GroupIndex, 
+	uint GroupID : SV_GroupID
+#if WORKGRAPH_NODE
+	, DispatchNodeInputRecord<FShaderBundleNodeRecord> InputRecord
+#endif
+)
+{
+	
+#if UE_BINDLESS_ENABLED && SUPPORTS_BINDLESS_UNIFORM_BUFFER
+	const uint ShadingGroup = GetShadingGroup();
+	
+	const uint ThreadGroupOffset = NaniteShading.ShadingBinData.Load4(ShadingGroup * 16).x;
+	const uint ShadingBin = NaniteShading.ThreadGroupData[ThreadGroupOffset + GroupID];
+	
+	const FNaniteShadingBinMeta ShadingBinMeta = GetShadingBinMeta(ShadingBin);
+
+	Material = GetMaterialConstants(WaveReadLaneFirst(ShadingBinMeta.MaterialCBIndex));
+
+	const uint PixelIndex = ((GroupID - ShadingBinMeta.FirstThreadGroup) * COMPUTE_MATERIAL_GROUP_SIZE) + ThreadIndex;
+#else
+	const uint ShadingBin = GetShadingGroup();	// Shading Group and Bin are the same when bindless is disabled.
+	
+	const FNaniteShadingBinMeta ShadingBinMeta = GetShadingBinMeta(ShadingBin);
+	
+	const uint PixelIndex = (GroupID * COMPUTE_MATERIAL_GROUP_SIZE) + ThreadIndex;
+#endif
+
+	const bool bQuadBinning = GetQuadBinning();
+	const uint ElementCount = ShadingBinMeta.ElementCount;
+	const uint ElementIndex = bQuadBinning ? (PixelIndex >> 2) : PixelIndex;
+	const uint DataByteOffset = GetShadingBinDataOffset();
+
+	BRANCH
+	if (ElementIndex >= ElementCount)
+	{
+		return;
+	}
+
+	uint2 PixelPos;
+	uint2 VRSShift;
+	uint PixelWriteMask;
+	uint HelperLaneCount;
+	
+	BRANCH
+	if (bQuadBinning)
+	{
+		const uint2 PackedElement = NaniteShading.ShadingBinData.Load2(DataByteOffset + (ShadingBinMeta.RangeStart * 4 + ElementIndex * 8));
+
+		const uint CornerIndex = (ThreadIndex & 3u);
+
+		const uint2 TopLeft = uint2(BitFieldExtractU32(PackedElement.x, 14, 0), BitFieldExtractU32(PackedElement.x, 14, 14));
+		VRSShift			= uint2(BitFieldExtractU32(PackedElement.x, 1, 28), BitFieldExtractU32(PackedElement.x, 1, 29));
+		PixelWriteMask		= BitFieldExtractU32(PackedElement.y, 4, CornerIndex * 4u);
+
+		PixelPos			= TopLeft + (uint2(CornerIndex & 1u, CornerIndex >> 1u) << VRSShift);
+		uint NumActiveLanes = ((PackedElement.y & 0xF) != 0) + ((PackedElement.y & 0xF0) != 0) + ((PackedElement.y & 0xF00) != 0) + ((PackedElement.y & 0xF000) != 0);
+		HelperLaneCount		= (VIS_HELPER_LANES && bQuadBinning) ? (4u - NumActiveLanes) : 0u;
+	}
+	else
+	{
+		// See format description in PackShadingPixel(...)
+		uint PackedElement = NaniteShading.ShadingBinData.Load(DataByteOffset + (ShadingBinMeta.RangeStart * 4 + ElementIndex * 4));
+		
+		VRSShift = uint2(BitFieldExtractU32(PackedElement, 1, 30), BitFieldExtractU32(PackedElement, 1, 31));
+
+		PackedElement = (PackedElement & 0x3FFFFFFFu);		// Clear VRSShift bits so they don't become part of PixelWriteMask
+		PackedElement = PackedElement << VRSShift.x;		// Add implicit low zero bit if this is a VRS coarse offset (13 -> 14 bit value)
+		PixelPos.x = PackedElement & 0x3fff;				// 14 bit result
+		
+		PackedElement = PackedElement >> 14;				// Advance to next packed data member
+		PackedElement = PackedElement << VRSShift.y;		// Add implicit low zero bit if this is a VRS coarse offset (13 -> 14 bit value)
+		PixelPos.y = PackedElement & 0x3fff;				// 14 bit result
+		
+		PixelWriteMask = PackedElement >> 14;				// Advance to next packed data member, and store it out
+
+		HelperLaneCount = 0;
+	}
+
+#if 0
+	// The VRS shift into coarse pixel center causes mismatches between
+	// SvPosition used for base pass shading vs raster. Base pass shading
+	// could follow the barycentrics approached used by raster to match,
+	// but this would be a pretty significant cost compared to how it currently
+	// works. While ignoring the shift does not exactly match HW VRS,
+	// it doesn't seem super important outside of a direct A/B test.
+	const float2 SVPositionXY = PixelPos + ((1u << VRSShift) * 0.5f);
+#elif 0
+	// Always shade as top-left. For VRS this could be outside the rasterized triangle.
+	const float2 SVPositionXY = PixelPos + 0.5f;
+#else
+	// Centroid-like sampling. Move the sampling point to the center of the first live pixel.
+	const uint WriteMaskFirstIndex = PixelWriteMask ? firstbitlow(PixelWriteMask) : 0u;	// PixelWriteMask can be 0 in quad mode.
+	const float2 SVPositionXY = PixelPos + int2(WriteMaskFirstIndex & 1, (WriteMaskFirstIndex >> 1) & 1) + 0.5f;
+#endif
+
+#if WORKGRAPH_NODE
+	// Fix for GPU hang. Without this a lack of out of bounds checking in Work Graph shaders causes out of bounds access of VisBuffer.
+	// Note that derivatives can be incorrect on odd edge pixels, and VRS edge pixels may get rejected.
+	// But that's also true in general for the standard compute path.
+	BRANCH
+	if (any(SVPositionXY > float2(View.ViewRectMinAndSize.xy + View.ViewRectMinAndSize.zw)))
+	{
+		return;
+	}
+#endif
+
+	ProcessPixel(ShadingBin, PixelPos, SVPositionXY, ElementIndex, PixelIndex, PixelWriteMask, HelperLaneCount);
+}

@@ -1,0 +1,159 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	AmbientLightingVolumeCommon.ush
+=============================================================================*/
+
+#pragma once
+
+#include "../Common.ush"
+
+
+
+///////////////////////////////////////////////////////////////////////////////
+// Ambient Lighting Volume Data
+
+struct FAmbientLightingVolumeGPUInstanceData
+{
+	float3	TranslatedWorldPosition;
+	float3	X;
+	float3	Y;
+	float3	Z;
+	float3	Scales;
+	float3	Tint;
+	float	SoftTransitionDistance;
+	uint	VolumeShape;
+};
+
+
+// Provide access to the common parameters either through the bound uniform buffer (ALVStruct path)
+// or through individually-bound parameters (fallback path).
+#if defined(ALVStruct)
+
+#define ALVInsts					ALVStruct.ALV.AmbientLightingVolumeInstances
+#define ALVTileDataTex				ALVStruct.ALV.AmbientLightingVolumeTileDataTexture
+
+#define ALVTileDataResolution		ALVStruct.ALV.AmbientLightingVolumeTileDataTextureResolution
+#define ALVInstcount				ALVStruct.ALV.AmbientLightingVolumeInstanceCount
+#define ALVTilePixelSize			ALVStruct.ALV.AmbientLightingVolumeTilePixelSize
+
+#else
+
+uint2					ALV_AmbientLightingVolumeTileDataTextureResolution;
+uint					ALV_AmbientLightingVolumeInstanceCount;
+uint					ALV_AmbientLightingVolumeTilePixelSize;
+
+Buffer<float4>			ALV_AmbientLightingVolumeInstances;
+Texture2DArray<uint>	ALV_AmbientLightingVolumeTileDataTexture;
+
+#define ALVInsts					ALV_AmbientLightingVolumeInstances
+#define ALVTileDataTex				ALV_AmbientLightingVolumeTileDataTexture
+
+#define ALVTileDataResolution		ALV_AmbientLightingVolumeTileDataTextureResolution
+#define ALVInstcount				ALV_AmbientLightingVolumeInstanceCount
+#define ALVTilePixelSize			ALV_AmbientLightingVolumeTilePixelSize
+
+#endif
+
+
+FAmbientLightingVolumeGPUInstanceData GetAmbientLightingVolumeGPUInstanceData(uint Index)
+{
+	FAmbientLightingVolumeGPUInstanceData Data;
+	uint Offset = Index * 5;
+
+	// Layout written by FAmbientLightingVolumeGPUInstanceData on the CPU side:
+	float4 Data0 = ALVInsts[Offset + 0];
+	float4 Data1 = ALVInsts[Offset + 1];
+	float4 Data2 = ALVInsts[Offset + 2];
+	float4 Data3 = ALVInsts[Offset + 3];
+	float4 Data4 = ALVInsts[Offset + 4];
+
+	Data.TranslatedWorldPosition = float3(Data0.w, Data1.w, Data2.w);
+	Data.X						= Data0.xyz;
+	Data.Y						= Data1.xyz;
+	Data.Z						= Data2.xyz;
+	Data.Scales					= Data3.xyz;
+	Data.SoftTransitionDistance	= Data3.a;
+	Data.Tint					= Data4.rgb;
+	Data.VolumeShape			= asuint(Data4.a);
+	return Data;
+}
+
+
+
+///////////////////////////////////////////////////////////////////////////////
+// Ambient Lighting Volume Tile Data
+
+uint2 ALVUnpackTile(uint In)
+{
+	return uint2(In & 0xFFFF, In >> 16);
+}
+
+uint ALVPackTile(uint2 TileCoord)
+{
+#if COMPILER_SUPPORTS_PACK_INTRINSICS
+	return PackUInt2ToUInt(TileCoord.x, TileCoord.y);
+#else
+	return TileCoord.x | (TileCoord.y << 16); // assumes 16bit is enough to represent a tiled resolution up to 65,535
+#endif
+}
+
+
+struct FAVLSample
+{
+	float3 Tint;
+};
+
+FAVLSample SampleAmbientLightingVolumes(float2 SVPos, float2 ViewRectMin, float3 TranslatedWorldPosition)
+{
+	const uint2 ALVPixelPos = uint2(SVPos.xy - ViewRectMin);
+	const uint2 ALVTilePos = ALVPixelPos / ALVTilePixelSize;
+
+	FAVLSample AVLSample;
+	AVLSample.Tint = 1.0f;
+	if (all(ALVTilePos < ALVTileDataResolution))
+	{
+		const uint ALVCount = ALVTileDataTex[uint3(ALVTilePos, 0)];
+
+		// For each visible volume in the current screen tile
+		for (uint ALVIndex = 0; ALVIndex < ALVCount; ++ALVIndex)
+		{
+			const uint InstanceIndex = ALVTileDataTex[uint3(ALVTilePos, 1 + ALVIndex)];
+			const FAmbientLightingVolumeGPUInstanceData ALVData = GetAmbientLightingVolumeGPUInstanceData(InstanceIndex);
+
+			if (ALVData.VolumeShape == 0) // Box shape
+			{
+				const float3 CenterToWorldPos = TranslatedWorldPosition - ALVData.TranslatedWorldPosition;
+				const float3 LocalPos = float3(dot(CenterToWorldPos, ALVData.X), dot(CenterToWorldPos, ALVData.Y), dot(CenterToWorldPos, ALVData.Z));
+				const float3 AbsLocalPos = abs(LocalPos);
+				if (all(AbsLocalPos < ALVData.Scales))
+				{
+					const float3 DistToEdge = ALVData.Scales - AbsLocalPos;
+					const float3 DistToEdgeNorm = saturate(DistToEdge / ALVData.SoftTransitionDistance);
+					const float ALVInstCoverage = min3(DistToEdgeNorm.x, DistToEdgeNorm.y, DistToEdgeNorm.z);
+
+					AVLSample.Tint *= lerp(1.0f.xxx, ALVData.Tint, ALVInstCoverage.xxx);
+				}
+			}
+			else // ALVData.VolumeShape == 1, Sphere shape
+			{
+				const float3 CenterToWorldPos = TranslatedWorldPosition - ALVData.TranslatedWorldPosition;
+				const float3 InvScales = 1.0f / ALVData.Scales;
+				const float3 LocalPos = float3(dot(CenterToWorldPos, ALVData.X), dot(CenterToWorldPos, ALVData.Y), dot(CenterToWorldPos, ALVData.Z)) * InvScales;
+				const float3 AbsLocalPos = abs(LocalPos);
+				const float  LenLocalPos = length(AbsLocalPos);
+				if (LenLocalPos < 1.0f)
+				{
+					const float3 LocalSpaceRatio = (ALVData.Scales - ALVData.SoftTransitionDistance) * InvScales;
+					float3 NormLocalPos = AbsLocalPos / max(0.0001f, LenLocalPos);
+					const float CoverageTransitionSize = dot(LocalSpaceRatio, NormLocalPos * NormLocalPos);
+					const float ALVInstCoverage = saturate(1.0f - (LenLocalPos - CoverageTransitionSize) / (1.0f - CoverageTransitionSize));
+
+					AVLSample.Tint *= lerp(1.0f.xxx, ALVData.Tint, ALVInstCoverage.xxx);
+				}
+			}
+		}
+	}
+	return AVLSample;
+}

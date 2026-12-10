@@ -1,0 +1,17 @@
+{
+	"hordeAgent": {
+		"enabled": true
+	},
+	"hordeProxy": {
+		"enabled": true
+	},
+	"hordeMarketplace": {
+		"enabled": true
+	},
+	"gitHubMarketplace": {
+		"enabled": true
+	},
+	"unrealGameSyncMarketplace": {
+		"enabled": true
+	}
+}

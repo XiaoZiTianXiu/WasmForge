@@ -1,0 +1,22 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "UObject/ObjectMacros.h"
+
+#include "ContourDataComparisonHelper.generated.h"
+
+UCLASS(transient)
+class UContourDataComparisonHelper : public UObject
+{
+	GENERATED_BODY()
+
+public:
+	UFUNCTION(BlueprintCallable, Category = "MetaHuman|Testing Helper Tools")
+	static bool ComparePerformanceContourData(const UMetaHumanPerformance* InOriginal, const UMetaHumanPerformance* InNew);
+
+private:
+
+	static float ContourComparisonTolerance;
+};

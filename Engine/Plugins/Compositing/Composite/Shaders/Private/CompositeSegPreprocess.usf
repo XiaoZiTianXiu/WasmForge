@@ -1,0 +1,106 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "CompositeCommon.ush"
+#include "/Plugin/CompositeCore/Public/CompositeTextureSampling.ush"
+
+// Input texture
+Texture2D InputTexture;
+SamplerState InputSampler;
+
+// Output CHW float buffer: layout [1, 3, H, W]
+RWBuffer<float> RWOutputBuffer;
+
+// Uniforms
+uint2 ModelSize;       // Model input resolution (e.g. 384x384)
+uint2 InputSize;       // Viewport size (ViewRect extent)
+float Scale;           // min(ModelW/W, ModelH/H)
+float2 Pad;            // (PadX, PadY) in pixels in model space
+float4 InputUVRect;    // (U0, V0, U1, V1) mapping ViewRect to texture UV
+float2 InputExtent;    // Full input texture size in texels
+float4 InputUVBounds;  // UV bounds of the ViewRect's outer texel centers
+uint ReconstructionMask; // Axes reconstructed from decoded point taps (see CompositeSampleTexture)
+uint TapCount;         // Taps per axis across each model pixel's source footprint
+float3 NormMean;       // ImageNet mean (0.485, 0.456, 0.406)
+float3 NormStd;        // ImageNet std  (0.229, 0.224, 0.225)
+uint SourceEncoding;
+float2 DisplayGamma;   // (Gamma, 1 / Gamma) for ESourceEncoding_Gamma
+uint bInvertedAlpha;
+uint bInputIsPremultiplied;
+
+float2 ModelToTextureUV(float2 ModelPosition)
+{
+	// Map from model space to viewport-relative UV [0,1], then to texture UV using the ViewRect.
+	float2 ViewportUV = saturate((ModelPosition - Pad) / (float2(ModelSize) - 2.0f * Pad));
+	return InputUVRect.xy + ViewportUV * (InputUVRect.zw - InputUVRect.xy);
+}
+
+[numthreads(TILE_SIZE, TILE_SIZE, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint2 PixelPos = DispatchThreadId.xy;
+	if (any(PixelPos >= ModelSize))
+	{
+		return;
+	}
+
+	uint PixelIndex = PixelPos.y * ModelSize.x + PixelPos.x;
+	uint PlaneSize = ModelSize.x * ModelSize.y;
+
+	// A pixel is content when its area overlaps the letterbox content, so a view thinner than one model
+	// pixel still reaches at least one row or column instead of falling between pixel centers.
+	float2 ContentMin = Pad;
+	float2 ContentMax = float2(ModelSize) - Pad;
+	float2 PixelMin = float2(PixelPos);
+	float2 PixelMax = PixelMin + 1.0f;
+
+	if (any(PixelMax <= ContentMin) || any(PixelMin >= ContentMax))
+	{
+		// Padding region: ImageNet-normalized zero (what the model sees as "no content")
+		RWOutputBuffer[0 * PlaneSize + PixelIndex] = -NormMean.x / NormStd.x;
+		RWOutputBuffer[1 * PlaneSize + PixelIndex] = -NormMean.y / NormStd.y;
+		RWOutputBuffer[2 * PlaneSize + PixelIndex] = -NormMean.z / NormStd.z;
+		return;
+	}
+
+	// Taps are clamped to the ViewRect, decoded, and alpha-normalized. Resized non-linear inputs are reconstructed
+	// from decoded point taps so filtering happens in linear light.
+	FCompositeTextureSampling Sampling = MakeCompositeTextureSampling(
+		InputExtent, InputUVBounds, SourceEncoding, DisplayGamma.x, bInvertedAlpha);
+
+	// Average a TapCount x TapCount grid spanning the pixel's source footprint, so reduction to model
+	// resolution covers the whole footprint. A single tap lands on the center of the sampled area.
+	// A pixel only partly covered by the letterboxed content samples just the covered part, so its taps
+	// do not clamp to the content edge.
+	const float2 SampleMin = max(PixelMin, ContentMin);
+	const float2 SampleSize = min(PixelMax, ContentMax) - SampleMin;
+	const float TapSpacing = rcp(float(TapCount));
+	float4 Color = 0.0f;
+	LOOP
+	for (uint TapY = 0; TapY < TapCount; ++TapY)
+	{
+		LOOP
+		for (uint TapX = 0; TapX < TapCount; ++TapX)
+		{
+			float2 ModelPosition = SampleMin + (float2(TapX, TapY) + 0.5f) * TapSpacing * SampleSize;
+			Color += CompositeSampleTexture(InputTexture, InputSampler, ModelToTextureUV(ModelPosition), Sampling, ReconstructionMask);
+		}
+	}
+	Color *= TapSpacing * TapSpacing;
+
+	// Filtering premultiplied values before unpremultiplying keeps edge colors correct. Premultiplied pixels
+	// with zero alpha carry additive RGB, which the pipeline preserves, so the model sees it unchanged.
+	if (bInputIsPremultiplied && Color.a > 0.0f)
+	{
+		Color.rgb /= Color.a;
+	}
+
+	// RF-DETR expects display RGB in [0, 1], not the pipeline's linear working colors.
+	Color.rgb = LinearToSrgb(saturate(Color.rgb));
+
+	// Write ImageNet-normalized RGB to CHW layout
+	RWOutputBuffer[0 * PlaneSize + PixelIndex] = (Color.r - NormMean.x) / NormStd.x;
+	RWOutputBuffer[1 * PlaneSize + PixelIndex] = (Color.g - NormMean.y) / NormStd.y;
+	RWOutputBuffer[2 * PlaneSize + PixelIndex] = (Color.b - NormMean.z) / NormStd.z;
+}

@@ -1,0 +1,23 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Serialization/JsonSerializerMacros.h"
+
+/**
+ * Passed in the ChannelCredentials parameter of EOSVoiceChatUser::JoinChannel calls.
+ */
+struct FEOSVoiceChatChannelCredentials
+	: public FJsonSerializable
+{
+	FString OverrideUserId;
+	FString ClientBaseUrl;
+	FString ParticipantToken;
+
+	BEGIN_JSON_SERIALIZER
+		JSON_SERIALIZE("override_userid", OverrideUserId);
+		JSON_SERIALIZE("client_base_url", ClientBaseUrl);
+		JSON_SERIALIZE("participant_token", ParticipantToken);
+	END_JSON_SERIALIZER
+};

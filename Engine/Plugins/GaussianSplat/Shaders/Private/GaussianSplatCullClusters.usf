@@ -1,0 +1,184 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#include "/Engine/Private/Nanite/NaniteHZBCull.ush"
+
+#include "GaussianSplatCommon.ush"
+
+// Transform
+float4x4 LocalToWorld;
+float4x4 TileWorldToClip;
+float4x4 TileViewToClip;
+
+// Clusters
+uint NumSplats;
+uint SplatIndexOffset;
+uint NumClusters;
+uint SplatCapacity;
+uint EnableFrustumCulling;
+float PointScaleFactor;
+StructuredBuffer<FGaussianSplatCluster> ClusterBuffer;
+
+// Tile selection precedes cluster allocation and splat reservation.
+uint EnableTile;
+float TileScaleBound;
+
+// LOD settings
+int LOD;
+float ErrorThreshold;
+
+// Output
+RWBuffer<uint> RWClusterOutputBuffer;
+RWBuffer<uint> RWClusterCount;
+RWBuffer<uint> RWReservedSplatCount;
+RWBuffer<uint> RWRenderOverflow;
+
+#ifndef GAUSSIAN_SPLAT_USE_WAVE_OPS
+#define GAUSSIAN_SPLAT_USE_WAVE_OPS 0
+#endif
+
+float ComputeErrorInPixels(uint ClusterIndex, float4x4 LocalToTranslatedWorld)
+{
+	const FGaussianSplatCluster Cluster = ClusterBuffer[ClusterIndex];
+	float DepthScale = 1.0f;
+	bool bIsPerspective = !IsOrthoProjection(PrimaryView.ViewToClip);
+	if (bIsPerspective)
+	{
+		const float3 BoundsCenterLocal = 0.5f * (Cluster.BoundsMax + Cluster.BoundsMin);
+		const float3 BoundsExtentLocal = 0.5f * (Cluster.BoundsMax - Cluster.BoundsMin) * max(1.0f, PointScaleFactor);
+		float3 BoundsCenterWorld = mul(float4(BoundsCenterLocal, 1.0), LocalToTranslatedWorld).xyz;
+		float3 BoundsCenterView = mul(float4(BoundsCenterWorld, 1.0), PrimaryView.TranslatedWorldToView).xyz;
+		float BoundsMaxScaleWorld = max3(length(LocalToWorld[0].xyz), length(LocalToWorld[1].xyz), length(LocalToWorld[2].xyz));
+
+		float Radius = length(BoundsExtentLocal) * BoundsMaxScaleWorld;
+		float Z = max(BoundsCenterView.z - Radius, PrimaryView.NearPlane);
+		float CosTheta = Z * rsqrt(dot(BoundsCenterView.xy, BoundsCenterView.xy) + Z * Z);
+		DepthScale = rcp(Z * CosTheta);
+	}
+	float NormalizedErrorPixels = DepthScale * (0.5f * PrimaryView.ViewSizeAndInvSize.x) / PrimaryView.ClipToView[0][0];
+	float BoundsMinScaleWorld = min3(length(LocalToWorld[0].xyz), length(LocalToWorld[1].xyz), length(LocalToWorld[2].xyz));
+	float ErrorPixel = Cluster.Error * NormalizedErrorPixels * BoundsMinScaleWorld;
+	return ErrorPixel;
+}
+
+[numthreads(THREADGROUP_SIZE_1D, 1, 1)]
+void MainCS(
+	uint3 GroupId : SV_GroupID,
+	uint GroupThreadIndex : SV_GroupIndex
+)
+{
+	const uint ClusterIndex = GetUnWrappedDispatchThreadId(GroupId, GroupThreadIndex, THREADGROUP_SIZE_1D);
+	if (ClusterIndex >= NumClusters)
+	{
+		return;
+	}
+
+	const FGaussianSplatCluster Cluster = ClusterBuffer[ClusterIndex];
+
+	const float3 RelativeWorldOrigin = LocalToWorld[3].xyz;
+	const float3 TranslatedWorldOrigin = DFFastToTranslatedWorld(
+		DFFromTileOffset_Hack(MakeLWCVector3(PrimaryView.ViewTilePosition, RelativeWorldOrigin)),
+		PrimaryView.PreViewTranslation);
+
+	float4x4 LocalToTranslatedWorld = LocalToWorld;
+	LocalToTranslatedWorld[3] = float4(TranslatedWorldOrigin, LocalToWorld[3].w);
+
+	bool bVisible = Cluster.SplatOffset >= SplatIndexOffset && Cluster.SplatOffset - SplatIndexOffset < NumSplats;
+	if (bVisible && EnableTile != 0u)
+	{
+		const float3 BoundsCenter = 0.5f * (Cluster.BoundsMax + Cluster.BoundsMin);
+		const float3 BoundsExtent = 0.5f * (Cluster.BoundsMax - Cluster.BoundsMin) * max(1.0f, TileScaleBound);
+		const float3 PositionPadding = 1.0e-5f * (abs(BoundsCenter) + BoundsExtent + 1.0f);
+		const FFrustumCullData Cull = BoxCullFrustum(
+			BoundsCenter, BoundsExtent + PositionPadding, LocalToTranslatedWorld,
+			TileWorldToClip, TileViewToClip, IsOrthoProjection(PrimaryView.ViewToClip), true, false);
+		bVisible = Cull.bIsVisible;
+	}
+	else if (bVisible && EnableFrustumCulling != 0u)
+	{
+		const float3 BoundsCenter = 0.5f * (Cluster.BoundsMax + Cluster.BoundsMin);
+		const float3 BoundsExtent = 0.5f * (Cluster.BoundsMax - Cluster.BoundsMin) * max(1.0f, PointScaleFactor);
+		const FFrustumCullData Cull = BoxCullFrustum(
+			BoundsCenter,
+			BoundsExtent,
+			LocalToTranslatedWorld,
+			PrimaryView.TranslatedWorldToClip,
+			PrimaryView.ViewToClip,
+			IsOrthoProjection(PrimaryView.ViewToClip),
+			true,
+			false);
+		bVisible = Cull.bIsVisible;
+	}
+	if (bVisible)
+	{
+		// Static LOD
+		if (LOD >= 0)
+		{
+			bVisible = (Cluster.Level == (uint) LOD);
+		}
+		// Screen-based LOD
+		else
+		{
+			float Error = ComputeErrorInPixels(ClusterIndex, LocalToTranslatedWorld);
+
+			const bool bHasParent = Cluster.ParentIndex != ~0u;
+			const uint SafeParentIndex = bHasParent ? Cluster.ParentIndex : ClusterIndex;
+			float ParentError = POSITIVE_INFINITY;
+			if (bHasParent)
+			{
+				ParentError = ComputeErrorInPixels(SafeParentIndex, LocalToTranslatedWorld);
+			}
+			bVisible = (ErrorThreshold >= Error) && (ErrorThreshold < ParentError);
+		}
+	}
+
+#if GAUSSIAN_SPLAT_USE_WAVE_OPS
+	const uint WaveWriteOffset  = WavePrefixCountBits(bVisible);
+	const uint WaveVisibleCount = WaveActiveCountBits(bVisible);
+
+	uint Offset = 0;
+	if (WaveIsFirstLane() && WaveVisibleCount > 0)
+	{
+		InterlockedAdd(RWClusterCount[0], WaveVisibleCount, Offset);
+	}
+	Offset = WaveReadLaneFirst(Offset);
+
+	const uint WriteIndex = Offset + WaveWriteOffset;
+	const uint SplatCount = bVisible ? Cluster.SplatCount : 0u;
+	const uint WaveSplatOffset = WavePrefixSum(SplatCount);
+	const uint WaveSplatCount = WaveActiveSum(SplatCount);
+	uint SplatOffset = 0u;
+	if (WaveIsFirstLane() && WaveSplatCount > 0u)
+	{
+		InterlockedAdd(RWReservedSplatCount[0], WaveSplatCount, SplatOffset);
+	}
+	SplatOffset = WaveReadLaneFirst(SplatOffset) + WaveSplatOffset;
+
+	if (bVisible)
+	{
+		const bool bAdmitted = SplatOffset <= SplatCapacity && SplatCount <= SplatCapacity - SplatOffset;
+		RWClusterOutputBuffer[WriteIndex] = bAdmitted ? ClusterIndex : ~0u;
+		if (!bAdmitted)
+		{
+			InterlockedOr(RWRenderOverflow[0], 2u);
+		}
+	}
+#else
+	if (bVisible)
+	{
+		uint WriteIndex = 0;
+		InterlockedAdd(RWClusterCount[0], 1u, WriteIndex);
+		uint SplatOffset = 0u;
+		InterlockedAdd(RWReservedSplatCount[0], Cluster.SplatCount, SplatOffset);
+
+		const bool bAdmitted = SplatOffset <= SplatCapacity && Cluster.SplatCount <= SplatCapacity - SplatOffset;
+		RWClusterOutputBuffer[WriteIndex] = bAdmitted ? ClusterIndex : ~0u;
+		if (!bAdmitted)
+		{
+			InterlockedOr(RWRenderOverflow[0], 2u);
+		}
+	}
+#endif
+}

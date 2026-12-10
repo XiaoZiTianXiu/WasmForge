@@ -1,0 +1,14 @@
+{
+    "Plugins": [
+        {
+            "Info": {
+                 "ShaderResources": "shaders"
+            },
+            "LibraryPath": "../../../../../Source/ThirdParty/USD/3.13/Mac/lib/libusd_hdx.dylib",
+            "Name": "hdx",
+            "ResourcePath": "resources",
+            "Root": "..",
+            "Type": "library"
+        }
+    ]
+}

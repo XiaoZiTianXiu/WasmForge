@@ -1,0 +1,154 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+
+#define GPU_SIMULATION 1
+#include "/Plugin/GaussianSplat/Shared/GaussianSplatShared.h"
+#include "GaussianSplatCommon.ush"
+
+#include "/Plugin/FX/Niagara/Private/NiagaraParticleAccess.ush"
+
+int PositionRegister;
+int ScaleRegister;
+int RotationRegister;
+int ColorRegister;
+int VisibilityTagRegister;
+
+float3 DefaultPosition;
+float3 DefaultScale;
+float4 DefaultRotation;
+float4 DefaultColor;
+int DefaultVisibilityTag;
+int RendererVisibility;
+
+Buffer<uint> ParticleCountBuffer;
+uint ParticleCountOffset;
+uint ParticleCount;
+
+uint MaxSplats;
+uint SplatStride;
+RWByteAddressBuffer RWSplatBuffer;
+
+float4x4 WorkingColorSpaceToSRGB;
+
+// Particle colors are in linear space
+float EncodeColorChannel(float Linear)
+{
+	const float SRGB = Linear <= 0.0031308f ? Linear * 12.92f : 1.055f * pow(Linear, 1.0f / 2.4f) - 0.055f;
+	return (SRGB - 0.5f) / FGaussianSplatSHConstants::SH_C0;
+}
+
+void WriteSplatRecord(uint SplatIndex, float3 Position, float3 Scale, float4 Rotation, float3 SHCoefficient0, float Opacity)
+{
+	const uint WriteOffset = SplatIndex * SplatStride;
+	RWSplatBuffer.Store3(WriteOffset + FGaussianSplatShared::EFloat_PositionOffset, asuint(Position));
+	RWSplatBuffer.Store3(WriteOffset + FGaussianSplatShared::EFloat_ScaleOffset, asuint(Scale));
+	RWSplatBuffer.Store4(WriteOffset + FGaussianSplatShared::EFloat_RotationOffset, asuint(Rotation));
+	RWSplatBuffer.Store3(WriteOffset + FGaussianSplatShared::EFloat_ColorOpacityOffset, asuint(SHCoefficient0));
+	RWSplatBuffer.Store(WriteOffset + FGaussianSplatShared::EFloat_ColorOpacityOffset + 12u, asuint(Opacity));
+}
+
+void WriteInactiveSplat(uint SplatIndex)
+{
+	WriteSplatRecord(SplatIndex, 0, 0, float4(0, 0, 0, 1), 0, 0);
+}
+
+float BoundsScale;
+RWStructuredBuffer<FGaussianSplatCluster> RWClusterBuffer;
+groupshared float3 ClusterBoundsMin[THREADGROUP_SIZE_1D];
+groupshared float3 ClusterBoundsMax[THREADGROUP_SIZE_1D];
+
+[numthreads(THREADGROUP_SIZE_1D, 1, 1)]
+void MainCS(
+	uint3 GroupId : SV_GroupID,
+	uint GroupThreadIndex : SV_GroupIndex
+)
+{
+	const uint ClusterIndex = GetUnWrappedDispatchGroupId(GroupId);
+	const uint SplatOffset = ClusterIndex * THREADGROUP_SIZE_1D;
+	if (SplatOffset >= MaxSplats)
+	{
+		return;
+	}
+
+	// Load position and scale
+	const uint SplatIndex = SplatOffset + GroupThreadIndex;
+	const bool bInBounds = SplatIndex < MaxSplats;
+	const uint LiveParticleCount = ParticleCountOffset != 0xFFFFFFFFu ? ParticleCountBuffer[ParticleCountOffset] : ParticleCount;
+	float3 Position = 0.0f;
+	float3 Scale = 0.0f;
+	bool bEligible = false;
+	if (bInBounds && SplatIndex < LiveParticleCount)
+	{
+		bEligible = NiagaraSafeGetInt(VisibilityTagRegister, SplatIndex, DefaultVisibilityTag) == RendererVisibility;
+		if (bEligible)
+		{
+			Position = NiagaraSafeGetVec3(PositionRegister, SplatIndex, DefaultPosition);
+			Scale = abs(NiagaraSafeGetVec3(ScaleRegister, SplatIndex, DefaultScale));
+		}
+	}
+
+	// Incorporate extent
+	const float Extent = BoundsScale * max3(abs(Scale.x), abs(Scale.y), abs(Scale.z));
+	float3 BoundsMin = Position - Extent;
+	float3 BoundsMax = Position + Extent;
+	FGaussianSplatShared::ExpandBounds(BoundsMin, BoundsMax);
+	const bool bValid = bInBounds && bEligible && all(IsFinite(Position)) && all(IsFinite(Scale)) && any(Scale != 0.0f)
+		&& all(IsFinite(BoundsMin)) && all(IsFinite(BoundsMax));
+	ClusterBoundsMin[GroupThreadIndex] = bValid ? BoundsMin : FLOAT_MAX;
+	ClusterBoundsMax[GroupThreadIndex] = bValid ? BoundsMax : -FLOAT_MAX;
+	GroupMemoryBarrierWithGroupSync();
+
+	// Reduction operation to compute cluster bounds
+	for (uint Offset = THREADGROUP_SIZE_1D / 2u; Offset > 0u; Offset >>= 1u)
+	{
+		if (GroupThreadIndex < Offset)
+		{
+			ClusterBoundsMin[GroupThreadIndex] = min(ClusterBoundsMin[GroupThreadIndex], ClusterBoundsMin[GroupThreadIndex + Offset]);
+			ClusterBoundsMax[GroupThreadIndex] = max(ClusterBoundsMax[GroupThreadIndex], ClusterBoundsMax[GroupThreadIndex + Offset]);
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	// Write cluster
+	FGaussianSplatCluster Cluster = (FGaussianSplatCluster)0;
+	const float3 BoundsRange = ClusterBoundsMax[0] - ClusterBoundsMin[0];
+	const bool bValidCluster = all(ClusterBoundsMin[0] <= ClusterBoundsMax[0]) && all(IsFinite(BoundsRange));
+	if (bValidCluster)
+	{
+		Cluster.BoundsMin = ClusterBoundsMin[0];
+		Cluster.BoundsMax = ClusterBoundsMax[0];
+	}
+
+	Cluster.SplatOffset = SplatOffset;
+	Cluster.SplatCount = min(THREADGROUP_SIZE_1D, MaxSplats - SplatOffset);
+	Cluster.ParentIndex = ~0u;
+	if (GroupThreadIndex == 0u)
+	{
+		RWClusterBuffer[ClusterIndex] = Cluster;
+	}
+
+	// Write splat
+	if (bInBounds)
+	{
+		if (!bValid || !bValidCluster)
+		{
+			WriteInactiveSplat(SplatIndex);
+		}
+		else
+		{
+			const float4 Color = NiagaraSafeGetVec4(ColorRegister, SplatIndex, DefaultColor);
+			float4 Rotation = NiagaraSafeGetVec4(RotationRegister, SplatIndex, DefaultRotation);
+			const float RotationLengthSq = dot(Rotation, Rotation);
+			Rotation = IsFinite(RotationLengthSq) && RotationLengthSq > 0.0f
+				? Rotation * rsqrt(RotationLengthSq) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+			const float3 ColorSRGB = mul(Color.rgb, (float3x3)WorkingColorSpaceToSRGB);
+			const float3 SHCoefficient0 = float3(
+				EncodeColorChannel(ColorSRGB.r), EncodeColorChannel(ColorSRGB.g), EncodeColorChannel(ColorSRGB.b)
+			);
+			WriteSplatRecord(SplatIndex, Position, Scale, Rotation, SHCoefficient0, Color.a);
+		}
+	}
+}

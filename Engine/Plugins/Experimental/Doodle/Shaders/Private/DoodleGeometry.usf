@@ -1,0 +1,118 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+#include "/Plugin/Doodle/Private/DoodleErase.ush"
+
+/** Geometry space to clip space. */
+float4x4 CanvasTransform;
+
+/** Transform of each primitive into geometry space */
+Buffer<float2> PrimitiveTransforms;
+
+/** Display gamma of the target. */
+float DisplayGamma;
+
+/** Depth between one primitive and the next. */
+float PrimitiveDepthStep;
+
+/** Index in the scene of the first primitive of the drawn chunk */
+uint PrimitiveIndexOffset;
+
+#if DOODLE_ERASE_MASK
+/**
+ * Erase mask, the size of the target. Red is the distance to the edge of the fully hidden area. It goes from 0 at 2 pixels inside to 1 at 2 pixels outside.
+ * Green is how much the soft part leaves visible.
+ */
+Texture2D<float2> EraseMaskTexture;
+SamplerState EraseMaskSampler;
+
+/** One over the size of the erase mask, in pixels */
+float2 EraseMaskInvExtent;
+
+/** Gets the mask of the pixel's samples that the erase mask doesn't hide */
+uint GetEraseMaskCoverage(float2 InPixelPosition)
+{
+	uint Coverage = 0;
+	const uint SampleCount = max(EraseSampleCount, 1u);
+
+	LOOP
+	for (uint SampleIndex = 0; SampleIndex < SampleCount; ++SampleIndex)
+	{
+		const float2 SamplePosition = InPixelPosition + GetSampleOffset(SampleCount, SampleIndex);
+		if (EraseMaskTexture.SampleLevel(EraseMaskSampler, SamplePosition * EraseMaskInvExtent, 0).r >= 0.5f)
+		{
+			Coverage |= 1u << SampleIndex;
+		}
+	}
+
+	return Coverage;
+}
+#endif
+
+void MainVS(in float2 InPosition : ATTRIBUTE0, in float4 InColor : ATTRIBUTE1
+	, in uint InChunkPrimitiveIndex : ATTRIBUTE2
+	, out float4 OutColor : TEXCOORD0
+	, out float2 OutLocalPosition : TEXCOORD1
+	, nointerpolation out uint OutPrimitiveIndex : TEXCOORD2
+	, out float4 OutPosition : SV_POSITION)
+{
+	const uint PrimitiveIndex = InChunkPrimitiveIndex + PrimitiveIndexOffset;
+	const float2 Position = InPosition + PrimitiveTransforms[PrimitiveIndex];
+
+	OutPosition = mul(float4(Position, 0.0f, 1.0f), CanvasTransform);
+	OutPosition.z = float(PrimitiveIndex + 1) * PrimitiveDepthStep * OutPosition.w;
+	OutColor = InColor;
+
+	// Erasers are in the primitive's own space, so that they move with it
+	OutLocalPosition = InPosition;
+	OutPrimitiveIndex = PrimitiveIndex;
+}
+
+void MainPS(in float4 InColor : TEXCOORD0
+	, in float2 InLocalPosition : TEXCOORD1
+	, in nointerpolation uint InPrimitiveIndex : TEXCOORD2
+	, in float4 SvPosition : SV_POSITION
+	, out float4 OutColor : SV_Target0
+#if DOODLE_ERASE || DOODLE_ERASE_MASK
+	, out uint OutCoverage : SV_Coverage
+#endif
+	)
+{
+#if DOODLE_SOLID_COLOR
+	OutColor = 1.0f;
+#else
+	OutColor = InColor;
+#endif
+
+#if DOODLE_ERASE || DOODLE_ERASE_MASK
+	OutCoverage = 0xFFFFFFFFu;
+#endif
+
+#if DOODLE_ERASE
+	const float2 LocalPositionDx = ddx(InLocalPosition);
+	const float2 LocalPositionDy = ddy(InLocalPosition);
+	OutCoverage = GetUnerasedCoverage(InPrimitiveIndex, InLocalPosition, LocalPositionDx, LocalPositionDy);
+
+	// A pixel erased at every sample isn't drawn
+	if (OutCoverage != 0)
+	{
+		OutColor.a *= GetSoftEraseVisibility(InPrimitiveIndex, InLocalPosition, LocalPositionDx, LocalPositionDy, OutCoverage);
+	}
+#endif
+
+#if DOODLE_ERASE_MASK
+	// As in erasing, the fully hidden part removes samples and the soft part fades each primitive. This way the preview looks like the result.
+	OutCoverage &= GetEraseMaskCoverage(SvPosition.xy);
+	if (EraseSoftEnabled != 0)
+	{
+		OutColor.a *= EraseMaskTexture.Load(int3(SvPosition.xy, 0)).g;
+	}
+#endif
+
+	if (DisplayGamma != 1.0f)
+	{
+		OutColor.rgb = ApplyGammaCorrection(saturate(OutColor.rgb), 2.2f / DisplayGamma);
+	}
+}

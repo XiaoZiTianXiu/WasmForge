@@ -1,0 +1,183 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#if SUBSTRATE_ENABLED && SUBSTRATE_GBUFFER_FORMAT == 0
+	#define SUBSTRATE_LOAD_FROM_MATERIALCONTAINER 0
+#endif
+
+#include "/Engine/Shared/RayTracingTypes.h"
+#include "../Common.ush"
+#include "../SceneTextureParameters.ush"
+#include "../RayTracing/RayTracingCommon.ush"
+#include "../RayTracing/RayTracingDeferredShadingCommon.ush"
+#include "../Lumen/LumenHardwareRayTracingPayloadCommon.ush"
+#include "../Lumen/LumenHardwareRayTracingCommon.ush"
+#include "../ReflectionEnvironmentShared.ush"
+#include "../StochasticLighting/StochasticLightingVisualize.ush"
+#include "../Visualization.ush"
+#include "LumenPT.ush"
+#include "LumenPTLightSampling.ush"
+#include "LumenPTWorldCache.ush"
+#include "LumenPTRayTracing.ush"
+
+#define LUMEN_PT_VISUALIZE_GEOMETRY_NORMALS		2
+#define LUMEN_PT_VISUALIZE_DIRECT_LIGHTING			3
+#define LUMEN_PT_VISUALIZE_WORLD_CACHE				4
+#define LUMEN_PT_VISUALIZE_WORLD_CACHE_BASE_COLOR	5
+
+RaytracingAccelerationStructure TLAS;
+RaytracingAccelerationStructure FarFieldTLAS;
+
+StructuredBuffer<FHitGroupRootConstants> HitGroupData;
+StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata;
+RWStructuredBuffer<uint> RWInstanceHitCountBuffer;
+
+RWTexture2D<float3> RWSceneColor;
+
+uint LumenPTFrameIndex;
+float LumenPTMaxTraceDistance;
+
+uint VisualizeMode;
+uint2 OutputViewSize;
+uint2 OutputViewOffset;
+
+LUMEN_HARDWARE_RAY_TRACING_ENTRY(LumenPTVisualizeHardwareRayTracing)
+{
+	uint2 ScreenCoord = DispatchThreadIndex.xy;
+	uint2 OutputScreenCoord = ScreenCoord + OutputViewOffset;
+
+	if (IsInsideVisualizeRect(ScreenCoord, OutputViewSize, OutputViewOffset))
+	{
+		// Map the tile pixel to a full-viewport camera ray. Remove sub-pixel jitter as we run after TSR.
+		float2 ViewportUV = (ScreenCoord + 0.5f) / OutputViewSize + float2(0.5, -0.5) * View.TemporalAAJitter.xy;
+		float2 ScreenPosition = float2(2.0f, -2.0f) * ViewportUV + float2(-1.0f, 1.0f);
+		float3 ScreenVector = ScreenVectorFromScreenRect(float4(ScreenPosition, 1, 0));
+		float3 CameraVector = normalize(ScreenVector);
+
+		FRayDesc Ray;
+		Ray.Origin = View.TranslatedWorldCameraOrigin;
+		Ray.Direction = CameraVector;
+		Ray.TMin = 0.0;
+		Ray.TMax = LumenPTMaxTraceDistance;
+
+		const uint LinearScreenCoord = ScreenCoord.y * OutputViewSize.x + ScreenCoord.x;
+		FRandomSequence RandSequence = RandomSequenceCreate(uint3(ScreenCoord, LumenPTFrameIndex), 0, 1);
+
+		FRayCone RayCone = (FRayCone)0;
+		FRayTracedLightingContext Context = CreateRayTracedLightingContext(
+			RayCone,
+			ScreenCoord,
+			LinearScreenCoord,
+			RAY_FLAG_NONE,
+			LUMEN_PT_MAX_TRAVERSAL_ITERATIONS,
+			/*MeshSectionVisibilityTest*/ true);
+
+		Context.HitGroupData = HitGroupData;
+		Context.RayTracingSceneMetadata = RayTracingSceneMetadata;
+		Context.RWInstanceHitCountBuffer = RWInstanceHitCountBuffer;
+
+		Context.InstanceMask = RAY_TRACING_MASK_OPAQUE_GI;
+		Context.bUseReflectionCaptures = false;
+		Context.bHitLightingSkylight = false;
+		Context.bHitLightingDirectLighting = false;
+		Context.HitLightingShadowMode = 0;
+		Context.bForceOpaque = true;
+
+		float3 OutputColor = VisualizeTonemap(SampleSky(Ray.Direction) * View.PreExposure);
+
+		if (VisualizeMode == LUMEN_PT_VISUALIZE_DIRECT_LIGHTING)
+		{
+			FPackedMaterialClosestHitPayload Payload = (FPackedMaterialClosestHitPayload)0;
+			Payload.SetLumenPayload();
+			Payload.SetIndirectLightingRay();
+			Payload.SetIgnoreTranslucentMaterials();
+			Payload.SetRandom(0.5);
+
+			FHitObjectRayResult RayResult = TraceHitObject(TLAS, Ray, Context);
+			InvokeHitObject(TLAS, RayResult, Payload);
+
+			float3 Lighting = SampleSky(Ray.Direction) * View.PreExposure;
+
+			if (Payload.IsHit())
+			{
+				Lighting = float3(0, 0, 0);
+
+				bool bValidRayHit = Payload.IsFrontFace() || Payload.IsTwoSided();
+				float3 HitGeometryWorldNormal = Payload.GetGeometryNormal();
+				float3 HitTranslatedWorldPosition = Ray.Origin + Ray.Direction * Payload.HitT;
+
+				if (bValidRayHit)
+				{
+					// Emissive
+					Lighting = Payload.GetRadiance() * View.PreExposure;
+
+					const FMegaLightsMaterial HitMaterial = GetMegaLightsMaterialFromPayload(Payload);
+
+					// Direct lighting (already in View.PreExposure space)
+					Lighting += SampleDirectLighting(
+						TLAS,
+						HitGroupData,
+						RayTracingSceneMetadata,
+						RWInstanceHitCountBuffer,
+						/*bGBufferRay*/ false,
+						-Ray.Direction,
+						HitTranslatedWorldPosition,
+						HitGeometryWorldNormal,
+						HitMaterial,
+						RandSequence);
+				}
+			}
+
+			if (SampleHeightFog != 0)
+			{
+				Lighting = GetFogOnLuminance(Lighting, Ray.Origin, Ray.Direction, RayResult.HitT, RayResult.bHit);
+			}
+
+			OutputColor = VisualizeTonemap(Lighting);
+		}
+		else
+		{
+			FHitObjectRayResult RayResult = TraceHitObject(TLAS, Ray, Context);
+
+			if (RayResult.bHit)
+			{
+				OutputColor = float3(0, 0, 0);
+
+				bool bValidRayHit = RayResult.bFrontFace || RayResult.bTwoSided;
+				float3 HitGeometryWorldNormal = RayResult.WorldGeometryNormal;
+				float3 HitTranslatedWorldPosition = Ray.Origin + Ray.Direction * RayResult.HitT;
+
+				if (bValidRayHit)
+				{
+					float3 Jitter = 0.0;
+					FWorldCacheSample WorldCacheSample = SampleWorldCache(HitTranslatedWorldPosition, HitGeometryWorldNormal, Jitter);
+
+					// Pink - collision, yellow - empty
+					OutputColor = WorldCacheSample.bCollision ? float3(1, 0, 1) : float3(1, 1, 0);
+
+					if (VisualizeMode == LUMEN_PT_VISUALIZE_WORLD_CACHE_BASE_COLOR)
+					{
+						if (WorldCacheSample.bValid)
+						{
+							OutputColor = LinearToSrgbBranchless(WorldCacheSample.BaseColor);
+							//OutputColor = sqrt(IntToColor(WorldCacheSample.HashTableIndex + 1));
+						}
+					}
+					else if (VisualizeMode == LUMEN_PT_VISUALIZE_WORLD_CACHE)
+					{
+						if (WorldCacheSample.bValid)
+						{
+							OutputColor = VisualizeTonemap(WorldCacheSample.Lighting * View.PreExposure);
+						}
+					}
+					else
+					{
+						OutputColor = HitGeometryWorldNormal * 0.5 + 0.5;
+					}
+				}
+			}
+		}
+
+		RWSceneColor[OutputScreenCoord] = OutputColor;
+	}
+}

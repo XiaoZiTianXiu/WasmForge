@@ -1,0 +1,27 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "Live Debug View",
+	"Description": "Agent-drivable runtime debug views and trackers: reflection-driven datasets drawn as world shapes, labels and on-screen tables, replicated from servers to clients. Inert until a view or tracker is added, a client connects, or (on a client) an agent transport such as the LiveDebugViewMcp plugin is serving; excluded from shipping builds.",
+	"Category": "Debug",
+	"CreatedBy": "Epic Games, Inc.",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"EnabledByDefault": false,
+	"Modules": [
+		{
+			"Name": "LiveDebugViewCore",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"TargetConfigurationDenyList": [ "Shipping" ],
+			"PlatformAllowList": [ "Win64", "Linux" ]
+		}
+	]
+}

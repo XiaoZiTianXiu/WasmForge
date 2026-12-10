@@ -1,0 +1,31 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "BakeToControlRigSettings.h"
+
+#include UE_INLINE_GENERATED_CPP_BY_NAME(BakeToControlRigSettings)
+
+UBakeToControlRigSettings::UBakeToControlRigSettings(const FObjectInitializer& Initializer)
+	: Super(Initializer)
+{}
+
+void UBakeToControlRigSettings::PostLoad()
+{
+	Super::PostLoad();
+
+	// Migrate the deprecated bReduceKeys bool onto the new ReduceType enum.
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
+	if (bReduceKeys && ReduceType == EControlRigReduceKeysType::None)
+	{
+		ReduceType = EControlRigReduceKeysType::SmartReduce;
+	}
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
+}
+
+void UBakeToControlRigSettings::Reset()
+{
+	ReduceType = EControlRigReduceKeysType::None;
+	SmartReduce.Reset();
+	BakeInterval = FFrameNumber(2);
+}
+

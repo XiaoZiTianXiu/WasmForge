@@ -1,0 +1,4 @@
+# Written by BuildForLinux.sh for Python 3.13.17.
+optional_modules=
+libraries=
+disabled_modules=_dbm _gdbm _tkinter _curses _curses_panel readline

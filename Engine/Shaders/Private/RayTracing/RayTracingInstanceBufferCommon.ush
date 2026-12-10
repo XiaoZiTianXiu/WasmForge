@@ -1,0 +1,302 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================================
+	RayTracingInstanceBufferCommon.ush: Shared bindings and helpers used to build the TLAS
+	instance buffer. The scene is split into independent streams (one per acceleration structure
+	source), each built by its own dispatch writing a disjoint range of the same output buffer.
+===============================================================================================*/
+
+#pragma once
+
+#include "RayTracingCommon.ush"
+#include "../SceneData.ush"
+#include "../ComputeShaderUtils.ush"
+#include "../Common.ush"
+#include "/Engine/Shared/RayTracingTypes.h"
+#include "/Engine/Shared/RayTracingDebugTypes.h"
+
+#ifndef THREADGROUP_SIZE
+#define THREADGROUP_SIZE 1
+#endif
+
+#ifndef GPU_CULLING
+#define GPU_CULLING 0
+#endif
+
+#ifndef OUTPUT_STATS
+#define OUTPUT_STATS 0
+#endif
+
+#ifndef COMPACT_OUTPUT
+#define COMPACT_OUTPUT 0
+#endif
+
+#ifndef USE_WAVE_OPS
+#define USE_WAVE_OPS 0
+#endif
+
+#ifndef OUTPUT_INSTANCE_EXTRA_DATA
+#define OUTPUT_INSTANCE_EXTRA_DATA 0
+#endif
+
+#ifndef OUTPUT_SEPARATE_HIT_CONTRIBUTION_BUFFER
+#define OUTPUT_SEPARATE_HIT_CONTRIBUTION_BUFFER 0
+#endif
+
+uint MaxNumInstances;
+uint NumGroups;
+uint NumInstanceDescriptors;
+
+// Index of the first TLAS instance this dispatch writes. Streams sharing an output buffer are given disjoint ranges.
+// Overwritten by AllocateRayTracingInstanceOutputSlot when compacting, since every stream then allocates from the
+// shared counter instead.
+uint BaseOutputInstanceIndex;
+
+// Append range. Instances whose existence is only known on the GPU have no CPU assigned output slot, 
+// so they claim one from a counter based at the end of every stream's deterministic range.
+uint AppendBaseOutputInstanceIndex;
+uint MaxAppendInstances;
+RWStructuredBuffer<uint> RWAppendInstanceAllocator;
+
+float3 PreViewTranslationHigh;
+float3 PreViewTranslationLow;
+
+RWStructuredBuffer<FPlatformRayTracingInstanceDescriptor> RWPlatformInstanceDescriptors;
+
+#if OUTPUT_SEPARATE_HIT_CONTRIBUTION_BUFFER
+RWStructuredBuffer<uint> RWHitGroupContributions;
+#endif // OUTPUT_SEPARATE_HIT_CONTRIBUTION_BUFFER
+
+#if OUTPUT_INSTANCE_EXTRA_DATA
+RWStructuredBuffer<FRayTracingInstanceExtraData> RWInstanceExtraData;
+#endif // OUTPUT_INSTANCE_EXTRA_DATA
+
+StructuredBuffer<uint> InstanceGroupDescriptors;
+StructuredBuffer<FRayTracingInstanceDescriptor> InstanceDescriptors;
+
+#if OUTPUT_STATS
+RWStructuredBuffer<uint> RWOutputStats;
+uint OutputStatsOffset;
+#endif // OUTPUT_STATS
+
+#if GPU_CULLING
+
+float CullingRadius;
+float FarFieldCullingRadius;
+float AngleThresholdRatioSq;
+float3 ViewOrigin;
+uint CullingMode;
+uint CullUsingGroups;
+int bUseDistanceToBox;
+
+bool CullInstance(FInstanceSceneData InstanceSceneData, FPrimitiveSceneData PrimitiveData, float4x4 LocalToTranslatedWorld4x4)
+{
+	const bool bHasGroupId = PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_RAYTRACING_HAS_GROUPID;
+	if (bHasGroupId && CullUsingGroups)
+	{
+		return false;
+	}
+
+	if ((InstanceSceneData.Flags & INSTANCE_SCENE_DATA_FLAG_HIDDEN) != 0u)
+	{
+		return true;
+	}
+
+	bool bIsVisible = true;
+
+	const bool bFarFieldInstance = PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_RAYTRACING_FAR_FIELD;
+
+	const float3 LocalBoxCenter = InstanceSceneData.LocalBoundsCenter.xyz;
+	const float3 LocalBoxExtent = InstanceSceneData.LocalBoundsExtent.xyz;
+	const float4x4 LocalToTranslatedWorld = LocalToTranslatedWorld4x4;
+	const float3 NonUniformScale = InstanceSceneData.NonUniformScale.xyz;
+	
+	const float3 CenterTranslatedWorld = mul(float4(LocalBoxCenter, 1.0f), LocalToTranslatedWorld).xyz;
+	const float Radius = length(LocalBoxExtent * NonUniformScale);
+
+	const float InstanceDrawDistSq = length2(CenterTranslatedWorld - ViewOrigin);
+
+	float DistanceToInstanceSq;
+	if (bUseDistanceToBox != 0)
+	{
+		float4 Temp = 0.0f;
+		Temp += abs(LocalBoxExtent.xxxx * LocalToTranslatedWorld[0]);
+		Temp += abs(LocalBoxExtent.yyyy * LocalToTranslatedWorld[1]);
+		Temp += abs(LocalBoxExtent.zzzz * LocalToTranslatedWorld[2]);
+
+		float3 WorldAABBExtent = Temp.xyz;
+		DistanceToInstanceSq = ComputeSquaredDistanceFromBoxToPoint(CenterTranslatedWorld, WorldAABBExtent, ViewOrigin);
+	}
+	else
+	{
+		DistanceToInstanceSq = max(sqrt(InstanceDrawDistSq) - Radius, 0.0f);
+		DistanceToInstanceSq *= DistanceToInstanceSq;
+	}
+	
+	if (bFarFieldInstance)
+	{
+		bIsVisible = DistanceToInstanceSq <= Square(FarFieldCullingRadius);
+	}
+	else
+	{
+		const bool bIsVisibleDistance = DistanceToInstanceSq <= Square(CullingRadius);
+		const bool bIsVisibleAngle = (Square(Radius) / InstanceDrawDistSq) >= AngleThresholdRatioSq;
+		
+		// Only culling modes 2 & 3 are supported for now
+		if (CullingMode == 3)
+		{
+			bIsVisible = bIsVisibleDistance && bIsVisibleAngle;
+		}
+		else if (CullingMode == 2)
+		{
+			bIsVisible = bIsVisibleDistance || bIsVisibleAngle;	
+		}		
+		
+		const bool bDrawDistance = (PrimitiveData.Flags & PRIMITIVE_SCENE_DATA_FLAG_INSTANCE_DRAW_DISTANCE_CULL) != 0u;
+		if (bIsVisible && bDrawDistance)
+		{
+			const float MinDistanceSq = PrimitiveData.InstanceDrawDistanceMinMaxSquared.x;
+			const float MaxDistanceSq = PrimitiveData.InstanceDrawDistanceMinMaxSquared.y;
+
+			bIsVisible = InstanceDrawDistSq >= MinDistanceSq && InstanceDrawDistSq <= MaxDistanceSq;
+		}
+	}	
+	return !bIsVisible;
+}
+
+#endif // GPU_CULLING
+
+FDFVector3 GetRayTracingPreViewTranslation()
+{
+	return MakeDFVector3(PreViewTranslationHigh, PreViewTranslationLow);
+}
+
+// A group covers up to THREADGROUP_SIZE consecutive TLAS instances.
+// RLE packed groups describe a run of instances of a single primitive with a single descriptor,
+// so the thread index within the group provides the per-instance offset.
+struct FRayTracingInstanceGroupDesc
+{
+	uint BaseInstanceDescriptorIndex;
+	bool bIsRLEPacked;
+	bool bIncrementUserDataPerInstance;
+};
+
+FRayTracingInstanceGroupDesc LoadRayTracingInstanceGroup(uint GroupDescriptorIndex)
+{
+	const uint PackedInstanceGroupDesc = InstanceGroupDescriptors[GroupDescriptorIndex];
+
+	FRayTracingInstanceGroupDesc Group;
+	Group.bIsRLEPacked = (PackedInstanceGroupDesc & 0x80000000) != 0;
+	Group.bIncrementUserDataPerInstance = (PackedInstanceGroupDesc & 0x40000000) != 0;
+	Group.BaseInstanceDescriptorIndex = PackedInstanceGroupDesc & 0x3FFFFFFF;
+
+	return Group;
+}
+
+void ApplyRayTracingInstanceGroupOffset(inout FRayTracingInstanceDescriptor InputDesc, FRayTracingInstanceGroupDesc Group, uint GroupThreadIndex)
+{
+	if (Group.bIsRLEPacked)
+	{
+		InputDesc.GPUSceneInstanceOrTransformIndex += GroupThreadIndex;
+		InputDesc.OutputDescriptorIndex += GroupThreadIndex;
+
+		if (Group.bIncrementUserDataPerInstance)
+		{
+			InputDesc.InstanceId += GroupThreadIndex;
+		}
+	}
+}
+
+void ApplyOutputDescriptorOffset(inout FRayTracingInstanceDescriptor InputDesc)
+{
+	// Descriptor indices are stream local, so shift them into the range this dispatch owns.
+	InputDesc.OutputDescriptorIndex += BaseOutputInstanceIndex;
+}
+
+// Allocates a compacted output slot for an active instance and accumulates the per-stream instance count.
+// Every stream of a layer/view shares one counter, so compacted instances stay contiguous across streams
+// and the count can drive an indirect TLAS build.
+void AllocateRayTracingInstanceOutputSlot(inout FRayTracingInstanceDescriptor InputDesc)
+{
+#if OUTPUT_STATS
+	uint CompactedIndex;
+#	if USE_WAVE_OPS
+		WaveInterlockedAddScalar_(RWOutputStats[OutputStatsOffset + 0], 1, CompactedIndex);
+#	else
+		InterlockedAdd(RWOutputStats[OutputStatsOffset + 0], 1, CompactedIndex);
+#	endif
+#	if COMPACT_OUTPUT
+		InputDesc.OutputDescriptorIndex = CompactedIndex;
+#	endif // COMPACT_OUTPUT
+#endif // OUTPUT_STATS
+}
+
+// Allocates an output slot for an instance that has no CPU assigned one.
+// Returns false when the append budget is exhausted, in which case the instance must be dropped for the frame.
+bool AllocateRayTracingAppendInstanceOutputSlot(inout FRayTracingInstanceDescriptor InputDesc)
+{
+	uint AppendIndex;
+	InterlockedAdd(RWAppendInstanceAllocator[0], 1, AppendIndex);
+
+	if (AppendIndex >= MaxAppendInstances)
+	{
+		return false;
+	}
+
+	// Only allocate an actual output slot for instances within the append budget,
+	// otherwise the instance count used for indirect TLAS build would result in builder reading OOB or uninitialised descriptors
+	AllocateRayTracingInstanceOutputSlot(InputDesc);
+
+#if COMPACT_OUTPUT
+	// When compacting, the shared counter is also what places the instance (see AllocateRayTracingInstanceOutputSlot(...) above), 
+	// so appended instances go through it rather than around it and stay contiguous with the rest.
+#else // !COMPACT_OUTPUT
+	InputDesc.OutputDescriptorIndex = AppendBaseOutputInstanceIndex + AppendIndex;
+#endif // !COMPACT_OUTPUT
+
+	return true;
+}
+
+void WriteRayTracingInstance(FRayTracingInstanceDescriptor InputDesc, float3x4 LocalToTranslatedWorld, uint2 BlasAddress, bool bCulled, bool bGPUScene, uint NaniteAssemblyTransformIndex)
+{
+	RWPlatformInstanceDescriptors[InputDesc.OutputDescriptorIndex] = BuildPlatformRayTracingInstanceDesc(
+		InputDesc.InstanceMaskAndFlags & 0xFF,
+		InputDesc.InstanceId,
+		TranslateRayTracingInstanceFlags((InputDesc.InstanceMaskAndFlags >> 8) & 0xFF),
+		InputDesc.InstanceContributionToHitGroupIndex,
+		LocalToTranslatedWorld,
+		BlasAddress);
+
+#if OUTPUT_SEPARATE_HIT_CONTRIBUTION_BUFFER
+	RWHitGroupContributions[InputDesc.OutputDescriptorIndex] = InputDesc.InstanceContributionToHitGroupIndex;
+#endif // OUTPUT_SEPARATE_HIT_CONTRIBUTION_BUFFER
+
+#if OUTPUT_INSTANCE_EXTRA_DATA
+	if (!bCulled)
+	{
+		FRayTracingInstanceExtraData ExtraData;
+		ExtraData.SceneInstanceIndex = InputDesc.SceneInstanceIndex;
+		ExtraData.GPUSceneInstanceId = bGPUScene ? InputDesc.GPUSceneInstanceOrTransformIndex : -1;
+		ExtraData.NaniteAssemblyTransformIndex = NaniteAssemblyTransformIndex;
+		RWInstanceExtraData[InputDesc.OutputDescriptorIndex] = ExtraData;
+	}
+#endif // OUTPUT_INSTANCE_EXTRA_DATA
+}
+
+void WriteRayTracingInstance(FRayTracingInstanceDescriptor InputDesc, float3x4 LocalToTranslatedWorld, uint2 BlasAddress, bool bCulled, bool bGPUScene)
+{
+	WriteRayTracingInstance(InputDesc, LocalToTranslatedWorld, BlasAddress, bCulled, bGPUScene, RAY_TRACING_INSTANCE_NANITE_ASSEMBLY_NONE);
+}
+
+float3x4 MakeRayTracingInstanceTransform(float4x4 LocalToTranslatedWorld4x4)
+{
+	const float4x4 Transposed = transpose(LocalToTranslatedWorld4x4);
+
+	float3x4 LocalToTranslatedWorld;
+	LocalToTranslatedWorld[0] = Transposed[0];
+	LocalToTranslatedWorld[1] = Transposed[1];
+	LocalToTranslatedWorld[2] = Transposed[2];
+
+	return LocalToTranslatedWorld;
+}

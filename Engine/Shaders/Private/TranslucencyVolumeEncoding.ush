@@ -1,0 +1,38 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "SHCommon.ush"
+
+/**
+ * Translucency lighting volume encoding of a two band RGB SH
+ * OutAmbient - band 0 (RGB)
+ * OutDirectional - band 1 (luminance only)
+ */
+void EncodeTranslucencyVolumeSH(FTwoBandSHVectorRGB SH, out float3 OutAmbient, out float3 OutDirectional)
+{
+	OutAmbient = float3(SH.R.V.x, SH.G.V.x, SH.B.V.x);
+
+	float3 LuminanceWeights = LuminanceFactors();
+	float3 Coefficient0 = float3(SH.R.V.y, SH.G.V.y, SH.B.V.y);
+	float3 Coefficient1 = float3(SH.R.V.z, SH.G.V.z, SH.B.V.z);
+	float3 Coefficient2 = float3(SH.R.V.w, SH.G.V.w, SH.B.V.w);
+	OutDirectional = float3(dot(Coefficient0, LuminanceWeights), dot(Coefficient1, LuminanceWeights), dot(Coefficient2, LuminanceWeights));
+}
+
+FTwoBandSHVectorRGB DecodeTranslucencyVolumeSH(float3 Ambient, float3 Directional)
+{
+	FTwoBandSHVectorRGB SH;
+	SH.R.V.x = Ambient.r;
+	SH.G.V.x = Ambient.g;
+	SH.B.V.x = Ambient.b;
+
+	// Scale the monochrome directional coefficients with the normalized ambient color as an approximation to the uncompressed values
+	float3 NormalizedAmbientColor = Ambient / (Luminance(Ambient) + 0.00001f);
+	SH.R.V.yzw = Directional * NormalizedAmbientColor.r;
+	SH.G.V.yzw = Directional * NormalizedAmbientColor.g;
+	SH.B.V.yzw = Directional * NormalizedAmbientColor.b;
+
+	return SH;
+}

@@ -1,0 +1,32 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "ConcertFrontendUtils.h"
+
+#include "UObject/Object.h"
+#include "ConcertSessionBrowserSettings.generated.h"
+
+/** Serializes the multi-user session browser settings like the active filters. */
+UCLASS(MinimalAPI, config=Editor)
+class UConcertSessionBrowserSettings : public UObject
+{
+	GENERATED_BODY()
+
+public:
+	UConcertSessionBrowserSettings() {}
+
+	UPROPERTY(config, EditAnywhere, Category="Multi-User Session Browser")
+	ETimeFormat LastModifiedTimeFormat = ETimeFormat::Absolute;
+	
+	UPROPERTY(config, EditAnywhere, Category="Multi-User Session Browser")
+	bool bShowActiveSessions = true;
+
+	UPROPERTY(config, EditAnywhere, Category="Multi-User Session Browser")
+	bool bShowArchivedSessions = true;
+
+	UPROPERTY(config, EditAnywhere, Category="Multi-User Session Browser")
+	bool bShowDefaultServerSessionsOnly = false;
+};
+

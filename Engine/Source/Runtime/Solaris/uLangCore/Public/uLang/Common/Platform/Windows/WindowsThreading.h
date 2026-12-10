@@ -1,0 +1,20 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "uLang/Common/Common.h"
+#include <intrin.h>
+
+namespace uLang
+{
+    inline uint32_t InterlockedCompareExchange(volatile uint32_t* Value, uint32_t ReplaceWithThis, uint32_t IfEqualToThis)
+    {
+        return ::_InterlockedCompareExchange((long*)Value, (long)ReplaceWithThis, (long)IfEqualToThis);
+    }
+
+    inline void* InterlockedCompareExchange(void* volatile* Value, void* ReplaceWithThis, void* IfEqualToThis)
+    {
+        return ::_InterlockedCompareExchangePointer(Value, ReplaceWithThis, IfEqualToThis);
+    }
+}

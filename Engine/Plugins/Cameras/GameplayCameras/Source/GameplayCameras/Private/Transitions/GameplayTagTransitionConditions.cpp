@@ -1,0 +1,48 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Transitions/GameplayTagTransitionConditions.h"
+
+#include "Core/CameraRigAsset.h"
+
+#include UE_INLINE_GENERATED_CPP_BY_NAME(GameplayTagTransitionConditions)
+
+bool UGameplayTagTransitionCondition::OnTransitionMatches(const FCameraRigTransitionConditionMatchParams& Params) const
+{
+	bool bPreviousMatches = true;
+
+	if (!PreviousGameplayTagQuery.IsEmpty())
+	{
+		bPreviousMatches = false;
+
+		if (Params.FromCameraRig)
+		{
+			FGameplayTagContainer TagContainer;
+			Params.FromCameraRig->GetOwnedGameplayTags(TagContainer);
+			if (TagContainer.MatchesQuery(PreviousGameplayTagQuery))
+			{
+				bPreviousMatches = true;
+			}
+		}
+	}
+
+	bool bNextMatches = true;
+
+	if (!NextGameplayTagQuery.IsEmpty())
+	{
+		bNextMatches = false;
+
+		if (Params.ToCameraRig)
+		{
+			FGameplayTagContainer TagContainer;
+			Params.ToCameraRig->GetOwnedGameplayTags(TagContainer);
+			if (TagContainer.MatchesQuery(NextGameplayTagQuery))
+			{
+				bNextMatches = true;
+			}
+		}
+	}
+
+	return bPreviousMatches && bNextMatches;
+}
+

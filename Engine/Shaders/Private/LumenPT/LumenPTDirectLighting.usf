@@ -1,0 +1,320 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#if SUBSTRATE_ENABLED && SUBSTRATE_GBUFFER_FORMAT == 0
+	#define SUBSTRATE_LOAD_FROM_MATERIALCONTAINER 0
+#endif
+
+#include "/Engine/Shared/RayTracingTypes.h"
+#include "../Common.ush"
+#include "LumenPT.ush"
+#include "../IntersectionUtils.ush"
+#include "../SceneTextureParameters.ush"
+#include "../RayTracing/RayTracingCommon.ush"
+#if !COMPUTESHADER
+	#include "../RayTracing/RayTracingDeferredShadingCommon.ush"
+#endif
+#include "../PathTracing/Utilities/PathTracingRandomSequence.ush"
+#include "../Lumen/LumenHardwareRayTracingPayloadCommon.ush"
+#include "../Lumen/LumenHardwareRayTracingCommon.ush"
+#define HZB_TRACE_INCLUDE_FULL_RES_DEPTH 1
+#define HZB_TRACE_USE_BILINEAR_SAMPLED_DEPTH 1
+#include "../Lumen/LumenScreenTracing.ush"
+#include "../LightGridCommon.ush"
+#include "LumenPTLightSampling.ush"
+#include "LumenPTRayTracing.ush"
+
+RaytracingAccelerationStructure TLAS;
+RaytracingAccelerationStructure FarFieldTLAS;
+
+StructuredBuffer<FHitGroupRootConstants> HitGroupData;
+StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata;
+RWStructuredBuffer<uint> RWInstanceHitCountBuffer;
+
+RWTexture2D<float4> RWSceneColor;
+
+uint LumenPTFrameIndex;
+uint LumenPTScreenTraces;
+int DebugMode;
+
+float MaxRayIntensity;
+
+// Screen traces
+float ScreenTraceMaxIterations;
+float ScreenTraceRelativeDepthThickness;
+float ScreenTraceMaxTraceDistance;
+float ScreenTracePullbackBias;
+float ScreenTracePullbackTMin;
+
+#if DEBUG_MODE
+void PrintLightType(inout FDebugContext DebugContext, FDeferredLightData LightData)
+{
+	if (LightData.bRectLight)
+	{
+		Print(DebugContext, TEXT("Rct  "), FontValue);
+	}
+	else if (LightData.bSpotLight)
+	{
+		Print(DebugContext, TEXT("Spt  "), FontValue);
+	}
+	else if (!LightData.bRadialLight)
+	{
+		Print(DebugContext, TEXT("Dir  "), FontLightGreen);
+	}
+	else
+	{
+		Print(DebugContext, TEXT("Pnt  "), FontValue);
+	}
+}
+#endif
+
+void PrintLightSample(inout FDebugContext DebugContext, uint LightIndex, FDeferredLightData LightData, float4 SceneLighting)
+{
+#if DEBUG_MODE
+	if (DebugContext.bIsActive)
+	{
+		const int DebugLightSceneId = GetForwardLightData(LightIndex, /*EyeIndex*/ 0).DebugLightSceneId;
+		const float SampleWeight = Luminance(SceneLighting.xyz);
+		const FFontColor WeightFont = Select(SampleWeight > 0.0, FontWhite, FontGrey);
+
+		Newline(DebugContext);
+		PrintLightType(DebugContext, LightData);
+		Print(DebugContext, DebugLightSceneId, FontValue, 10, 1);
+		Print(DebugContext, LightIndex, FontValue, 10, 1);
+		Print(DebugContext, SampleWeight, WeightFont, 8, 3);
+	}
+#endif
+}
+
+LUMEN_HARDWARE_RAY_TRACING_ENTRY(LumenPTDirectLighting)
+{
+	uint2 ScreenCoord = DispatchThreadIndex.xy + (uint2)View.ViewRectMinAndSize.xy;
+
+	if (all(ScreenCoord >= View.ViewRectMinAndSize.xy) && all(ScreenCoord < View.ViewRectMinAndSize.xy + View.ViewRectMinAndSize.zw))
+	{
+		const float2 ScreenUV = (ScreenCoord + 0.5f) * View.BufferSizeAndInvSize.zw;
+		const FMegaLightsMaterial Material = LoadMaterial(ScreenUV, ScreenCoord);
+
+		FDebugContext DebugContext = InitDebugContext(ScreenCoord, float2(0.05, 0.4));
+
+		#if DEBUG_MODE
+		if (DebugContext.bIsActive)
+		{
+			Print(DebugContext, TEXT("DirectLighting"), FontTitle);
+			Newline(DebugContext);
+			Print(DebugContext, TEXT("ScreenCoord        : "));
+			Print(DebugContext, ScreenCoord.x, FontValue);
+			Print(DebugContext, ScreenCoord.y, FontValue);
+			Newline(DebugContext);
+		}
+		#endif
+
+		float4 SceneColorLighting = 0.0;
+
+		if (Material.DeviceZ != 0.0 && Material.IsValid())
+		{
+			float3 TranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(ScreenUV, Material.Depth);
+			float3 CameraVector = GetCameraVectorFromTranslatedWorldPosition(TranslatedWorldPosition);
+
+			const uint LinearScreenCoord = ScreenCoord.y * (uint)View.ViewRectMinAndSize.z + ScreenCoord.x;
+			FRandomSequence RandSequence = RandomSequenceCreate(uint3(ScreenCoord, LumenPTFrameIndex), 0, 1);
+
+			// Pick one light proportionally to its unshadowed contribution to this pixel
+			const uint GridIndex = ComputeLightGridCellIndex(ScreenCoord - (uint2)View.ViewRectMinAndSize.xy, Material.Depth, /*EyeIndex*/ 0);
+			const FCulledLightsGridHeader CulledLightsGridHeader = GetCulledLightsGridHeader(GridIndex);
+			const uint NumLightsInGridCell = min(CulledLightsGridHeader.NumLights, GetMaxLightsPerCell());
+			FLocalLightIterator LocalLightIterator = InitLocalLightIterator(NumLightsInGridCell, RandSequence.Get1D());
+
+			FLightSampler LightSampler = InitLightSampler(RandSequence.Get1D());
+
+			#if DEBUG_MODE
+			if (DebugContext.bIsActive)
+			{
+				Print(DebugContext, TEXT("GridIndex          : "));
+				Print(DebugContext, GridIndex, FontValue);
+				Newline(DebugContext);
+				Print(DebugContext, TEXT("NumLightsInGridCell: "));
+				Print(DebugContext, NumLightsInGridCell, FontValue);
+				Newline(DebugContext);
+				Print(DebugContext, TEXT("NumCandidateSamples: "));
+				Print(DebugContext, min(NumLightsInGridCell, MaxLocalLightCandidateSamples), FontValue);
+				Newline(DebugContext);
+				Print(DebugContext, TEXT("LightId | LocalLightId | Weight"), FontSilver);
+			}
+			#endif
+
+			// Local lights
+			while (LocalLightIterator.HasNext())
+			{
+				const uint LightIndex = GetCulledLightDataGrid(CulledLightsGridHeader.DataStartIndex + LocalLightIterator.GetIndex());
+				const FDeferredLightData LightData = GetRayTracedLightData(LightIndex, /*bApplyIndirectLightScale*/ false);
+
+				if (PassesLightGridEnergyCull(LightData, TranslatedWorldPosition, ForwardLightStruct.LightCullingMinSampleWeightEstimate))
+				{
+					const float4 SceneLighting = LumenPTGetSceneLighting(TranslatedWorldPosition, CameraVector, Material, LightData, LightIndex);
+					AddLightSample(LightSampler, LightIndex, LocalLightIterator.GetInvProbability(), SceneLighting, ForwardLightStruct.LightCullingMinSampleWeight);
+					PrintLightSample(DebugContext, LightIndex, LightData, SceneLighting);
+				}
+
+				LocalLightIterator.Next();
+			}
+
+			// Directional lights
+			for (uint DirectionalLightIndex = 0; DirectionalLightIndex < ForwardLightStruct.NumDirectionalLights; ++DirectionalLightIndex)
+			{
+				const uint LightIndex = ForwardLightStruct.DirectionalLightIndices[DirectionalLightIndex];
+				const FDeferredLightData LightData = GetRayTracedDirectionalLightData(LightIndex, /*bApplyIndirectLightScale*/ false);
+
+				const float4 SceneLighting = LumenPTGetSceneLighting(TranslatedWorldPosition, CameraVector, Material, LightData, LightIndex);
+				AddLightSample(LightSampler, LightIndex, /*InvCandidateProbability*/ 1.0, SceneLighting, ForwardLightStruct.LightCullingMinSampleWeight);
+				PrintLightSample(DebugContext, LightIndex, LightData, SceneLighting);
+			}
+
+			FLightCandidateSample CandidateSample = LightSampler.GetCandidateSample();
+
+			#if DEBUG_MODE
+			if (DebugContext.bIsActive)
+			{
+				Newline(DebugContext);
+				Newline(DebugContext);
+				Print(DebugContext, TEXT("SelectedLight      : "));
+				Print(DebugContext, CandidateSample.LightIndex, FontValue);
+				Newline(DebugContext);
+				Print(DebugContext, TEXT("WeightSum          : "));
+				Print(DebugContext, LightSampler.WeightSum, FontValue, 8, 3);
+				Newline(DebugContext);
+			}
+			#endif
+
+			if (CandidateSample.IsValid())
+			{
+				const FDeferredLightData LightData = GetRayTracedLightData(CandidateSample.LightIndex, /*bApplyIndirectLightScale*/ false);
+
+				float2 LightSampleUV = RandSequence.Get2D();
+
+				FShadowRay ShadowRay = SampleAreaLightDirection(
+					LightData,
+					TranslatedWorldPosition,
+					LightSampleUV);
+
+				FRayDesc Ray = (FRayDesc)0;
+				Ray.Origin = TranslatedWorldPosition;
+				Ray.Direction = ShadowRay.Direction;
+				Ray.TMin = 0.0;
+				Ray.TMax = max(ShadowRay.Distance - UnpackLightRayEndBias(GetForwardLightData(CandidateSample.LightIndex, /*EyeIndex*/ 0)), 0.0);
+
+				bool bRayHit = false;
+				float RayHitT = Ray.TMax;
+
+				// Trace an optional screen space ray in order to fix potential mismatches between GBuffer and BVH
+				if (LightData.bCastShadows && LumenPTScreenTraces != 0)
+				{
+					bool bHit;
+					bool bUncertain;
+					float3 HitUVz;
+					float3 LastVisibleHitUVz;
+					float HitTileZ;
+					float ScreenTraceTMax = min(ScreenTraceMaxTraceDistance, Ray.TMax);
+
+					TraceScreen(
+						Ray.Origin,
+						Ray.Direction,
+						ScreenTraceTMax,
+						HZBUvFactorAndInvFactor,
+						ScreenTraceMaxIterations,
+						ScreenTraceRelativeDepthThickness,
+						/*NumThicknessStepsToDetermineCertainty*/ 0.0,
+						/*MinimumTracingThreadOccupancy*/ 0,
+						bHit,
+						bUncertain,
+						HitUVz,
+						LastVisibleHitUVz,
+						HitTileZ);
+
+					float ScreenRayT = sqrt(ComputeRayHitSqrDistance(Ray.Origin, HitUVz));
+
+					bRayHit = bHit && !bUncertain;
+					RayHitT = ScreenRayT;
+
+					#if DEBUG_MODE
+					if (DebugContext.bIsActive && DebugMode == DEBUG_MODE_DIRECT_LIGHTING)
+					{
+						float4 RayColor = float4(1, 0.5, 0.5, 1);
+						float3 RayEnd = Ray.Origin + Ray.Direction * ScreenRayT;
+						AddLineTWS(DebugContext, Ray.Origin, RayEnd, RayColor);
+						AddCrossTWS(DebugContext, RayEnd, 5.0, bRayHit ? float4(1, 1, 0.5, 1) : RayColor);
+					}
+					#endif
+
+					// Advance world space ray based on trace distance
+					float MaxPullback = max(ScreenRayT - ScreenTracePullbackTMin, 0.0);
+					Ray.TMin = clamp(ScreenRayT - min(ScreenTracePullbackBias, MaxPullback), Ray.TMin, Ray.TMax);
+				}
+
+				ApplyRayBias(Ray, Material.WorldNormal, GBufferRayBias);
+
+				if (LightData.bCastShadows && !bRayHit)
+				{
+					FRayCone RayCone = (FRayCone)0;
+
+					FRayTracedLightingContext RayContext = CreateRayTracedLightingContext(
+						RayCone,
+						ScreenCoord,
+						LinearScreenCoord,
+						RAY_FLAG_NONE,
+						LUMEN_PT_MAX_TRAVERSAL_ITERATIONS,
+						/*bMeshSectionVisibilityTest*/ true);
+
+					RayContext.bAcceptFirstHitAndEndSearch = true;
+					RayContext.InstanceMask = RAY_TRACING_MASK_OPAQUE_SHADOW;
+					RayContext.bIsShadowRay = true;
+					RayContext.bForceOpaque = true;
+
+					RayContext.HitGroupData = HitGroupData;
+					RayContext.RayTracingSceneMetadata = RayTracingSceneMetadata;
+					RayContext.RWInstanceHitCountBuffer = RWInstanceHitCountBuffer;
+
+					FHitObjectRayResult TraceResult = TraceHitObject(TLAS, Ray, RayContext);
+					bRayHit = TraceResult.bHit;
+					RayHitT = TraceResult.HitT;
+				}
+
+				#if DEBUG_MODE
+				if (DebugContext.bIsActive && DebugMode == DEBUG_MODE_DIRECT_LIGHTING)
+				{
+					const float3 RayStart = Ray.Origin + Ray.Direction * Ray.TMin;
+					const float3 RayEnd = Ray.Origin + Ray.Direction * (bRayHit ? RayHitT : Ray.TMax);
+					const float4 RayColor = bRayHit ? float4(1, 0, 0, 1) : float4(0, 1, 0, 1);
+
+					AddLineTWS(DebugContext, RayStart, RayEnd, RayColor);
+					AddCrossTWS(DebugContext, RayEnd, 2.0, RayColor);
+				}
+				#endif
+
+				if (!bRayHit)
+				{
+					const float SampleScale = LightSampler.WeightSum / CandidateSample.Weight;
+					SceneColorLighting = CandidateSample.Lighting * SampleScale;
+				}
+			}
+		}
+
+		float MaxLightingComponent = max3(SceneColorLighting.x, SceneColorLighting.y, SceneColorLighting.z);
+		if (MaxLightingComponent > MaxRayIntensity)
+		{
+			SceneColorLighting *= MaxRayIntensity / MaxLightingComponent;
+		}
+
+		#if DEBUG_MODE
+		if (DebugContext.bIsActive)
+		{
+			Print(DebugContext, TEXT("Lighting           : "));
+			Print(DebugContext, SceneColorLighting, FontValue, 8, 3);
+			Newline(DebugContext);
+		}
+		AddTextBackground(DebugContext, FontBackground);
+		#endif
+
+		RWSceneColor[ScreenCoord] = RWSceneColor[ScreenCoord] + SceneColorLighting;
+	}
+}

@@ -1,0 +1,17 @@
+﻿// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Delegates/Delegate.h"
+
+class UUserDefinedStruct;
+
+namespace UE::StructUtils::Delegates
+{
+#if WITH_EDITOR
+	/** Called after the FInstancedStructs has been reinstantiated. E.g. safe to update UI. */
+	DECLARE_MULTICAST_DELEGATE_OneParam(FOnUserDefinedStructReinstanced, const UUserDefinedStruct& /*UserDefinedStruct*/);
+	extern STRUCTUTILSEDITOR_API FOnUserDefinedStructReinstanced OnUserDefinedStructReinstanced;
+#endif
+} // UE::StructUtils::Delegates

@@ -1,0 +1,66 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "../RayTracing/RayTracingLightSampling.ush"
+
+struct FLightSampleTrace
+{
+	float3 Direction;
+	float Distance;
+};
+
+/**
+ * Compute shadow ray direction and distance for a given light sample.
+ */
+FLightSampleTrace GetLightSampleTrace(float3 TranslatedWorldPosition, uint LocalLightIndex, float2 LightSampleUV)
+{
+	FLightSampleTrace LightSampleTrace;
+	LightSampleTrace.Direction = 0.0f;
+	LightSampleTrace.Distance = 0.0f;
+
+	if (LocalLightIndex != MAX_LOCAL_LIGHT_INDEX)
+	{
+		const FForwardLightData ForwardLightData = GetForwardLightData(LocalLightIndex, 0);
+		const FDeferredLightData LightData = ConvertToDeferredLight(ForwardLightData);
+
+		FShadowRay ShadowRay = SampleAreaLightDirection(LightData, TranslatedWorldPosition, LightSampleUV);
+		LightSampleTrace.Direction = ShadowRay.Direction;
+		LightSampleTrace.Distance = ShadowRay.Distance;
+	}
+
+	return LightSampleTrace;
+}
+
+uint PackTraceTexel(uint2 SampleCoord)
+{
+	uint PackedTraceTexel = SampleCoord.y & 0xFFFF;
+	PackedTraceTexel |= (SampleCoord.x & 0xFFFF) << 16;
+	return PackedTraceTexel;
+}
+
+uint2 UnpackTraceTexel(uint PackedTraceTexel)
+{
+	uint2 SampleCoord;
+	SampleCoord.x = PackedTraceTexel >> 16;
+	SampleCoord.y = PackedTraceTexel & 0xFFFF;
+	return SampleCoord;
+}
+
+uint PackTraceVoxel(uint3 SampleCoord)
+{
+	uint PackedTraceVoxel = SampleCoord.z & 0x3FF;
+	PackedTraceVoxel |= (SampleCoord.y & 0x3FF) << 10;
+	PackedTraceVoxel |= (SampleCoord.x & 0x3FF) << 20;
+	return PackedTraceVoxel;
+}
+
+uint3 UnpackTraceVoxel(uint PackedTraceVoxel)
+{
+	uint3 SampleCoord;
+	SampleCoord.x = (PackedTraceVoxel >> 20) & 0x3FF;
+	SampleCoord.y = (PackedTraceVoxel >> 10) & 0x3FF;
+	SampleCoord.z = PackedTraceVoxel & 0x3FF;
+	return SampleCoord;
+}

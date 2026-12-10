@@ -1,0 +1,95 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/GammaCorrectionCommon.ush"
+
+// Generates a dest mip by rendering into it as a render target, reading the source mip from the full texture SRV via an explicit LOD. Used instead of a compute shader
+// that image-stores each mip via a UAV, because binding an individual non-zero mip level as a UAV image is unreliable on OpenGL ES 3.1 (Adreno) and leaves the coarse mips unwritten.
+
+#define PCG_DOWNSAMPLE_MODE_AVERAGE		0
+#define PCG_DOWNSAMPLE_MODE_MIN			1
+#define PCG_DOWNSAMPLE_MODE_MAX			2
+#define PCG_DOWNSAMPLE_MODE_SUM			3
+
+SamplerState MipSampler;
+uint2 MipOutSize;
+float2 TexelSize;
+uint SrcMip;
+uint SrcSliceIndex;
+
+#if PCG_DOWNSAMPLE_SRGB
+#define PCG_DATA_TYPE half4
+#else
+#define PCG_DATA_TYPE float4
+#endif
+
+#if PCG_DOWNSAMPLE_TEXTUREARRAY
+Texture2DArray MipArrayInSRV;
+#define PCG_TEXTURE_SAMPLE(TexCoord) MipArrayInSRV.SampleLevel(MipSampler, float3(TexCoord, SrcSliceIndex), SrcMip)
+#define PCG_TEXTURE_LOAD(Coords) MipArrayInSRV.Load(int4(Coords, SrcSliceIndex, SrcMip))
+#else
+Texture2D MipInSRV;
+#define PCG_TEXTURE_SAMPLE(TexCoord) MipInSRV.SampleLevel(MipSampler, TexCoord, SrcMip)
+#define PCG_TEXTURE_LOAD(Coords) MipInSRV.Load(int3(Coords, SrcMip))
+#endif
+
+void TextureDownsamplePS(float4 SvPosition : SV_POSITION, out PCG_DATA_TYPE OutTarget : SV_Target0)
+{
+	const uint2 DstCoord = (uint2)SvPosition.xy;
+
+#if PCG_DOWNSAMPLE_MODE == PCG_DOWNSAMPLE_MODE_AVERAGE
+
+	const float2 UV = TexelSize * (DstCoord + 0.5f);
+	PCG_DATA_TYPE OutColor = PCG_TEXTURE_SAMPLE(UV);
+#if PCG_DOWNSAMPLE_SRGB
+	// Sample operation already did sRGB->linear conversion, so just need to convert back.
+	OutColor = PCG_DATA_TYPE(LinearToSrgb(OutColor.xyz), OutColor.w);
+#endif
+
+#else // PCG_DOWNSAMPLE_MODE == PCG_DOWNSAMPLE_MODE_AVERAGE
+
+	PCG_DATA_TYPE InColor00 = PCG_TEXTURE_LOAD(DstCoord * 2);
+	PCG_DATA_TYPE InColor01 = PCG_TEXTURE_LOAD(DstCoord * 2 + uint2(0, 1));
+	PCG_DATA_TYPE InColor10 = PCG_TEXTURE_LOAD(DstCoord * 2 + uint2(1, 0));
+	PCG_DATA_TYPE InColor11 = PCG_TEXTURE_LOAD(DstCoord * 2 + uint2(1, 1));
+
+#if PCG_DOWNSAMPLE_MODE == PCG_DOWNSAMPLE_MODE_MIN
+
+	// Min is color space agnostic - load and store in whatever color space is in use.
+	const PCG_DATA_TYPE OutColor = min(min(InColor00, InColor01), min(InColor10, InColor11));
+
+#elif PCG_DOWNSAMPLE_MODE == PCG_DOWNSAMPLE_MODE_MAX
+
+	// Max is color space agnostic - load and store in whatever color space is in use.
+	const PCG_DATA_TYPE OutColor = max(max(InColor00, InColor01), max(InColor10, InColor11));
+
+#elif PCG_DOWNSAMPLE_MODE == PCG_DOWNSAMPLE_MODE_SUM
+
+#if PCG_DOWNSAMPLE_SRGB
+	// Convert to linear space before doing math, then convert result back.
+	InColor00.xyz = sRGBToLinear(InColor00.xyz);
+	InColor01.xyz = sRGBToLinear(InColor01.xyz);
+	InColor10.xyz = sRGBToLinear(InColor10.xyz);
+	InColor11.xyz = sRGBToLinear(InColor11.xyz);
+	const PCG_DATA_TYPE OutColor = PCG_DATA_TYPE(LinearToSrgb(InColor00.xyz + InColor01.xyz + InColor10.xyz + InColor11.xyz), InColor00.w + InColor01.w + InColor10.w + InColor11.w);
+#else // PCG_DOWNSAMPLE_SRGB
+	const PCG_DATA_TYPE OutColor = InColor00 + InColor01 + InColor10 + InColor11;
+#endif // PCG_DOWNSAMPLE_SRGB
+
+#endif // PCG_DOWNSAMPLE_MODE == PCG_DOWNSAMPLE_MODE_SUM
+
+#endif // PCG_DOWNSAMPLE_MODE == PCG_DOWNSAMPLE_MODE_AVERAGE
+
+	OutTarget = OutColor;
+}
+
+#undef PCG_DOWNSAMPLE_MODE_AVERAGE
+#undef PCG_DOWNSAMPLE_MODE_MIN
+#undef PCG_DOWNSAMPLE_MODE_MAX
+#undef PCG_DOWNSAMPLE_MODE_SUM
+#undef PCG_DATA_TYPE
+#undef PCG_TEXTURE_SAMPLE
+#undef PCG_TEXTURE_LOAD

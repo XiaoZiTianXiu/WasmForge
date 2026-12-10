@@ -1,0 +1,68 @@
+{
+    "FileVersion": 3,
+    "FriendlyName": "Unreal Canvas Graph",
+    "Description": "Native Slate editor for Unreal Canvas canvases. UnrealCanvasClient owns the canvas document model and the server client; UnrealCanvasAssetCache turns result blobs into imported uassets, once per (content hash, recipe); UnrealCanvasViewers registers capability-keyed preview widgets; UnrealCanvasGraphEditor is the EdGraph-based canvas editor. The server remains the owner of execution and storage, and canvas documents stay byte-compatible with the web UI.",
+    "Category": "Epic Internal",
+    "CreatedBy": "Epic Games, Inc.",
+    "CanContainContent": true,
+    "IsExperimentalVersion": true,
+    "NoRedist": true,
+    "Hidden": true,
+    "Modules": [
+        {
+            "Name": "UnrealCanvasClient",
+            "Type": "Runtime",
+            "LoadingPhase": "PreDefault"
+        },
+        {
+            "Name": "UnrealCanvasAssetCache",
+            "Type": "Editor",
+            "LoadingPhase": "Default"
+        },
+        {
+            "Name": "UnrealCanvasRender",
+            "Type": "Editor",
+            "LoadingPhase": "Default"
+        },
+        {
+            "Name": "UnrealCanvasViewers",
+            "Type": "Editor",
+            "LoadingPhase": "Default"
+        },
+        {
+            "Name": "UnrealCanvasGraphEditor",
+            "Type": "Editor",
+            "LoadingPhase": "Default"
+        }
+    ],
+    "Plugins": [
+        {
+            "Name": "ImageWidgets",
+            "Enabled": true
+        },
+        {
+            "Name": "WebMMedia",
+            "Enabled": true
+        },
+        {
+            "Name": "TmvMedia",
+            "Enabled": true
+        },
+        {
+            "Name": "Interchange",
+            "Enabled": true
+        },
+        {
+            "Name": "DataValidation",
+            "Enabled": true
+        },
+        {
+            "Name": "GaussianSplat",
+            "Enabled": true
+        },
+        {
+            "Name": "MovieRenderPipeline",
+            "Enabled": true
+        }
+    ]
+}

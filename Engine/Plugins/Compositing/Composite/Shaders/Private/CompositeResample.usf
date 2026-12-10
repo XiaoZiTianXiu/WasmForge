@@ -1,0 +1,230 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Engine/Public/Platform.ush"
+
+#include "/Plugin/CompositeCore/Public/CompositeColorEncoding.ush"
+
+// Single-axis resample. The pass runs this shader once per axis (see FCompositePassResampleProxy::Add):
+// every filter below is separable, so two 1D passes are mathematically identical to one 2D kernel but
+// cost O(n) taps per pixel instead of O(n^2) -- the difference between ~18 and ~324 taps for Lanczos3
+// at a 3x reduction.
+//
+// RESAMPLE_FILTER values must match ECompositeResamplingFilter in CompositePassResample.h, which pins the
+// contract with static_asserts.
+#define RESAMPLE_FILTER_POINT              0
+#define RESAMPLE_FILTER_BOX                1
+#define RESAMPLE_FILTER_BILINEAR           2
+#define RESAMPLE_FILTER_BICUBIC_CATMULLROM 3
+#define RESAMPLE_FILTER_BICUBIC_BSPLINE    4
+#define RESAMPLE_FILTER_LANCZOS3           5
+
+Texture2D Input_Texture;
+SamplerState Input_Sampler;
+FScreenTransform SvPositionToInputTextureUV;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+float2 Dir;         // Filter axis: (1,0) horizontal or (0,1) vertical.
+float FilterScale;  // Source texels per destination texel along Dir. > 1 when minifying.
+uint bInvertedAlpha;
+uint bLastPass;
+
+// Decode on the first step and encode on the last; signed float intermediates remain linear.
+float2 DisplayGamma;
+uint ReadEncoding;
+uint WriteEncoding;
+// Set when decoded input is written linear into an FP16 intermediate.
+uint bClampToHalf;
+
+// C++ stages reductions at no more than 8x per axis, so even Lanczos3 fits this budget.
+#define MAX_RESAMPLE_TAPS 64
+
+/**
+ * Samples the input, normalizing encoding and inverted alpha (e.g. UE scene color) for filtering.
+ */
+float4 SampleInputTexture(float2 UV)
+{
+	// The input is often a sub-rect of a larger pooled texture and the sampler clamps to the whole
+	// texture, so without this the edge taps pull neighbouring texels in as a 1px rim.
+	float2 ClampedUV = clamp(UV, Input_UVViewportBilinearMin, Input_UVViewportBilinearMax);
+
+	float4 Color = Input_Texture.SampleLevel(Input_Sampler, ClampedUV, 0.0);
+
+	// Decode each tap before filtering so encoded values are averaged in linear light.
+	Color.rgb = CompositeDecode(Color.rgb, ReadEncoding, DisplayGamma.x);
+	Color.a = CompositeInvertAlpha(Color.a, bInvertedAlpha);
+
+	return Color;
+}
+
+#if RESAMPLE_FILTER != RESAMPLE_FILTER_POINT
+
+// Kernel half-width in filter space, per permutation.
+#if RESAMPLE_FILTER == RESAMPLE_FILTER_BOX
+	#define FILTER_RADIUS 0.5f
+#elif RESAMPLE_FILTER == RESAMPLE_FILTER_BILINEAR
+	#define FILTER_RADIUS 1.0f
+#elif RESAMPLE_FILTER == RESAMPLE_FILTER_BICUBIC_CATMULLROM || RESAMPLE_FILTER == RESAMPLE_FILTER_BICUBIC_BSPLINE
+	#define FILTER_RADIUS 2.0f
+#elif RESAMPLE_FILTER == RESAMPLE_FILTER_LANCZOS3
+	#define FILTER_RADIUS 3.0f
+#endif
+
+#if RESAMPLE_FILTER == RESAMPLE_FILTER_BOX
+
+// Exact overlap of a unit-width source texel with the destination footprint, in source texels.
+float BoxWeight(float Offset, float HalfWidth)
+{
+	return max(0.0, min(Offset + 0.5, HalfWidth) - max(Offset - 0.5, -HalfWidth));
+}
+
+#elif RESAMPLE_FILTER == RESAMPLE_FILTER_BILINEAR
+
+/** Triangle (tent). At unit scale this reproduces hardware bilinear exactly; widened, it area-averages. */
+float FilterWeight(float X)
+{
+	return saturate(1.0 - abs(X));
+}
+
+#elif RESAMPLE_FILTER == RESAMPLE_FILTER_BICUBIC_CATMULLROM || RESAMPLE_FILTER == RESAMPLE_FILTER_BICUBIC_BSPLINE
+
+// Mitchell-Netravali cubic. Catmull-Rom (B=0, C=0.5) is interpolating and sharp; B-Spline (B=1, C=0)
+// is approximating and soft. Both are separable and supported on |x| < 2.
+float FilterWeight(float X)
+{
+#if RESAMPLE_FILTER == RESAMPLE_FILTER_BICUBIC_CATMULLROM
+	const float B = 0.0;
+	const float C = 0.5;
+#else
+	const float B = 1.0;
+	const float C = 0.0;
+#endif
+
+	float T = abs(X);
+	float T2 = T * T;
+	float T3 = T2 * T;
+
+	float Inner = ((12.0 - 9.0 * B - 6.0 * C) * T3 + (-18.0 + 12.0 * B + 6.0 * C) * T2 + (6.0 - 2.0 * B)) / 6.0;
+	float Outer = ((-B - 6.0 * C) * T3 + (6.0 * B + 30.0 * C) * T2 + (-12.0 * B - 48.0 * C) * T + (8.0 * B + 24.0 * C)) / 6.0;
+
+	return T < 1.0 ? Inner : (T < 2.0 ? Outer : 0.0);
+}
+
+#elif RESAMPLE_FILTER == RESAMPLE_FILTER_LANCZOS3
+
+float Sinc(float X)
+{
+	float PiX = PI * X;
+	return abs(X) < 1e-5 ? 1.0 : sin(PiX) / PiX;
+}
+
+/** Windowed sinc, a = 3. The sharpest of the filters here, and the one that rings most. */
+float FilterWeight(float X)
+{
+	return abs(X) < 3.0 ? Sinc(X) * Sinc(X / 3.0) : 0.0;
+}
+
+#endif
+
+/** Weighted sum of every source texel under the kernel, along the filter axis. */
+float4 ResampleMultiTap(float2 UV)
+{
+	// When minifying, widen the kernel by the reduction ratio so it averages the whole source
+	// footprint rather than point-sampling it -- this is what stops the result aliasing. When
+	// magnifying the kernel stays at its natural width and acts as a reconstruction filter.
+	float Scale = max(FilterScale, 1.0);
+
+	// Box includes partially overlapping texels, whose centers can be half a texel outside the
+	// footprint. Unlike reconstruction kernels, its footprint also shrinks when magnifying.
+#if RESAMPLE_FILTER == RESAMPLE_FILTER_BOX
+	float Support = min(0.5 * FilterScale + 0.5, (MAX_RESAMPLE_TAPS - 1) * 0.5);
+#else
+	float Support = min(FILTER_RADIUS * Scale, (MAX_RESAMPLE_TAPS - 1) * 0.5);
+#endif
+
+	// Texel size and continuous source-texel coordinate along the filter axis. Subtracting 0.5 puts
+	// texel centers on integers, so taps can be enumerated by whole steps.
+	float TexelSize = dot(Input_ExtentInverse, Dir);
+	float SrcPos = dot(UV * Input_Extent, Dir) - 0.5;
+
+	// Exact ceil/floor bounds avoid asymmetric truncation and subpixel shifts at fractional ratios.
+	float Start = ceil(SrcPos - Support);
+	int NumTaps = clamp((int)(floor(SrcPos + Support) - Start) + 1, 1, MAX_RESAMPLE_TAPS);
+
+	float4 Accum = (float4)0;
+	float TotalWeight = 0.0;
+
+	LOOP
+	for (int Index = 0; Index < NumTaps; ++Index)
+	{
+		float Offset = Start + Index - SrcPos;          // Distance to the tap, in source texels.
+#if RESAMPLE_FILTER == RESAMPLE_FILTER_BOX
+		float Weight = BoxWeight(Offset, 0.5 * FilterScale);
+#else
+		float Weight = FilterWeight(Offset / Scale);    // Filter space: undo the minification widening.
+#endif
+
+		Accum += SampleInputTexture(UV + Dir * (Offset * TexelSize)) * Weight;
+		TotalWeight += Weight;
+	}
+
+	// Preserve signed intermediate values: clipping between axes breaks separability and biases
+	// negative-lobe kernels. MainPS bounds only the final output.
+	return Accum / max(TotalWeight, 1e-6);
+}
+
+#endif // RESAMPLE_FILTER != RESAMPLE_FILTER_POINT
+
+void MainPS(
+	float4 SvPosition : SV_POSITION,
+	out float4 OutColor : SV_Target0
+	)
+{
+	float2 InputUV = ApplyScreenTransform(SvPosition.xy, SvPositionToInputTextureUV);
+
+#if RESAMPLE_FILTER == RESAMPLE_FILTER_POINT
+
+	// Nearest neighbour: a single unfiltered tap, at any ratio. Aliasing when minifying is the point.
+	OutColor = SampleInputTexture(InputUV);
+
+#elif RESAMPLE_FILTER == RESAMPLE_FILTER_BILINEAR
+
+	// Hardware bilinear is valid only for magnification without decoding.
+	// Otherwise, average decoded texels over the widened source footprint.
+	BRANCH
+	if (FilterScale <= 1.0 && ReadEncoding == ESourceEncoding_None)
+	{
+		OutColor = SampleInputTexture(InputUV);
+	}
+	else
+	{
+		OutColor = ResampleMultiTap(InputUV);
+	}
+
+#else
+
+	OutColor = ResampleMultiTap(InputUV);
+
+#endif
+
+	if (bLastPass)
+	{
+		// Preserve foreground color when negative-lobe filters overshoot opacity.
+		// Nonpositive alpha can still carry additive radiance after filtering.
+		if (OutColor.a > 1.0)
+		{
+			OutColor.rgb /= OutColor.a;
+		}
+		OutColor.rgb = max(OutColor.rgb, 0.0);
+		OutColor.a = saturate(OutColor.a);
+	}
+
+	if (bClampToHalf != 0)
+	{
+		OutColor.rgb = CompositeClampToHalf(OutColor.rgb);
+	}
+
+	OutColor.a = CompositeInvertAlpha(OutColor.a, bInvertedAlpha);
+	OutColor.rgb = CompositeEncode(OutColor.rgb, WriteEncoding, DisplayGamma.y);
+}
+

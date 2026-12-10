@@ -1,0 +1,23 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	ParticleSimulationCommon.usf: Particle Simulation shared functions and defines.
+=============================================================================*/
+
+#pragma once
+
+#include "/Engine/Private/MortonCode.ush"
+
+float2 GetTilePageOffset(float ZTileIndex, float2 PageScale, bool bResize = true)
+{
+	float2 UV  = 0.0f;
+
+	if(bResize)
+	{
+		uint2 PageOffset = MortonDecode(ZTileIndex);
+		UV = PageOffset * PageScale;
+	}
+
+	return UV;
+}

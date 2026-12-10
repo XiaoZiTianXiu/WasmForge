@@ -1,0 +1,33 @@
+{
+	"FileVersion": 3,
+	"FriendlyName": "Modular Test Runner UI Tests",
+	"Description": "Companion plugin that tests the Modular Tests Runner editor UI.",
+	"Category": "Testing",
+	"IsExperimentalVersion": true,
+	"CanContainContent": false,
+	"EnabledByDefault": false,
+	"ExplicitlyLoaded": true,
+	"TestPlugin": true,
+	"Modules": [
+		{
+			"Name": "ModularTestRunnerUITests",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"TargetConfigurationDenyList": [ "Shipping" ]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ModularTestRunnerEditor",
+			"Enabled": true
+		},
+		{
+			"Name": "ModularTestFramework",
+			"Enabled": true
+		},
+		{
+			"Name": "ModularTestResolver",
+			"Enabled": true
+		}
+	]
+}

@@ -1,0 +1,31 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Core/CameraNode.h"
+
+#include "LensCalibrationCameraNode.generated.h"
+
+class ULensFile;
+
+/**
+ * A camera node that specifies a lens definition.
+ */
+UCLASS(MinimalAPI, meta=(CameraNodeCategories="Common,Lens"))
+class ULensCalibrationCameraNode : public UCameraNode
+{
+	GENERATED_BODY()
+
+protected:
+
+	// UCameraNode interface.
+	virtual FCameraNodeEvaluatorPtr OnBuildEvaluator(FCameraNodeEvaluatorBuilder& Builder) const override;
+
+public:
+
+	/** The lens definition to use. */
+	UPROPERTY(EditAnywhere, Category="Lens Calibration")
+	TObjectPtr<ULensFile> LensFile;
+};
+

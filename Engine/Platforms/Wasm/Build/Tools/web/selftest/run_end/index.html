@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>run_page end-of-run self-test page</title></head>
+<body><p>run_end_selftest.py's fake page (no engine): ?plan=&lt;s&gt;:&lt;action&gt;[,&lt;action&gt;...];... in seconds after this
+script starts. Actions: ready (UE_RUN READY), done&lt;code&gt; (UE_RUN DONE &lt;code&gt;), busy&lt;s&gt; (the main thread
+busy that long), hang (busy for good), wdone&lt;code&gt;@&lt;s&gt; (a worker prints UE_RUN DONE &lt;code&gt; &lt;s&gt; seconds later), ping (GET /__ping?case=&lt;the page's ?case=&gt;, so the test sees the page got there). The actions of one item
+run in one task, so no frame or message pump falls between them.</p>
+<script>
+(() => {
+  const t0 = performance.now();
+  const spin = (ms) => { const end = performance.now() + ms; while (performance.now() < end) {} };
+  const run = (action) => {
+    if (action === 'ready') console.log('LogRun: Display: UE_RUN READY ' + Math.round(performance.now()));
+    else if (action.startsWith('done')) console.log('LogRun: Display: UE_RUN DONE ' + Number(action.slice(4)));
+    else if (action.startsWith('busy')) spin(Number(action.slice(4)) * 1000);
+    else if (action === 'hang') { for (;;) {} }
+    else if (action.startsWith('wdone')) {
+      // UE_RUN DONE from a worker after <s> seconds (wdone<code>@<s>): it reaches the console while the main thread is busy,
+      // as a game thread's line does
+      const [code, after] = action.slice(5).split('@');
+      const src = `setTimeout(() => console.log('LogRun: Display: UE_RUN DONE ${Number(code)}'), ${Number(after) * 1000});`;
+      new Worker(URL.createObjectURL(new Blob([src], {type: 'text/javascript'})));
+    }
+    else if (action === 'ping') { const x = new XMLHttpRequest(); x.open('GET', '/__ping?case=' + encodeURIComponent(new URLSearchParams(location.search).get('case') || ''), false); try { x.send(); } catch (e) {} }
+  };
+  const plan = new URLSearchParams(location.search).get('plan') || '';
+  for (const item of plan.split(';').filter(Boolean)) {
+    const [when, actions] = item.split(':');
+    setTimeout(() => actions.split(',').forEach(run), Math.max(0, Number(when) * 1000 - (performance.now() - t0)));
+  }
+})();
+</script></body></html>

@@ -1,0 +1,99 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#define REGION_TEST_OPERATION_COLLECT_IN_REGION 0
+#define REGION_TEST_OPERATION_PICK 1
+
+#ifndef REGION_TEST_OPERATION
+#define REGION_TEST_OPERATION REGION_TEST_OPERATION_COLLECT_IN_REGION
+#endif
+
+int2 Region_Min;
+int2 Region_Size;
+uint Region_bUseMask;
+Texture2D<uint> Region_Mask;
+
+bool IsRegionCovered(int2 InPixel)
+{
+	if (any(InPixel < Region_Min) || any(InPixel >= Region_Min + Region_Size))
+	{
+		return false;
+	}
+
+	return Region_bUseMask == 0u || Region_Mask.Load(int3(InPixel - Region_Min, 0)) != 0u;
+}
+
+#if REGION_TEST_OPERATION == REGION_TEST_OPERATION_PICK
+
+#include "DynamicMeshSelectableCursorDistance.ush"
+#include "DynamicMeshSelectablePickStage.ush"
+
+static const uint PickStageFindMinDistance = PICK_STAGE_FIND_MIN_DISTANCE;
+static const uint PickStageFindNearestSelectable = PICK_STAGE_FIND_NEAREST_SELECTABLE;
+
+float2 Pick_CursorPosition;
+float Pick_TolerancePixels;
+uint Pick_CycleStartSelectableIndex;
+uint Pick_Stage;
+uint Pick_bPreferMask;
+StructuredBuffer<uint> Pick_PreferredSelectableMask;
+RWStructuredBuffer<uint> Pick_InOutNearestSelectable;
+
+void MarkSelectableHitAtDistance(uint InSelectableIndex, float InDistancePixels)
+{
+	if (InDistancePixels > Pick_TolerancePixels)
+	{
+		return;
+	}
+
+	const uint DistanceBits = asuint(InDistancePixels);
+	if (Pick_Stage == PickStageFindMinDistance)
+	{
+		InterlockedMin(Pick_InOutNearestSelectable[PickStageMinDistanceWord], DistanceBits);
+		return;
+	}
+
+	if (DistanceBits == Pick_InOutNearestSelectable[PickStageMinDistanceWord])
+	{
+		const bool bWrapped =
+			Pick_CycleStartSelectableIndex != NoPickCycleStartSelectableIndex && InSelectableIndex <= Pick_CycleStartSelectableIndex;
+		const bool bNotPreferred = Pick_bPreferMask != 0u
+			&& (Pick_PreferredSelectableMask[InSelectableIndex >> 5u] & (1u << (InSelectableIndex & 31u))) == 0u;
+		InterlockedMin(
+			Pick_InOutNearestSelectable[PickStageNearestSelectableWord],
+			(bWrapped ? PickStageWrappedFlag : 0u) | (bNotPreferred ? PickStageNotPreferredFlag : 0u) | InSelectableIndex);
+	}
+}
+
+void MarkSelectableHitAtPosition(uint InSelectableIndex, float2 InPixelPosition)
+{
+	MarkSelectableHitAtDistance(InSelectableIndex, length(InPixelPosition - Pick_CursorPosition));
+}
+
+void MarkSelectableHitAtPixel(uint InSelectableIndex, int2 InPixel)
+{
+	MarkSelectableHitAtDistance(InSelectableIndex, GetCursorToPixelDistance(Pick_CursorPosition, InPixel));
+}
+
+#else
+
+RWStructuredBuffer<uint> OutSelectableInRegionMask;
+
+void MarkSelectableInRegion(uint InSelectableIndex)
+{
+	InterlockedOr(OutSelectableInRegionMask[InSelectableIndex >> 5u], 1u << (InSelectableIndex & 31u));
+}
+
+void MarkSelectableHitAtPosition(uint InSelectableIndex, float2 InPixelPosition)
+{
+	MarkSelectableInRegion(InSelectableIndex);
+}
+
+void MarkSelectableHitAtPixel(uint InSelectableIndex, int2 InPixel)
+{
+	MarkSelectableInRegion(InSelectableIndex);
+}
+
+#endif

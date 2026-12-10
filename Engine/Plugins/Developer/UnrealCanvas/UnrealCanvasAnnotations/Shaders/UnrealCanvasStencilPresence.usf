@@ -1,0 +1,40 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/UnrealCanvasAnnotationsCapture/UnrealCanvasCommon.ush"
+
+Texture2D<uint2> InputStencil;
+Texture2D<float> CustomDepth;
+Texture2D<float> SceneDepth;
+RWBuffer<uint>   Present;
+
+uint Width;
+uint Height;
+uint OffsetX;
+uint OffsetY;
+
+[numthreads(8, 8, 1)]
+void PresenceCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    if (DispatchThreadId.x >= Width || DispatchThreadId.y >= Height)
+    {
+        return;
+    }
+
+    const uint2 Src = uint2(DispatchThreadId.x + OffsetX, DispatchThreadId.y + OffsetY);
+    const uint  StencilVal = InputStencil.Load(int3(Src, 0)) STENCIL_COMPONENT_SWIZZLE;
+    if (StencilVal == 0u || StencilVal > 255u)
+    {
+        return;
+    }
+
+    const float CustomZ = CustomDepth.Load(int3(Src, 0));
+    const float SceneZ  = SceneDepth.Load(int3(Src, 0));
+    if (UnrealCanvasStencilOccluded(CustomZ, SceneZ))
+    {
+        return;
+    }
+
+    Present[StencilVal] = 1u;
+}

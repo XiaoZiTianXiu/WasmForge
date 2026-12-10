@@ -1,0 +1,104 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "/Engine/Shared/RayTracingDefinitions.h"
+
+#if PLATFORM_SUPPORTS_INLINE_RAY_TRACING_TRIANGLE_ATTRIBUTES
+
+/**
+ * Compute the world space geometry normal for trace inline hits without a CHS
+ */
+float3 GetGeometryNormalFromInlineRayTracingTriangleAttributes(
+	StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata,
+	uint GPUSceneInstanceIndex,
+	uint InstanceContributionToHitGroupIndex,
+	uint GeometryIndex,
+	uint PrimitiveIndex,
+	uint ClusterID,
+	float3x3 WorldToObject)
+{
+	float3 LocalEdges[2];
+
+#if NANITE_RAY_TRACING
+	const FInstanceSceneData InstanceData = GetInstanceSceneData(GPUSceneInstanceIndex);
+	const FPrimitiveSceneData PrimitiveData = GetPrimitiveData(InstanceData.PrimitiveId);
+
+#if PLATFORM_SUPPORTS_RAYTRACING_CLUSTER_OPS
+	if (UsingCLAS && PrimitiveData.NaniteResourceID != uint(-1))
+	{
+		const uint AssemblyTransformIndex = NANITE_MAX_ASSEMBLY_TRANSFORMS;
+
+		uint PageIndex;
+		uint ClusterIndex;
+		UnpackRayTracingClusterID(ClusterID, PageIndex, ClusterIndex);
+
+		GetNaniteTriangleEdges(
+			PageIndex,
+			ClusterIndex,
+			PrimitiveIndex,
+			AssemblyTransformIndex,
+			PrimitiveData.NaniteAssemblyTransformOffset,
+			LocalEdges[0],
+			LocalEdges[1]);
+	}
+	else
+#endif // PLATFORM_SUPPORTS_RAYTRACING_CLUSTER_OPS
+	if (PrimitiveData.NaniteRayTracingDataOffset != uint(-1))
+	{
+		const uint HitGroupFirstPrimitive = GetInlineRayTracingHitGroupFirstPrimitive(
+			RayTracingSceneMetadata,
+			InstanceContributionToHitGroupIndex,
+			RAY_TRACING_NUM_SHADER_SLOTS,
+			GeometryIndex);
+
+		GetNaniteTriangleEdges(PrimitiveData.NaniteRayTracingDataOffset + HitGroupFirstPrimitive + PrimitiveIndex, PrimitiveData.NaniteAssemblyTransformOffset, LocalEdges[0], LocalEdges[1]);
+	}
+	else
+#endif // NANITE_RAY_TRACING
+	{
+		FTriangleBaseAttributes Attributes = LoadInlineRayTracingTriangleAttributes(
+			RayTracingSceneMetadata,
+			InstanceContributionToHitGroupIndex,
+			RAY_TRACING_NUM_SHADER_SLOTS,
+			GeometryIndex,
+			PrimitiveIndex);
+
+		LocalEdges[0] = Attributes.LocalPositions[1] - Attributes.LocalPositions[0];
+		LocalEdges[1] = Attributes.LocalPositions[2] - Attributes.LocalPositions[0];
+	}
+
+	const float3 LocalNormal = cross(LocalEdges[1], LocalEdges[0]);
+	return normalize(mul(LocalNormal, WorldToObject));
+}
+
+float3 GetGeometryNormalFromInlineRayTracingTriangleAttributes(
+	StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata,
+	FTraceRayInlineResult TraceRayResult,
+	uint GPUSceneInstanceIndex)
+{
+	uint ClusterID = 0;
+#if PLATFORM_SUPPORTS_RAYTRACING_CLUSTER_OPS
+	ClusterID = TraceRayResult.ClusterID;
+#endif
+
+	return GetGeometryNormalFromInlineRayTracingTriangleAttributes(
+		RayTracingSceneMetadata,
+		GPUSceneInstanceIndex,
+		TraceRayResult.InstanceContributionToHitGroupIndex,
+		TraceRayResult.GeometryIndex,
+		TraceRayResult.PrimitiveIndex,
+		ClusterID,
+		(float3x3)TraceRayResult.WorldToObject3x4);
+}
+
+float3 GetGeometryNormalFromInlineRayTracingTriangleAttributes(
+	StructuredBuffer<FRayTracingSceneMetadataRecord> RayTracingSceneMetadata,
+	FTraceRayInlineResult TraceRayResult)
+{
+	const uint GPUSceneInstanceIndex = DecodeRayTracingInstanceId(TraceRayResult.InstanceID).GPUSceneInstanceId;
+	return GetGeometryNormalFromInlineRayTracingTriangleAttributes(RayTracingSceneMetadata, TraceRayResult, GPUSceneInstanceIndex);
+}
+
+#endif // PLATFORM_SUPPORTS_INLINE_RAY_TRACING_TRIANGLE_ATTRIBUTES

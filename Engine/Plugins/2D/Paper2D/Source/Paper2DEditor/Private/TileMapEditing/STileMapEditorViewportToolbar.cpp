@@ -1,0 +1,47 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "TileMapEditing/STileMapEditorViewportToolbar.h"
+#include "Framework/Commands/UICommandList.h"
+#include "TileMapEditing/TileMapEditorCommands.h"
+#include "SEditorViewport.h"
+
+#define LOCTEXT_NAMESPACE "STileMapEditorViewportToolbar"
+
+///////////////////////////////////////////////////////////
+// STileMapEditorViewportToolbar
+
+void STileMapEditorViewportToolbar::Construct(const FArguments& InArgs, TSharedPtr<class ICommonEditorViewportToolbarInfoProvider> InInfoProvider)
+{
+	SCommonEditorViewportToolbarBase::Construct(SCommonEditorViewportToolbarBase::FArguments(), InInfoProvider);
+}
+
+TSharedRef<SWidget> STileMapEditorViewportToolbar::GenerateShowMenu() const
+{
+	GetInfoProvider().OnFloatingButtonClicked();
+
+	TSharedRef<SEditorViewport> ViewportRef = GetInfoProvider().GetViewportWidget();
+
+	const FTileMapEditorCommands& Commands = FTileMapEditorCommands::Get();
+
+	const bool bInShouldCloseWindowAfterMenuSelection = true;
+	FMenuBuilder ShowMenuBuilder(bInShouldCloseWindowAfterMenuSelection, ViewportRef->GetCommandList());
+	{
+		ShowMenuBuilder.AddMenuEntry(Commands.SetShowPivot);
+
+		ShowMenuBuilder.AddMenuSeparator();
+
+		ShowMenuBuilder.AddMenuEntry(Commands.SetShowTileGrid);
+		ShowMenuBuilder.AddMenuEntry(Commands.SetShowLayerGrid);
+		ShowMenuBuilder.AddMenuEntry(Commands.SetShowTileMapStats);
+
+		ShowMenuBuilder.AddMenuSeparator();
+
+		ShowMenuBuilder.AddMenuEntry(Commands.SetShowCollision);
+	}
+
+	return ShowMenuBuilder.MakeWidget();
+}
+
+
+#undef LOCTEXT_NAMESPACE

@@ -1,0 +1,37 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "/Engine/Public/Platform.ush"
+
+// Normalize V, returning (0,0,1) when |V|^2 does not exceed Eps.
+float3 UnrealCanvasSafeNormalize(float3 Vector, float Epsilon)
+{
+	float LenSq = dot(Vector, Vector);
+	return LenSq > Epsilon ? Vector * rsqrt(LenSq) : float3(0.0f, 0.0f, 1.0f);
+}
+
+// Canonical safe-normalize (matches UnrealCanvasNormalCopy's original 1e-8f epsilon).
+float3 UnrealCanvasSafeNormalize(float3 Vector)
+{
+	return UnrealCanvasSafeNormalize(Vector, 1e-8f);
+}
+
+// Bilinear source-coordinate setup shared by the copy/resolve compute kernels.
+float2 UnrealCanvasSrcCoord(uint2 Tid, uint2 InSize, uint2 OutSize)
+{
+	return (float2(Tid) + 0.5f) * float2(InSize) / float2(OutSize) - 0.5f;
+}
+
+// Clamp P to the input extent [0, In-1] and apply the input rect offset for a texture Load.
+int2 UnrealCanvasClampLoadCoord(int2 TexelCoord, uint InWidth, uint InHeight, uint OffsetX, uint OffsetY)
+{
+	return clamp(TexelCoord, int2(0, 0), int2(InWidth - 1, InHeight - 1)) + int2(OffsetX, OffsetY);
+}
+
+// Custom-depth occlusion test with the shared 1.001 tolerance.
+bool UnrealCanvasStencilOccluded(float CustomZ, float SceneZ)
+{
+	return CustomZ * 1.001f < SceneZ;
+}

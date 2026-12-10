@@ -1,0 +1,45 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+namespace UnrealBuildTool.Rules
+{
+	public class AvfMediaFactory : ModuleRules
+	{
+		public AvfMediaFactory(ReadOnlyTargetRules Target) : base(Target)
+		{
+			DynamicallyLoadedModuleNames.AddRange(
+				new string[] {
+					"Media",
+				});
+
+			PrivateDependencyModuleNames.AddRange(
+				new string[] {
+					"MediaAssets",
+				});
+
+			PrivateIncludePathModuleNames.AddRange(
+				new string[] {
+					"AvfMedia",
+					"Media",
+				});
+
+			PublicDependencyModuleNames.AddRange(
+				new string[] {
+					"Core",
+					"CoreUObject",
+				});
+
+			if (Target.Type == TargetType.Editor)
+			{
+				DynamicallyLoadedModuleNames.Add("Settings");
+				PrivateIncludePathModuleNames.Add("Settings");
+			}
+
+			if ((Target.Platform == UnrealTargetPlatform.IOS) ||
+				(Target.Platform == UnrealTargetPlatform.Mac))
+			{
+				DynamicallyLoadedModuleNames.Add("AvfMedia");
+			}
+		}
+	}
+}

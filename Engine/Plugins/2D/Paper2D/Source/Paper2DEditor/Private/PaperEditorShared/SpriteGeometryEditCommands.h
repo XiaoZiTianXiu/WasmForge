@@ -1,0 +1,38 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "Framework/Commands/Commands.h"
+#include "PaperStyle.h"
+#include "Styling/ISlateStyle.h"
+
+class FSpriteGeometryEditCommands : public TCommands<FSpriteGeometryEditCommands>
+{
+public:
+	FSpriteGeometryEditCommands()
+		: TCommands<FSpriteGeometryEditCommands>(
+			TEXT("SpriteGeometryEditor"), // Context name for fast lookup
+			NSLOCTEXT("Contexts", "SpriteGeometryEditor", "Sprite Geometry Editor"), // Localized context name for displaying
+			NAME_None, // Parent
+			FPaperStyle::Get()->GetStyleSetName() // Icon Style Set
+			)
+	{
+	}
+
+	// TCommand<> interface
+	virtual void RegisterCommands() override;
+	// End of TCommand<> interface
+
+public:
+	// Show toggles
+	TSharedPtr<FUICommandInfo> SetShowNormals;
+
+	// Geometry editing commands
+	TSharedPtr<FUICommandInfo> DeleteSelection;
+	TSharedPtr<FUICommandInfo> SplitEdge;
+	TSharedPtr<FUICommandInfo> AddBoxShape;
+	TSharedPtr<FUICommandInfo> AddCircleShape;
+	TSharedPtr<FUICommandInfo> ToggleAddPolygonMode;
+	TSharedPtr<FUICommandInfo> SnapAllVertices;
+};

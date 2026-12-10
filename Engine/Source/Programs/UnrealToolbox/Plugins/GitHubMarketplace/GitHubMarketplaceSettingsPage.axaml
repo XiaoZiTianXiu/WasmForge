@@ -1,0 +1,53 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+	xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+	xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+	xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+	xmlns:ui="using:FluentAvalonia.UI.Controls"
+	xmlns:local="using:UnrealToolbox.Plugins.GitHubMarketplace"
+	mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="600"
+	x:Class="UnrealToolbox.Plugins.GitHubMarketplace.GitHubMarketplaceSettingsPage"
+	x:DataType="local:GitHubMarketplaceSettingsViewModel"
+	Background="{DynamicResource SolidBackgroundFillColorBaseBrush}">
+
+	<UserControl.Styles>
+		<StyleInclude Source="/Styles.axaml"/>
+	</UserControl.Styles>
+
+	<ScrollViewer>
+		<StackPanel Margin="20" Spacing="5">
+
+			<TextBlock Theme="{StaticResource SubtitleTextBlockStyle}" Margin="0 0 0 0">GitHub Marketplaces</TextBlock>
+
+			<TextBlock Classes="SettingHeader">Configured Marketplaces</TextBlock>
+
+			<TextBlock Classes="SettingHelp" IsVisible="{Binding HasNoMarketplaces}" Margin="0 0 0 10">No GitHub marketplaces configured. Add one below to discover tools from a GitHub index repository.</TextBlock>
+
+			<ItemsControl ItemsSource="{Binding Marketplaces}">
+				<ItemsControl.ItemTemplate>
+					<DataTemplate DataType="local:GitHubMarketplaceEntryViewModel">
+						<Border Classes="Card" Margin="0 0 0 5">
+							<Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto" RowDefinitions="Auto">
+								<StackPanel Grid.Column="0" VerticalAlignment="Center">
+									<TextBlock Classes="SettingCaption" Text="{Binding Name}"/>
+									<TextBlock Classes="SettingHelp" Text="{Binding IndexRepo}"/>
+									<StackPanel Orientation="Horizontal" Margin="0 2 0 0">
+										<TextBlock FontSize="11" Foreground="Green" Text="{Binding AccessStatus}" IsVisible="{Binding AccessOk}"/>
+										<TextBlock FontSize="11" Foreground="{DynamicResource SystemFillColorCriticalBrush}" Text="{Binding AccessStatus}" IsVisible="{Binding !AccessOk}"/>
+										<TextBlock FontSize="11" Foreground="Green" Text="{Binding AuthStatus}" Margin="8 0 0 0" IsVisible="{Binding IsAuthenticated}"/>
+									</StackPanel>
+								</StackPanel>
+								<Button Grid.Column="1" Command="{Binding EnterTokenCommand}" Margin="0 0 5 0" VerticalAlignment="Center">Enter Token...</Button>
+								<Button Grid.Column="2" Command="{Binding ClearTokenCommand}" Margin="0 0 5 0" VerticalAlignment="Center" IsVisible="{Binding IsAuthenticated}">Clear</Button>
+								<Button Grid.Column="3" Command="{Binding EditCommand}" Margin="0 0 5 0" VerticalAlignment="Center">Edit</Button>
+								<Button Grid.Column="4" Command="{Binding DeleteCommand}" VerticalAlignment="Center">Delete</Button>
+							</Grid>
+						</Border>
+					</DataTemplate>
+				</ItemsControl.ItemTemplate>
+			</ItemsControl>
+
+			<Button Command="{Binding AddMarketplaceCommand}" Margin="0 10 0 0">Add Marketplace</Button>
+
+		</StackPanel>
+	</ScrollViewer>
+</UserControl>

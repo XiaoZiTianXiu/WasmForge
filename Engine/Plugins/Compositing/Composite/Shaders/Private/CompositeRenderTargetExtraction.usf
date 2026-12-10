@@ -1,0 +1,33 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+#include "/Plugin/CompositeCore/Public/CompositeTextureSampling.ush"
+
+Texture2D Input_Texture;
+SamplerState Input_Sampler;
+FScreenTransform SvPositionToInputTextureUV;
+uint bInvertAlpha;
+uint SourceEncoding;
+uint ReconstructionMask;
+SCREEN_PASS_TEXTURE_VIEWPORT(Input)
+float2 DisplayGamma; // (gamma, 1/gamma)
+
+void MainPS(
+    float4 SvPosition : SV_POSITION,
+    out float4 OutColor : SV_Target0
+    )
+{
+    // Map this output (render target) pixel back to the source texture UV, rescaling
+    // when the render target resolution differs from the source.
+    float2 InputUV = ApplyScreenTransform(SvPosition.xy, SvPositionToInputTextureUV);
+
+	FCompositeTextureSampling Sampling = MakeCompositeTextureSampling(
+		Input_Extent, float4(Input_UVViewportBilinearMin, Input_UVViewportBilinearMax),
+		SourceEncoding, DisplayGamma.x, bInvertAlpha);
+
+	float4 Color = CompositeSampleTexture(Input_Texture, Input_Sampler, InputUV, Sampling, ReconstructionMask);
+
+    OutColor = Color;
+}
