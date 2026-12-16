@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 ENGINE = HERE.parents[2]  # .../Engine
 THIRD_PARTY = ENGINE / "Source" / "ThirdParty"
 OUT = HERE / "ThirdParty"
+INTERMEDIATE_OUT = HERE.parent / "Intermediate" / "ThirdParty"
 ARCH = "wasm64"
 
 
@@ -61,8 +62,10 @@ def prefix_maps(emsdk: Path) -> list[str]:
 
 
 def build_c_library(name: str, sources: list[Path], includes: list[Path], defines: list[str], env: dict, emsdk: Path,
-                    base_flags: list[str] | None = None, out_name: str | None = None, library: Path | None = None) -> Path:
-    obj_dir = OUT / name / ARCH / "obj"
+                    base_flags: list[str] | None = None, out_name: str | None = None, library: Path | None = None,
+                    out_root: Path | None = None) -> Path:
+    root_dir = out_root or OUT
+    obj_dir = root_dir / name / ARCH / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
     emcc = str(emsdk / "upstream" / "emscripten" / "emcc.exe")
     emar = str(emsdk / "upstream" / "bin" / "llvm-ar.exe")
@@ -73,7 +76,8 @@ def build_c_library(name: str, sources: list[Path], includes: list[Path], define
         run([emcc, "-c", str(source), "-o", str(obj)] + flags + [f"-I{p}" for p in includes] + [d if d.startswith("-") else f"-D{d}" for d in defines]
             + prefix_maps(emsdk), env)
         objects.append(str(obj))
-    library = library or OUT / name / ARCH / f"lib{out_name or name}.a"
+    library = library or root_dir / name / ARCH / f"lib{out_name or name}.a"
+    library.parent.mkdir(parents=True, exist_ok=True)
     partial = library.with_name(library.name + ".tmp")
     if partial.exists():
         partial.unlink()
@@ -298,13 +302,52 @@ def icu4c(env: dict, emsdk: Path) -> Path:
     return library
 
 
+def freetype_wasm_eh(env: dict, emsdk: Path) -> Path:
+    """FreeType 2.14.1 compiled with native Wasm exceptions and Wasm longjmp for WasmTargetRules.bUseWasmExceptions.
+    Outputs to gitignored Engine/Platforms/Wasm/Intermediate/ThirdParty/wasm-eh/FreeType2/wasm64/libFreeType2.a."""
+    root = THIRD_PARTY / "FreeType2" / "FreeType2-2.14.1"
+    names = ["autofit/autofit.c", "base/ftbase.c", "base/ftbbox.c", "base/ftbdf.c", "base/ftbitmap.c", "base/ftcid.c",
+             "base/ftfstype.c", "base/ftgasp.c", "base/ftglyph.c", "base/ftgxval.c", "base/ftinit.c", "base/ftmm.c",
+             "base/ftotval.c", "base/ftpatent.c", "base/ftpfr.c", "base/ftstroke.c", "base/ftsynth.c", "base/fttype1.c",
+             "base/ftwinfnt.c", "base/ftsystem.c", "base/ftdebug.c", "bdf/bdf.c", "cache/ftcache.c", "cff/cff.c",
+             "cid/type1cid.c", "gzip/ftgzip.c", "lzw/ftlzw.c", "pcf/pcf.c", "pfr/pfr.c", "psaux/psaux.c",
+             "pshinter/pshinter.c", "psnames/psnames.c", "raster/raster.c", "sdf/sdf.c", "sfnt/sfnt.c", "smooth/smooth.c",
+             "svg/svg.c", "truetype/truetype.c", "type1/type1.c", "type42/type42.c", "winfonts/winfnt.c"]
+    return build_c_library("FreeType2", [root / "src" / n for n in names], [root / "include"],
+                           ["FT2_BUILD_LIBRARY", "FT_CONFIG_OPTION_SYSTEM_ZLIB", "-sUSE_ZLIB=1"], env, emsdk,
+                           base_flags=["-O3", "-pthread", "-msimd128", "-fvisibility=hidden", "-fwasm-exceptions", "-sSUPPORT_LONGJMP=wasm"],
+                           out_root=INTERMEDIATE_OUT / "wasm-eh")
+
+
+def libpng_wasm_eh(env: dict, emsdk: Path) -> Path:
+    """libPNG 1.6.44 compiled with native Wasm exceptions and Wasm longjmp for WasmTargetRules.bUseWasmExceptions.
+    Outputs to gitignored Engine/Platforms/Wasm/Intermediate/ThirdParty/wasm-eh/libPNG/wasm64/liblibPNG.a."""
+    root = THIRD_PARTY / "libPNG" / "libPNG-1.6.44"
+    names = ["png.c", "pngerror.c", "pngget.c", "pngmem.c", "pngpread.c", "pngread.c", "pngrio.c", "pngrtran.c", "pngrutil.c",
+             "pngset.c", "pngtrans.c", "pngwio.c", "pngwrite.c", "pngwtran.c", "pngwutil.c"]
+    return build_c_library("libPNG", [root / n for n in names], [root],
+                           ["PNG_ARM_NEON_OPT=0", "PNG_INTEL_SSE_OPT=0", "PNG_MIPS_MSA_OPT=0", "PNG_POWERPC_VSX_OPT=0", "-sUSE_ZLIB=1"],
+                           env, emsdk,
+                           base_flags=["-O3", "-pthread", "-msimd128", "-fvisibility=hidden", "-fwasm-exceptions", "-sSUPPORT_LONGJMP=wasm"],
+                           out_root=INTERMEDIATE_OUT / "wasm-eh")
+
+
+def mikktspace(env: dict, emsdk: Path) -> Path:
+    """MikkTSpace tangent-space generator compiled from Engine/Source/ThirdParty/MikkTSpace/src/mikktspace.c.
+    Unlocks runtime tangent generation for GeometryProcessing, GeometryScripting, MeshModelingToolset, and CesiumForUnreal.
+    Outputs to gitignored Engine/Platforms/Wasm/Intermediate/ThirdParty/MikkTSpace/wasm64/libMikkTSpace.a."""
+    root = THIRD_PARTY / "MikkTSpace"
+    return build_c_library("MikkTSpace", [root / "src" / "mikktspace.c"], [root / "inc"], ["NDEBUG"],
+                           env, emsdk, out_root=INTERMEDIATE_OUT)
+
+
 def oodle_net_stub(env: dict, emsdk: Path) -> Path:
     # Link stubs for the default-on OodleNetwork plugin (no Oodle Network SDK for WebAssembly)
     include = ENGINE / "Plugins" / "Compression" / "OodleNetwork" / "Sdks" / "2.9.16" / "include"
     return build_c_library("OodleNetStub", [HERE / "ThirdPartySource" / "OodleNetStub" / "OodleNetStubWasm.cpp"], [include], [], env, emsdk)
 
 
-LIBRARIES = {"ports": ports, "BLAKE3": blake3, "emdawnwebgpu": emdawnwebgpu,"OodleStub": oodle_stub, "OodleData": oodle_data, "OodleNetStub": oodle_net_stub, "BinkAudio": binka, "RadAudio": radaudio, "FreeType2": freetype, "libPNG": libpng, "libOpus": libopus, "zlib": zlib, "libcxx-eh": libcxx_eh, "ICU": icu4c}
+LIBRARIES = {"ports": ports, "BLAKE3": blake3, "emdawnwebgpu": emdawnwebgpu,"OodleStub": oodle_stub, "OodleData": oodle_data, "OodleNetStub": oodle_net_stub, "BinkAudio": binka, "RadAudio": radaudio, "FreeType2": freetype, "libPNG": libpng, "libOpus": libopus, "zlib": zlib, "libcxx-eh": libcxx_eh, "ICU": icu4c, "MikkTSpace": mikktspace, "FreeType2WasmEH": freetype_wasm_eh, "libPNGWasmEH": libpng_wasm_eh}
 
 
 def main(argv=None) -> int:

@@ -350,19 +350,11 @@ namespace UnrealBuildTool
 
 				// Write it to disk
 				List<string> Contents = new List<string>();
-				if (OperatingSystem.IsWindows())
-				{
-					Contents.Insert(0, "@echo off");
-				}
 				foreach (string Command in CommandBatch)
 				{
 					Contents.Add(Utils.ExpandVariables(Command, Variables));
 				}
-				if (!DirectoryReference.Exists(ScriptFile.Directory))
-				{
-					DirectoryReference.CreateDirectory(ScriptFile.Directory);
-				}
-				FileReference.WriteAllLines(ScriptFile, Contents);
+				Utils.WriteBuildStepScript(ScriptFile, Contents, OperatingSystem.IsWindows());
 
 				// Add the output file to the list of generated scripts
 				ScriptFiles.Add(ScriptFile);

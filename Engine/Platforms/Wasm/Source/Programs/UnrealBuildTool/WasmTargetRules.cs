@@ -26,7 +26,8 @@ namespace UnrealBuildTool
 		[CommandLine("-WasmInitialMemoryMB=")]
 		public int InitialMemoryMB = 512;
 
-		/// <summary>Maximum wasm heap in MB</summary>
+		/// <summary>Maximum wasm heap in MB. Lowered Memory64 (-WasmLowerMemory64) caps at 4096 MB;
+		/// native Memory64 (-NoWasmLowerMemory64) supports large heaps up to 16384 MB on compatible desktop browsers.</summary>
 		[CommandLine("-WasmMaximumMemoryMB=")]
 		public int MaximumMemoryMB = 4096;
 
@@ -179,6 +180,19 @@ namespace UnrealBuildTool
 		[RequiresUniqueBuildEnvironment]
 		public string LTO = "";
 
+		/// <summary>Opt-in native WebAssembly exception handling (-fwasm-exceptions) and Wasm longjmp (-sSUPPORT_LONGJMP=wasm).
+		/// Requires matching Wasm EH builds of FreeType2 and libPNG in Engine/Platforms/Wasm/Intermediate/ThirdParty/wasm-eh/
+		/// (build with: python Engine/Platforms/Wasm/Build/BuildThirdParty.py FreeType2WasmEH libPNGWasmEH).</summary>
+		[CommandLine("-WasmExceptions")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bUseWasmExceptions = false;
+
+		/// <summary>Opt-in lower-memory link mode: strips DWARF debug info in wasm-ld (-Wl,--strip-debug) before Binaryen
+		/// runs and omits separate DWARF sidecars while keeping Development assertions intact. Useful on memory-constrained
+		/// Windows hosts; combine with BINARYEN_CORES to cap Binaryen worker memory.</summary>
+		[CommandLine("-WasmStripLinkDebugInfo")]
+		public bool bStripLinkDebugInfo = false;
+
 		/// <summary>Extra compiler arguments (for size: -fc++-static-destructors=thread-local drops the exit-time destructor
 		/// registrations of globals; measure first)</summary>
 		[RequiresUniqueBuildEnvironment]
@@ -223,6 +237,8 @@ namespace UnrealBuildTool
 		public bool bHonorSizeOptimization => Inner.bHonorSizeOptimization;
 		public string LinkOptimization => Inner.LinkOptimization;
 		public string LTO => Inner.LTO;
+		public bool bUseWasmExceptions => Inner.bUseWasmExceptions;
+		public bool bStripLinkDebugInfo => Inner.bStripLinkDebugInfo;
 		public string ExtraCompileArgs => Inner.ExtraCompileArgs;
 		public string ExtraLinkArgs => Inner.ExtraLinkArgs;
 #pragma warning restore CS1591

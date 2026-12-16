@@ -131,6 +131,24 @@ namespace UnrealBuildTool
 		}
 
 		/// <summary>
+		/// Writes a generated build-step script (init, pre-build, or post-build) using UTF-8 without BOM.
+		/// On Windows, switches cmd.exe to UTF-8 (code page 65001) before running expanded commands so
+		/// non-ASCII engine/project paths execute reliably without masking command exit codes.
+		/// </summary>
+		public static void WriteBuildStepScript(FileReference ScriptFile, IEnumerable<string> Commands, bool bWindows)
+		{
+			List<string> Lines = new List<string>();
+			if (bWindows)
+			{
+				Lines.Add("@echo off");
+				Lines.Add("chcp 65001 >nul");
+			}
+			Lines.AddRange(Commands);
+			DirectoryReference.CreateDirectory(ScriptFile.Directory);
+			File.WriteAllLines(ScriptFile.FullName, Lines, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+		}
+
+		/// <summary>
 		/// Makes sure path can be used as a command line param (adds quotes if it contains spaces)
 		/// </summary>
 		/// <param name="InPath">Path to convert</param>

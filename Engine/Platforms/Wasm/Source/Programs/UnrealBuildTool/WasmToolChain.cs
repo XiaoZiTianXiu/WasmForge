@@ -51,7 +51,7 @@ namespace UnrealBuildTool
 		/// <summary>The working directory of every em++ link (LinkFiles); the toolchain's port is passed relative to it</summary>
 		static DirectoryReference LinkWorkingDirectory => Unreal.EngineSourceDirectory;
 
-		static List<string>? CachedEmscriptenCFlags;
+		static readonly Dictionary<bool, List<string>> CachedEmscriptenCFlagsByEH = new();
 		static readonly System.Threading.Lock CFlagsLock = new();
 
 		public WasmToolChain(ReadOnlyTargetRules InTarget, WasmPlatformSDK InSDK, ILogger InLogger)
@@ -101,6 +101,10 @@ namespace UnrealBuildTool
 			get
 			{
 				ReadOnlyWasmTargetRules Rules = Target.WasmPlatform;
+				if (Rules.bStripLinkDebugInfo)
+				{
+					return false;
+				}
 				// The link level as GetEmscriptenLinkArguments picks it (Test links as Shipping)
 				bool bShippingLink = Target.Configuration == UnrealTargetConfiguration.Shipping || Target.Configuration == UnrealTargetConfiguration.Test;
 				string LinkOpt = String.IsNullOrEmpty(Rules.LinkOptimization) ? (bShippingLink ? "-O3" : "-O1") : Rules.LinkOptimization;
@@ -209,14 +213,18 @@ namespace UnrealBuildTool
 		/// </summary>
 		List<string> GetEmscriptenCFlags()
 		{
+			bool bUseWasmExceptions = Target.WasmPlatform.bUseWasmExceptions;
 			lock (CFlagsLock)
 			{
-				if (CachedEmscriptenCFlags != null)
+				if (CachedEmscriptenCFlagsByEH.TryGetValue(bUseWasmExceptions, out List<string>? Cached))
 				{
-					return CachedEmscriptenCFlags;
+					return Cached;
 				}
 				SetEnvironmentVariables();
-				string Output = Utils.RunLocalProcessAndReturnStdOut(GetEmxx().FullName, "--cflags -pthread -m64", Logger);
+				string QueryArgs = bUseWasmExceptions
+					? "--cflags -pthread -m64 -fwasm-exceptions -sSUPPORT_LONGJMP=wasm"
+					: "--cflags -pthread -m64";
+				string Output = Utils.RunLocalProcessAndReturnStdOut(GetEmxx().FullName, QueryArgs, Logger);
 				List<string> Flags = [];
 				// Only the flags line (it names the target); any other output is diagnostics
 				string FlagsLine = Output.Split('\n').FirstOrDefault(x => x.Contains("-target", StringComparison.Ordinal)) ?? Output;
@@ -235,7 +243,7 @@ namespace UnrealBuildTool
 				{
 					throw new BuildException($"em++ --cflags gave no sysroot: {Output}");
 				}
-				CachedEmscriptenCFlags = Flags;
+				CachedEmscriptenCFlagsByEH[bUseWasmExceptions] = Flags;
 				return Flags;
 			}
 		}
@@ -582,6 +590,10 @@ namespace UnrealBuildTool
 				}
 			}
 			Arguments.Add("-m64");
+			if (Target.WasmPlatform.bUseWasmExceptions)
+			{
+				Arguments.Add("-fwasm-exceptions");
+			}
 			Arguments.Add("-fno-math-errno");
 			Arguments.Add("-fvisibility=hidden");
 			Arguments.Add(GetRTTIFlag(CompileEnvironment));
@@ -825,7 +837,8 @@ namespace UnrealBuildTool
 				LinkAction.ProducedItems.Add(FileItem.GetItemByFileReference(GetSizeReportMapFile(LinkEnvironment)));
 			}
 			FileReference DebugWasm = LinkEnvironment.OutputFilePath.ChangeExtension(".wasm.debug.wasm");
-			if (Target.WasmPlatform.bSeparateDwarf || bPsymLines)
+			bool bEmitSeparateDwarf = !Target.WasmPlatform.bStripLinkDebugInfo && (Target.WasmPlatform.bSeparateDwarf || bPsymLines);
+			if (bEmitSeparateDwarf)
 			{
 				LinkAction.ProducedItems.Add(FileItem.GetItemByFileReference(DebugWasm));
 			}
@@ -955,6 +968,14 @@ namespace UnrealBuildTool
 		List<string> GetEmscriptenLinkArguments(LinkEnvironment LinkEnvironment)
 		{
 			ReadOnlyWasmTargetRules Rules = Target.WasmPlatform;
+			if (Rules.bLowerMemory64 && Rules.MaximumMemoryMB > 4096)
+			{
+				throw new BuildException($"Wasm MaximumMemoryMB={Rules.MaximumMemoryMB} exceeds the 4096 MB limit of lowered Memory64 (-WasmLowerMemory64). Pass -NoWasmLowerMemory64 for native Memory64 heaps up to 16384 MB.");
+			}
+			if (Rules.MaximumMemoryMB > 16384)
+			{
+				throw new BuildException($"Wasm MaximumMemoryMB={Rules.MaximumMemoryMB} exceeds the supported 16384 MB ceiling.");
+			}
 			bool bShipping = LinkEnvironment.Configuration == CppConfiguration.Shipping;
 			List<string> Arguments =
 			[
@@ -1008,6 +1029,11 @@ namespace UnrealBuildTool
 				Arguments.Add("-sEXIT_RUNTIME=1");
 			}
 			Arguments.Add("-m64");
+			if (Rules.bUseWasmExceptions)
+			{
+				Arguments.Add("-fwasm-exceptions");
+				Arguments.Add("-sSUPPORT_LONGJMP=wasm");
+			}
 			// Binaryen's memory64/table64 lowering; em++ applies -s settings after -m64, so this wins
 			if (Rules.bLowerMemory64)
 			{
@@ -1053,9 +1079,14 @@ namespace UnrealBuildTool
 				Arguments.Add("-Xlinker");
 				Arguments.Add($"-Map={QuoteForResponseFile(ToToolPath(GetSizeReportMapFile(LinkEnvironment).FullName))}");
 			}
+			// Lower-memory link mode strips DWARF in wasm-ld before Binaryen runs and omits separate DWARF sidecars.
+			if (Rules.bStripLinkDebugInfo)
+			{
+				Arguments.Add("-Wl,--strip-debug");
+			}
 			// DWARF to <Game>.wasm.debug.wasm: for a debugger (-WasmSeparateDwarf), and for the .psym's line tables (bPsymLines,
 			// whose link then rewrites the shipped .wasm: LinkFiles)
-			if (Rules.bSeparateDwarf || bPsymLines)
+			else if (Rules.bSeparateDwarf || bPsymLines)
 			{
 				Arguments.Add("-gseparate-dwarf");
 			}

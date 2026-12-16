@@ -33,6 +33,7 @@ void SAboutScreen::Construct(const FArguments& InArgs)
 #pragma warning(disable : 4428)	// universal-character-name encountered in source
 #endif
 	AboutLines.Add(MakeShareable(new FLineDefinition(LOCTEXT("Copyright1", "Copyright Epic Games, Inc. All rights reserved.  Epic, Epic Games, Unreal, and their respective logos are trademarks or registered trademarks of Epic Games, Inc. in the United States of America and elsewhere."), 9, FLinearColor(1.f, 1.f, 1.f), FMargin(0.f, 2.f) )));
+	AboutLines.Add(MakeShareable(new FLineDefinition(LOCTEXT("WasmForgeForkNotice", "WasmForge is an independently maintained modified fork of Unreal Engine 5.9 for WebAssembly & WebGPU, distributed under the Unreal Engine EULA (https://www.unrealengine.com/eula)."), 9, FLinearColor(0.85f, 0.92f, 1.f), FMargin(0.f, 4.f) )));
 
 #ifdef _MSC_VER
 #pragma warning(pop)

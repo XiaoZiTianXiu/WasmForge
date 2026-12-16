@@ -5137,15 +5137,7 @@ namespace UnrealBuildTool
 				return;
 			}
 
-			List<string> Contents = [];
-			if (BuildHostPlatform.Current.Platform == UnrealTargetPlatform.Win64)
-			{
-				Contents.Add("@echo off");
-			}
-			Contents.AddRange(Commands);
-
-			DirectoryReference.CreateDirectory(ScriptFile.Directory);
-			File.WriteAllLines(ScriptFile.FullName, Contents);
+			Utils.WriteBuildStepScript(ScriptFile, Commands, BuildHostPlatform.Current.Platform == UnrealTargetPlatform.Win64);
 		}
 
 		/// <summary>
@@ -5260,19 +5252,11 @@ namespace UnrealBuildTool
 
 				// Write it to disk
 				List<string> Contents = new List<string>();
-				if (HostPlatform == UnrealTargetPlatform.Win64)
-				{
-					Contents.Insert(0, "@echo off");
-				}
 				foreach (string Command in CommandBatch.Item1)
 				{
 					Contents.Add(Utils.ExpandVariables(Command, Variables));
 				}
-				if (!DirectoryReference.Exists(ScriptFile.Directory))
-				{
-					DirectoryReference.CreateDirectory(ScriptFile.Directory);
-				}
-				File.WriteAllLines(ScriptFile.FullName, Contents);
+				Utils.WriteBuildStepScript(ScriptFile, Contents, HostPlatform == UnrealTargetPlatform.Win64);
 
 				// Add the output file to the list of generated scripts
 				ScriptFiles.Add(ScriptFile);
