@@ -1,152 +1,75 @@
-Unreal Engine
-=============
-
-Unreal&reg; Engine, Copyright 1998 - 2026, Epic Games, Inc. All rights reserved.
-
-Welcome to the Unreal Engine source code!
+# WasmForge
 
 > [!IMPORTANT]
-> UE 5.9 introduced a new EULA that will govern this and subsequent releases. Depending on how you use Unreal Engine, you may be obligated to pay Epic either royalty payments, or seat subscription fees, or a combination. Please review the [EULA here](https://www.unrealengine.com/eula), or in [LICENSE.txt](LICENSE.txt) in the root of this repository, and make sure you understand how it applies to you. By downloading or using UE 5.9 or later, or by otherwise indicating your acceptance of the EULA, you are agreeing to be bound by its terms. If you do not or cannot agree to the terms of the EULA, please do not download or use Unreal Engine 5.9 or later. 
-
-With the code in this repository, you can build the Unreal Editor for Windows, Mac, and Linux; compile Unreal Engine games for a variety of target platforms, including desktop, consoles, mobile, and embedded devices; and build tools like Unreal Lightmass and Unreal Frontend. Modify the code in any way you can imagine, and share your changes with others as the EULA allows!
-
-We have a vast amount of [official documentation](https://docs.unrealengine.com) available for the engine. If you're looking for the answer to something, you may want to start in one of these places:
-
-*   [Programming and Scripting in Unreal Engine](https://docs.unrealengine.com/unreal-engine-programming-and-scripting)
-*   [Development Setup](https://docs.unrealengine.com/setting-up-your-development-environment-for-cplusplus-in-unreal-engine/)
-*   [Working with the GitHub source code distribution](https://docs.unrealengine.com/downloading-unreal-engine-source-code)
-*   [Unreal Engine C++ API Reference](https://docs.unrealengine.com/API)
-
-If you need more, just ask! Many Epic developers read the [Discussion](https://forums.unrealengine.com/latest?exclude_tag=question) and [Q&A](https://forums.unrealengine.com/tag/question) forums on the [Epic Games Dev Community](https://dev.epicgames.com/community/) site, and we're proud to be part of a well-meaning, friendly, and welcoming community of thousands.
-
-
-Branches
---------
-
-We publish source for the engine in several branches:
-
-*   Numbered branches identify past and upcoming official releases, and the **[release](../../tree/release)** branch always reflects the current official release. These are extensively tested by our QA team, so they make a great starting point for learning Unreal Engine and for making your own games. We work hard to make releases stable and reliable, and aim to publish a new release every few months.
-
-*   Most active development on UE5 happens in the **[ue5-main](../../tree/ue5-main)** branch. This branch reflects the cutting edge of the engine and may be buggy - it may not even compile. We make it available for battle-hardened developers eager to test new features or work in lock-step with us.
-
-    If you choose to work in this branch, be aware that it is likely to be **ahead** of the branches for the current official release and the next upcoming release. Therefore, content and code that you create to work with the ue5-main branch may not be compatible with public releases until we create a new branch directly from ue5-main for a future official release.
-
-*   The **[master branch](../../tree/master)** is the hub of changes to UE4 from all our engine development teams. It's not subject to as much testing as release branches, so if you're using UE4 this may not be the best choice for you.
-
-*   Branches whose names contain `dev`, `staging`, and `test` are typically for internal Epic processes, and are rarely useful for end users.
-
-Other short-lived branches may pop-up from time to time as we stabilize new releases or hotfixes.
-
-
-Getting up and running
-----------------------
-
-The steps below take you through cloning the repository, then compiling and running the editor yourself:
-
-### Windows
-
-1.  Install **[GitHub Desktop for Windows](https://desktop.github.com/)** then **[clone our repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository)**. 
-
-    Other options:
-
-    -   To use Git from the command line, see the [Setting up Git](https://help.github.com/articles/set-up-git/) and [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) articles.
-
-    -   If you'd prefer not to use Git, you can get the source with the **Download ZIP** button on the right. Note that the zip utility built in to Windows marks the contents of .zip files downloaded from the Internet as unsafe to execute, so right-click the .zip file and select **Properties...** and **Unblock** before decompressing it.
-
-1.  Install **Visual Studio 2022**.
-
-    All desktop editions of Visual Studio 2022, **17.4** or later, **17.8** recommended, can build UE5, including [Visual Studio Community](https://www.visualstudio.com/products/visual-studio-community-vs), which is free for small teams and individual developers.
-
-    To install the correct components for UE5 development, please see [Setting Up Visual Studio](https://docs.unrealengine.com/en-US/setting-up-visual-studio-development-environment-for-cplusplus-projects-in-unreal-engine/).
-
-1.  Open your source folder in Windows Explorer and run **Setup.bat**. This will download binary content for the engine, install prerequisites, and set up Unreal file associations.
-
-    On Windows, a warning from SmartScreen may appear. Click **More info**, then **Run anyway** to continue.
-
-    A clean download of the engine binaries is currently 18+ GiB, which may take some time to complete. Subsequent runs will be much faster, as they only download new and updated content.
-
-1.  Run **GenerateProjectFiles.bat** to create project files for the engine. It should take less than a minute to complete.  
-
-1.  Load the project into Visual Studio by double-clicking the new **UE5.sln** file.
-
-1.  Set your solution configuration to **Development Editor** and your solution platform to **Win64**, then right click the **UE5** target and select **Build**. It may take anywhere between 10 and 40 minutes to finish compiling, depending on your system specs.
-
-1.  After compiling finishes, you can run the editor from Visual Studio by setting your startup project to **UE5** and pressing **F5** to start debugging.
-
-
-### Mac
-
-1.  Install **[GitHub Desktop for Mac](https://desktop.github.com/)** then **[clone our repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository)**. 
-
-    Other options:
-
-    -   To use Git from the Terminal, see the [Setting up Git](https://help.github.com/articles/set-up-git/) and [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) articles.
-
-    -   If you'd prefer not to use Git, use the **Download ZIP** button on the right to get the source directly.
-
-1.  Install the latest version of [Xcode](https://itunes.apple.com/us/app/xcode/id497799835).
-
-1.  Open your source folder in Finder and double-click **Setup.command** to download binary content for the engine. You can close the Terminal window afterwards.
-
-    If you downloaded the source as a .zip file, you may see a warning about it being from an unidentified developer, because .zip files on GitHub aren't digitally signed. To work around this, right-click **Setup.command**, select **Open**, then click the **Open** button.
-
-1.  In the same folder, double-click **GenerateProjectFiles.command**. It should take less than a minute to complete.  
-
-1.  Load the project into Xcode by double-clicking the **UE5.xcworkspace** file. Select the **ShaderCompileWorker** for **My Mac** target in the title bar, then select the **Product > Build** menu item. When Xcode finishes building, do the same for the **UE5** for **My Mac** target. Compiling may take anywhere between 15 and 40 minutes, depending on your system specs.
-
-1.  After compiling finishes, select the **Product > Run** menu item to load the editor.
-
-
-### Linux
-
-1.  Install a **[visual Git client](https://git-scm.com/download/gui/linux)**, then **[clone our repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository)**.
-
-    Other options:
-    
-    -   To use Git from the command line instead, see the [Setting up Git](https://help.github.com/articles/set-up-git/) and [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) articles.
-
-    -   If you'd prefer not to use Git, use the **Download ZIP** button on the right to get the source as a zip file.
-
-1.  Open your source folder and run **Setup.sh** to download binary content for the engine.
-
-1.  Both cross-compiling and native builds are supported.
-
-    -   **Cross-compiling** is handy for Windows developers who want to package a game for Linux with minimal hassle. It requires a cross-compiler toolchain to be installed. See the [Linux cross-compiling page in the documentation](https://docs.unrealengine.com/linux-development-requirements-for-unreal-engine/).
-
-    -   **Native compilation** is discussed in [a separate README](Engine/Build/BatchFiles/Linux/README.md) and [community wiki page](https://unrealcommunity.wiki/building-on-linux-qr8t0si2).
-
-
-### Additional target platforms
-
-*   **Android** support will be downloaded by the setup script if you have the Android NDK installed. See the [Android Quick Start guide](https://docs.unrealengine.com/setting-up-unreal-engine-projects-for-android-development/).
-
-*   **iOS** development requires a Mac. Instructions are in the [iOS Quick Start guide](https://docs.unrealengine.com/setting-up-an-unreal-engine-project-for-ios/).
-
-*   Development for consoles and other platforms with restricted access, like **Sony PlayStation**, **Microsoft Xbox**, and **Nintendo Switch**, is only possible if you have a registered developer account with those third-party vendors.
-
-    Depending on the platform, additional documentation or guidance may be available in the [Unreal Developer Network support site](https://udn.unrealengine.com/s/), or as a downloadable archive in the section of the [Unreal Engine Forums](https://forums.unrealengine.com/c/development-discussion/platforms/130) that is dedicated to your platform.
-
-    If you don't have access to these resources, first register a developer account with the third party vendor. Then contact your Epic Games account manager if you have one, or fill out and submit the [Console Development Request form](https://forms.unrealengine.com/s/form-console-access-request) for Unreal Engine if you don't. Epic will contact you with a formal agreement to digitally sign. Once this is approved, you will receive instructions on how to access source code, binaries, and additional instructions for your platform.
-
-
-Licensing
----------
-
-Your access to and use of Unreal Engine on GitHub is governed by the Unreal Engine End User License Agreement (EULA), which is in [LICENSE.txt](LICENSE.txt) in the root of this repository. For the latest terms and conditions, see the license and FAQ on the [Unreal Engine download page](https://www.unrealengine.com/download). If you don't agree to the terms in the EULA, you are not permitted to access or use Unreal Engine.
-
-Contributions
--------------
-
-We welcome contributions to Unreal Engine development through [pull requests](../../pulls) on GitHub. You only need a [fork](https://help.github.com/articles/fork-a-repo/) of this repository if you want to submit a pull request.
-
-We prefer to take pull requests in our active development branches, particularly for new features. For UE5, use the **ue5-main** branch; for UE4, use the **master** branch. Please make sure that all new code adheres to the [Epic coding standards](https://docs.unrealengine.com/epic-cplusplus-coding-standard-for-unreal-engine/).
-
-For more information on the process and expectations, see [the documentation](https://docs.unrealengine.com/contributing-to-the-unreal-engine/).
-
-All contributions are governed by the terms of the EULA, including Section 5. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before you submit a pull request.
-
-
-Additional Notes
-----------------
-
-The first time you start the editor from a fresh source build, you may experience long load times. The engine is optimizing content for your platform and storing it in the _[derived data cache](https://docs.unrealengine.com/derived-data-cache/)_. This should only happen once.
+> **WasmForge is an independently maintained modified fork of Unreal Engine 5.9** for WebAssembly & WebGPU, maintained by **XiaoZiTianXiu** and contributors. WasmForge is **not** affiliated with, endorsed by, or supported by Epic Games, Inc.
+>
+> All Epic Code and Modified Code in this repository are governed by the **Unreal Engine End User License Agreement** (December 10, 2026), included in [`LICENSE.md`](LICENSE.md) and available at https://www.unrealengine.com/eula. By downloading or using this repository, you agree to the Unreal Engine EULA. See [`FORK_NOTICES.md`](FORK_NOTICES.md) for trademark attributions and standalone tool licenses (`WasmNetGateway` is dual-licensed MIT OR Apache-2.0).
+
+English | [简体中文](README.zh-CN.md)
+
+---
+
+## Why WasmForge?
+
+Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` platform (`WebGPURHI`, `ShaderFormatWGSL`, mobile + desktop SM5 tiers, HTTP over `fetch`, WebSockets, Launch On, and Crash Reporting). **WasmForge** builds cleanly on top of official `5.9.0-release` (`3eff67728f3a`) with production-focused, clean-room enhancements for large 3D games, digital twins, and browser multiplayer:
+
+| Capability | Official UE 5.9.0-release Wasm | WasmForge (UE 5.9 Enhanced Fork) |
+|---|---|---|
+| **Base WebAssembly + WebGPU Platform** | `Engine/Platforms/Wasm`, ES3.1 Forward/Deferred, SM5 Desktop, HTTP (`fetch`), WebSockets, Launch On, Oodle, VolumetricFog | **100% preserved from official `5.9.0-release`** |
+| **Lumen Reflections (SM5 Desktop)** | Disabled (`r.Lumen.Reflections.Allow=0`) | **Enabled** via uniform WGSL wave-prefix tile classification & `PF_FloatRGBA` UAV promotion |
+| **Experimental WebGPU Nanite** | Disabled (`bSupportsNanite=false`) | **Opt-in** (`r.Nanite.ProjectEnabled=True`) via wait-free 3-word 32-bit storage-buffer atomic VisBuffer emulation (`COMPILER_WGSL`) |
+| **Browser Multiplayer Transport** | Dev-only Python WebSocket (`ws_relay.py`) | **HTTP/3 WebTransport unreliable datagrams + automatic WS/WSS fallback** (`SocketSubsystemWasm`) + standalone Rust **`WasmNetGateway`** (MIT/Apache-2.0, zero fork deps) |
+| **Browser Native `<video>` Media** | Commercial Bink Media only | Clean-room **`WasmBrowserMedia`** plugin (MP4, WebM, HLS, DASH into `UMediaPlayer` / `UMediaTexture`) |
+| **UE5 Plugin Ecosystem Parity** | Core + GeoReferencing / CommonUI / Bink | **`Water`** GPU QuadTree, **`PCG`** StaticMesh DI, **`Niagara`** StaticMesh & Fluid Grid2D/3D, **`ChaosFlesh`**, **`Interchange`** runtime import, **`GLTFExporter`**, **`MikkTSpace`**, **`ACLPlugin`**, **`RigLogic`** |
+| **World Partition Spatial Chunking** | Manual `DefaultPakFileRules.ini` | Deterministic 2D Morton Z-order chunk planner (**`WasmSpatialChunks.py`**) |
+| **Windows Build & Memory Tooling** | Standard UBT / 4 GiB default | Windows UTF-8 (`chcp 65001`) build steps, opt-in native **Wasm EH** (`-WasmExceptions`), low-memory **`-WasmStripLinkDebugInfo`**, and validated native Memory64 up to **16 GiB** |
+
+---
+
+## Quick Start (Windows Host)
+
+1. **Prerequisites**:
+   - Visual Studio 2022 (Desktop C++ + .NET SDK)
+   - [Emscripten SDK `6.0.10`](https://emscripten.org/) (set environment variable `WASM_EMSDK_ROOT` to your `emsdk` directory)
+   - Optional: [Rust / Cargo](https://rustup.rs/) (for building `WasmNetGateway`)
+2. **Sync Engine Binary Dependencies**:
+   ```bat
+   Setup.bat
+   ```
+3. **Validate the Wasm Toolchain**:
+   ```bat
+   Engine\Build\BatchFiles\RunUBT.bat -Mode=ValidatePlatforms -Platforms=Wasm
+   ```
+4. **Optional WasmForge Third-Party Static Libraries** (built locally into gitignored `Intermediate/`):
+   ```bat
+   :: Unlock GeometryProcessing / GeometryScripting / Cesium runtime tangents
+   python Engine\Platforms\Wasm\Build\BuildThirdParty.py MikkTSpace
+
+   :: Only needed if enabling opt-in -WasmExceptions
+   python Engine\Platforms\Wasm\Build\BuildThirdParty.py FreeType2WasmEH libPNGWasmEH
+   ```
+5. **Build Editor & Package a Wasm Project**:
+   ```bat
+   Engine\Build\BatchFiles\RunUBT.bat UnrealEditor Win64 Development
+   Engine\Build\BatchFiles\RunUBT.bat UnrealGame Wasm Development
+   Engine\Build\BatchFiles\RunUAT.bat BuildCookRun -project=<MyGame>.uproject -platform=Wasm -clientconfig=Development -build -cook -stage -pak -iostore -package -archive -archivedirectory=<OutDir> -unattended -utf8output
+   ```
+
+---
+
+## Documentation Index
+
+- [Independent Fork Notice & License Boundaries](FORK_NOTICES.md)
+- [Official UE 5.9 Wasm Guide](Engine/Platforms/Wasm/Docs/README.md)
+- [Plugin Ecosystem Compatibility](Engine/Platforms/Wasm/Docs/PluginCompatibility.md)
+- [Browser Native `<video>` Media (`WasmBrowserMedia`)](Engine/Platforms/Wasm/Docs/BrowserMedia.md)
+- [Multiplayer WebTransport + WebSocket Gateway (`WasmNetGateway`)](Engine/Platforms/Wasm/Docs/MultiplayerGateway.md)
+- [Experimental WebGPU Nanite (Opt-In)](Engine/Platforms/Wasm/Docs/ExperimentalNanite.md)
+- [Contributing Guide](CONTRIBUTING.md) & [Security Policy](SECURITY.md)
+
+---
+
+## License
+
+- **Unreal Engine & Engine Modifications**: Licensed under the **Unreal Engine End User License Agreement** ([`LICENSE.md`](LICENSE.md)).
+- **`WasmNetGateway` (`Engine/Platforms/Wasm/Programs/WasmNetGateway/`)**: Independently dual-licensed under **MIT OR Apache-2.0**.

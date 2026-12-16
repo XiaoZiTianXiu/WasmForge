@@ -1,0 +1,31 @@
+name: WasmForge Hygiene & Gateway Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  hygiene-and-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run WasmForge clean-room & privacy audit
+        run: python3 Engine/Platforms/Wasm/Build/Tools/WasmForgeAudit.py
+      - name: Run WasmSpatialChunks self-test
+        run: python3 Engine/Platforms/Wasm/Build/Tools/WasmSpatialChunks.py --self-test
+
+  wasm-net-gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test standalone WasmNetGateway (WebTransport + WebSocket)
+        working-directory: Engine/Platforms/Wasm/Programs/WasmNetGateway
+        run: cargo test --locked || cargo test

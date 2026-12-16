@@ -1,0 +1,65 @@
+# WasmForge
+
+> [!IMPORTANT]
+> **WasmForge 是一个独立维护的 Unreal Engine 5.9 修改版分支（Independently Maintained Modified Fork of Unreal Engine）**，专注 WebAssembly 与 WebGPU 浏览器端生产级增强，由 **XiaoZiTianXiu** 及社区贡献者独立维护。WasmForge 与 Epic Games, Inc. 无官方隶属、背书或支持关系。
+>
+> 本仓库中的所有 Epic 代码与引擎修改代码均受 **2026 年 12 月 10 日版 Unreal Engine 最终用户许可协议（EULA）** 约束，完整协议见 [`LICENSE.md`](LICENSE.md)（https://www.unrealengine.com/eula）。独立非派生工具 [`WasmNetGateway`](Engine/Platforms/Wasm/Programs/WasmNetGateway/) 采用 **MIT OR Apache-2.0** 双许可，详见 [`FORK_NOTICES.md`](FORK_NOTICES.md)。
+
+[English](README.md) | 简体中文
+
+---
+
+## 核心定位与增量能力
+
+Epic Games 在 `UE 5.9.0-release` 中正式引入了官方 `Engine/Platforms/Wasm` 平台。**WasmForge** 以纯净的官方 `5.9.0-release`（`3eff67728f3a`）为基线，通过 Clean-Room 独立重构与生态扩展，面向大型 3D 游戏、数字孪生和多人 Web 应用提供以下核心增强：
+
+| 能力维度 | 官方 UE 5.9.0-release Wasm | WasmForge 增强版 |
+|---|---|---|
+| **官方 Wasm 底座** | `Engine/Platforms/Wasm`、ES3.1 Forward/Deferred、SM5 Desktop、HTTP (`fetch`)、WebSockets、Launch On、Oodle、VolumetricFog | **100% 完整保留官方 5.9.0 底座** |
+| **Lumen Reflections（SM5 桌面档）** | 默认关闭（`r.Lumen.Reflections.Allow=0`） | **默认开启**：修复 WGSL Subgroup 发散前缀偏移并提升反射 UAV 格式至 `PF_FloatRGBA` |
+| **实验性 WebGPU Nanite** | 不支持（`bSupportsNanite=false`） | **项目按需开启**（`r.Nanite.ProjectEnabled=True`）：基于 `COMPILER_WGSL` 的无锁 3-Word 32 位存储缓冲原子 VisBuffer 模拟路径 |
+| **浏览器多人联机传输** | 仅含开发用 Python WebSocket 脚本（`ws_relay.py`） | **`SocketSubsystemWasm` 升级为 HTTP/3 WebTransport 不可靠数据报优先 + WS/WSS 自动回退**，配套纯标准 Rust 独立中继网关 **`WasmNetGateway`**（MIT/Apache-2.0，零第三方 Fork 依赖） |
+| **浏览器原生 `<video>` 视频材质** | 仅支持商业 Bink Media | Clean-Room **`WasmBrowserMedia`** 插件：原生硬件解码 MP4 / WebM / HLS / DASH 直出 `UMediaPlayer` 与 `UMediaTexture` |
+| **UE5 插件大生态兼容** | 核心插件 + GeoReferencing / CommonUI / Bink | 扩展 **`Water`** GPU QuadTree、**`PCG`** StaticMesh DI、**`Niagara`** StaticMesh 与 2D/3D 流体网格、**`ChaosFlesh`**、**`Interchange`** 运行时导入、**`GLTFExporter`**、**`MikkTSpace`**、**`ACLPlugin`**、**`RigLogic`** |
+| **World Partition 空间分块** | 需手工维护 `DefaultPakFileRules.ini` | **`WasmSpatialChunks.py`**：基于 2D Morton Z 序曲线自动生成确定性 `Platforms=Wasm` 分块规则 |
+| **Windows 构建与大内存增强** | 标准 UBT / 4 GiB 默认上限 | Windows 中文/非 ASCII 路径 UTF-8 构建脚本（`chcp 65001`）、可选原生 **Wasm EH**（`-WasmExceptions`）、低内存去 DWARF 链接（`-WasmStripLinkDebugInfo`）、原生 Memory64 最高 **16 GiB** 校验 |
+
+---
+
+## 快速开始（Windows）
+
+1. **前置依赖**：
+   - Visual Studio 2022（桌面 C++ 工作负载）
+   - Emscripten SDK **`6.0.10`**，设置环境变量 `WASM_EMSDK_ROOT` 指向 `emsdk` 根目录
+   - 可选：Rust / Cargo（仅编译 `WasmNetGateway` 需要）
+2. **同步官方二进制依赖**：
+   ```bat
+   Setup.bat
+   ```
+3. **校验 Wasm SDK**：
+   ```bat
+   Engine\Build\BatchFiles\RunUBT.bat -Mode=ValidatePlatforms -Platforms=Wasm
+   ```
+4. **按需本地编译扩展静态库**（输出到已忽略的 `Intermediate/` 目录，不污染 Git）：
+   ```bat
+   :: 解锁 GeometryProcessing / GeometryScripting / Cesium 运行时切线计算
+   python Engine\Platforms\Wasm\Build\BuildThirdParty.py MikkTSpace
+
+   :: 仅当启用 -WasmExceptions 时需要
+   python Engine\Platforms\Wasm\Build\BuildThirdParty.py FreeType2WasmEH libPNGWasmEH
+   ```
+5. **编译与打包**：
+   ```bat
+   Engine\Build\BatchFiles\RunUBT.bat UnrealEditor Win64 Development
+   Engine\Build\BatchFiles\RunUBT.bat UnrealGame Wasm Development
+   Engine\Build\BatchFiles\RunUAT.bat BuildCookRun -project=<项目>.uproject -platform=Wasm -clientconfig=Development -build -cook -stage -pak -iostore -package -archive -archivedirectory=<输出目录> -unattended -utf8output
+   ```
+
+---
+
+## 专题文档
+- [独立 Fork 声明与协议边界](FORK_NOTICES.md)
+- [插件生态兼容指南](Engine/Platforms/Wasm/Docs/PluginCompatibility.md)
+- [浏览器原生视频材质 (`WasmBrowserMedia`)](Engine/Platforms/Wasm/Docs/BrowserMedia.md)
+- [多人联机网关 (`WasmNetGateway`)](Engine/Platforms/Wasm/Docs/MultiplayerGateway.md)
+- [实验性 WebGPU Nanite 指南](Engine/Platforms/Wasm/Docs/ExperimentalNanite.md)
