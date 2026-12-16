@@ -914,15 +914,17 @@ async function deleteDataCache() {
       crashNote('err', t);   // the JavaScript stack of a crash, for the crash report (wasm-play.js)
       const failure = classifyLine(t);
       if (failure) failKind(failure, t);
-      // a trap or an abort that ends a pthread reaches this thread only as these lines (Build/Link/wasm_crash.js, Emscripten):
-      // with error reports on (an endpoint, crashUrl in wasm-play.js), a stop with its card, so the report goes; without, the
-      // page goes on as before
-      else if (!crashUrl()) { /* error reports off */ }
-      // (a wasm trap or an abort only, which leave the module's state undefined: a JavaScript exception in a pthread's callback
-      // is recorded for a later report, and the game goes on)
       else if (t.startsWith('UE_CRASH_STACK ')) {
         let m = ''; try { m = String(JSON.parse(t.slice(15)).message || ''); } catch (e) { m = ''; }
-        if (crashStackFatal(t)) fail(m || 'A game thread stopped with an error.');
+        // If an opaque WebAssembly.Exception card is already shown before the Worker's decoded UE_CRASH_STACK arrives,
+        // upgrade the displayed text so the decoded C++ exception type/what() is visible.
+        if (m && !/\[object WebAssembly\.Exception\]/.test(m) && failed && $('error-text') && /WebAssembly\.Exception/.test($('error-text').textContent || '')) {
+          $('error-text').textContent = m;
+        }
+        // a trap or an abort that ends a pthread reaches this thread only as these lines (Build/Link/wasm_crash.js, Emscripten):
+        // with error reports on (an endpoint, crashUrl in wasm-play.js), a stop with its card, so the report goes; without, the
+        // page goes on as before
+        if (crashUrl() && crashStackFatal(t)) fail(m || 'A game thread stopped with an error.');
       }
       // (Emscripten's own "worker sent an error!" line for the same exception stops nothing: the hook's line above decides)
       console.error(t);
@@ -947,13 +949,18 @@ async function deleteDataCache() {
     }
     try {
       const mod = window.Module;
-      if (mod && typeof mod.getExceptionMessage === 'function') {
-        const decoded = mod.getExceptionMessage(errObj);
+      const getExMsg = (mod && typeof mod.getExceptionMessage === 'function')
+        ? mod.getExceptionMessage
+        : (typeof window.getExceptionMessage === 'function' ? window.getExceptionMessage : null);
+      if (getExMsg) {
+        const decoded = getExMsg(errObj);
         if (Array.isArray(decoded)) {
           return 'Uncaught C++ exception [' + String(decoded[0] || 'unknown') + ']: ' + String(decoded[1] || '');
         }
       }
-    } catch (e) { /* fall through */ }
+    } catch (e) {
+      return 'Uncaught non-C++ WebAssembly.Exception (e.g. __c_longjmp)';
+    }
     return 'Uncaught WebAssembly.Exception';
   }
   window.addEventListener('error', (event) => {

@@ -51,8 +51,24 @@ EM_JS(int, WasmBrowserMedia_CreateAndOpen, (const char* UrlUtf8, int bLoop, doub
 		nextId: 1,
 		players: {},
 		gestureUnlocked: false,
-		hooksInstalled: false
+		hooksInstalled: false,
+		safePlay: null
 	};
+
+	if (!root.safePlay) {
+		root.safePlay = function(targetEntry) {
+			if (!targetEntry || !targetEntry.video) return;
+			var playPromise = targetEntry.video.play();
+			if (playPromise && typeof playPromise.catch === "function") {
+				playPromise.catch(function(err) {
+					if (err && err.name === "NotAllowedError" && !targetEntry.video.muted) {
+						targetEntry.video.muted = true;
+						targetEntry.video.play().catch(function() {});
+					}
+				});
+			}
+		};
+	}
 
 	if (!root.hooksInstalled && typeof document !== "undefined") {
 		root.hooksInstalled = true;
@@ -82,7 +98,7 @@ EM_JS(int, WasmBrowserMedia_CreateAndOpen, (const char* UrlUtf8, int bLoop, doub
 					}
 				} else if (entry.pausedByVisibility) {
 					entry.pausedByVisibility = false;
-					entry.video.play().catch(function() {});
+					root.safePlay(entry);
 				}
 			});
 		});
@@ -90,6 +106,32 @@ EM_JS(int, WasmBrowserMedia_CreateAndOpen, (const char* UrlUtf8, int bLoop, doub
 
 	var id = root.nextId++;
 	var url = UTF8ToString(UrlUtf8);
+	var lowerUrl = url.toLowerCase().split("?")[0].split("#")[0];
+	var effectiveUrl = url;
+	var blobUrl = null;
+	if (!/^(https?:|blob:|data:)/i.test(url) && typeof FS !== "undefined" && typeof FS.analyzePath === "function" && typeof FS.readFile === "function") {
+		var trimmed = url;
+		while (trimmed.charAt(0) === "/") { trimmed = trimmed.slice(1); }
+		var candidates = [url, "/" + trimmed];
+		for (var ci = 0; ci < candidates.length; ++ci) {
+			try {
+				var info = FS.analyzePath(candidates[ci]);
+				if (info && info.exists && info.object && !info.object.isFolder) {
+					var bytes = FS.readFile(candidates[ci]);
+					var mime = "video/mp4";
+					if (lowerUrl.endsWith(".webm")) mime = "video/webm";
+					else if (lowerUrl.endsWith(".ogv") || lowerUrl.endsWith(".ogg")) mime = "video/ogg";
+					else if (lowerUrl.endsWith(".mov")) mime = "video/quicktime";
+					else if (lowerUrl.endsWith(".m3u8")) mime = "application/vnd.apple.mpegurl";
+					else if (lowerUrl.endsWith(".mpd")) mime = "application/dash+xml";
+					blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+					effectiveUrl = blobUrl;
+					break;
+				}
+			} catch (e) {}
+		}
+	}
+
 	var video = document.createElement("video");
 	video.playsInline = true;
 	video.preload = "auto";
@@ -98,16 +140,19 @@ EM_JS(int, WasmBrowserMedia_CreateAndOpen, (const char* UrlUtf8, int bLoop, doub
 	video.muted = !(root.gestureUnlocked && Volume > 0);
 	video.volume = Math.max(0, Math.min(1, Volume));
 
-	try {
-		var parsed = new URL(url, window.location.href);
-		if (parsed.origin !== window.location.origin) {
-			video.crossOrigin = "anonymous";
-		}
-	} catch (e) {}
+	if (!blobUrl) {
+		try {
+			var parsed = new URL(effectiveUrl, window.location.href);
+			if (parsed.origin !== window.location.origin) {
+				video.crossOrigin = "anonymous";
+			}
+		} catch (e) {}
+	}
 
 	var entry = {
 		id: id,
 		video: video,
+		blobUrl: blobUrl,
 		canvas: null,
 		ctx: null,
 		hls: null,
@@ -166,25 +211,38 @@ EM_JS(int, WasmBrowserMedia_CreateAndOpen, (const char* UrlUtf8, int bLoop, doub
 		entry.hasError = 1;
 		entry.buffering = 0;
 		entry.eventMask |= (1 << 1);
+		try {
+			var err = video.error;
+			var codeNames = { 1: "MEDIA_ERR_ABORTED", 2: "MEDIA_ERR_NETWORK", 3: "MEDIA_ERR_DECODE", 4: "MEDIA_ERR_SRC_NOT_SUPPORTED" };
+			var codeLabel = err ? (codeNames[err.code] || ("CODE_" + err.code)) : "UNKNOWN";
+			var q = String.fromCharCode(34);
+			var avc = video.canPlayType("video/mp4; codecs=" + q + "avc1.42E01E" + q) || "no";
+			var hvc1 = video.canPlayType("video/mp4; codecs=" + q + "hvc1.1.6.L93.B0" + q) || "no";
+			var hev1 = video.canPlayType("video/mp4; codecs=" + q + "hev1.1.6.L93.B0" + q) || "no";
+			console.warn(
+				"[WasmBrowserMedia] <video> error (" + codeLabel + (err && err.message ? ": " + err.message : "") + ") for URL: " + url +
+				" | canPlayType: H.264(avc1)=" + avc + ", H.265(hvc1)=" + hvc1 + ", H.265(hev1)=" + hev1 +
+				". Hint: H.265/HEVC requires browser GPU hardware decoding and an hvc1 MP4 sample entry; cross-origin streams under COOP/COEP require Access-Control-Allow-Origin and Cross-Origin-Resource-Policy: cross-origin."
+			);
+		} catch (e) {}
 	});
 
-	var lowerUrl = url.toLowerCase().split("?")[0].split("#")[0];
 	if (lowerUrl.endsWith(".m3u8") && !video.canPlayType("application/vnd.apple.mpegurl") && typeof window.Hls === "function" && window.Hls.isSupported()) {
 		var hls = new window.Hls();
 		entry.hls = hls;
-		hls.loadSource(url);
+		hls.loadSource(effectiveUrl);
 		hls.attachMedia(video);
 	} else if ((lowerUrl.endsWith(".mpd") || lowerUrl.endsWith(".m3u8")) && typeof window.shaka !== "undefined" && window.shaka.Player) {
 		var shakaPlayer = new window.shaka.Player();
 		entry.shaka = shakaPlayer;
 		shakaPlayer.attach(video).then(function() {
-			return shakaPlayer.load(url);
+			return shakaPlayer.load(effectiveUrl);
 		}).catch(function() {
 			entry.hasError = 1;
 			entry.eventMask |= (1 << 1);
 		});
 	} else {
-		video.src = url;
+		video.src = effectiveUrl;
 		video.load();
 	}
 
@@ -204,6 +262,10 @@ EM_JS(void, WasmBrowserMedia_Close, (int Id), {
 			entry.video.removeAttribute("src");
 			entry.video.load();
 		}
+		if (entry.blobUrl) {
+			URL.revokeObjectURL(entry.blobUrl);
+			entry.blobUrl = null;
+		}
 	} catch (e) {}
 });
 
@@ -216,7 +278,11 @@ EM_JS(void, WasmBrowserMedia_SetRate, (int Id, double Rate), {
 		entry.video.pause();
 	} else {
 		entry.video.playbackRate = Math.max(0.1, Math.min(16.0, Math.abs(Rate)));
-		entry.video.play().catch(function() {});
+		if (root.safePlay) {
+			root.safePlay(entry);
+		} else {
+			entry.video.play().catch(function() {});
+		}
 	}
 });
 
@@ -251,14 +317,15 @@ EM_JS(void, WasmBrowserMedia_SetVolume, (int Id, double Volume), {
 });
 
 EM_JS(void, WasmBrowserMedia_QueryState, (int Id, int32_t* OutIntFields, double* OutDoubleFields), {
+	// Memory64-safe pointer indexing: avoid 32-bit bitwise shifts (>> / >>>) which corrupt pointers >= 2 GiB.
+	var iBase = Number(OutIntFields) / 4;
 	var root = Module["wasmForgeMedia"];
 	var entry = root && root.players[Id];
 	if (!entry || !entry.video) {
-		HEAP32[(OutIntFields >> 2) + 0] = 0;
+		HEAP32[iBase + 0] = 0;
 		return;
 	}
 	var v = entry.video;
-	var iBase = OutIntFields >> 2;
 	HEAP32[iBase + 0] = v.readyState | 0;
 	HEAP32[iBase + 1] = v.videoWidth | 0;
 	HEAP32[iBase + 2] = v.videoHeight | 0;
@@ -270,7 +337,7 @@ EM_JS(void, WasmBrowserMedia_QueryState, (int Id, int32_t* OutIntFields, double*
 	HEAPU32[iBase + 8] = entry.eventMask >>> 0;
 	entry.eventMask = 0;
 
-	var dBase = OutDoubleFields >> 3;
+	var dBase = Number(OutDoubleFields) / 8;
 	HEAPF64[dBase + 0] = (isFinite(v.duration) && v.duration >= 0) ? v.duration : 0.0;
 	HEAPF64[dBase + 1] = isFinite(v.currentTime) ? v.currentTime : 0.0;
 	HEAPF64[dBase + 2] = isFinite(v.playbackRate) ? v.playbackRate : 1.0;
@@ -285,8 +352,8 @@ EM_JS(int, WasmBrowserMedia_CopyFrameRgba, (int Id, uint8_t* DstPtr, int DstCapa
 	var h = v.videoHeight | 0;
 	if (w <= 0 || h <= 0) return 0;
 	var needed = w * h * 4;
-	HEAP32[OutWidth >> 2] = w;
-	HEAP32[OutHeight >> 2] = h;
+	HEAP32[Number(OutWidth) / 4] = w;
+	HEAP32[Number(OutHeight) / 4] = h;
 	if (needed > DstCapacity) return -needed;
 
 	if (!entry.canvas) {
@@ -301,7 +368,7 @@ EM_JS(int, WasmBrowserMedia_CopyFrameRgba, (int Id, uint8_t* DstPtr, int DstCapa
 	try {
 		entry.ctx.drawImage(v, 0, 0, w, h);
 		var imageData = entry.ctx.getImageData(0, 0, w, h);
-		HEAPU8.set(imageData.data, DstPtr);
+		HEAPU8.set(imageData.data, Number(DstPtr));
 		return needed;
 	} catch (e) {
 		// Cross-origin tainted canvas without CORS Access-Control-Allow-Origin headers.
@@ -394,6 +461,7 @@ void FWasmBrowserMediaPlayer::Close()
 		PlaybackRate = 0.0f;
 		bHasVideoTrack = false;
 		bHasAudioTrack = false;
+		bLoggedCorsWarning = false;
 		SelectedVideoTrack = INDEX_NONE;
 		SelectedAudioTrack = INDEX_NONE;
 		LastDeliveredFrameSeq = 0;
@@ -436,6 +504,7 @@ bool FWasmBrowserMediaPlayer::Open(const FString& Url, const IMediaOptions* Opti
 	CurrentState = EMediaState::Preparing;
 	CurrentStatus = EMediaStatus::Connecting | EMediaStatus::Buffering;
 	LastDeliveredFrameSeq = 0;
+	bLoggedCorsWarning = false;
 
 #if PLATFORM_WASM
 	const FTCHARToUTF8 Utf8Url(*ResolvedUrl);
@@ -630,7 +699,11 @@ void FWasmBrowserMediaPlayer::PullDecodedVideoFrame()
 
 	if (Copied == -1)
 	{
-		UE_LOG(LogWasmBrowserMedia, Warning, TEXT("Browser <video> frame copy blocked by CORS for URL: %s (serve with Access-Control-Allow-Origin)."), *ResolvedUrl);
+		if (!bLoggedCorsWarning)
+		{
+			bLoggedCorsWarning = true;
+			UE_LOG(LogWasmBrowserMedia, Warning, TEXT("Browser <video> frame copy blocked by CORS/COEP for URL: %s (serve with Access-Control-Allow-Origin and Cross-Origin-Resource-Policy: cross-origin)."), *ResolvedUrl);
+		}
 		return;
 	}
 

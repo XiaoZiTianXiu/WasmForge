@@ -93,6 +93,7 @@ private:
 	bool bLooping = false;
 	bool bHasVideoTrack = false;
 	bool bHasAudioTrack = false;
+	bool bLoggedCorsWarning = false;
 	int32 SelectedVideoTrack = INDEX_NONE;
 	int32 SelectedAudioTrack = INDEX_NONE;
 	uint32 LastDeliveredFrameSeq = 0;

@@ -179,6 +179,13 @@ void FPngImageWrapper::Compress(int32 Quality)
 		png_infop info_ptr	= png_create_info_struct(png_ptr);
 		check(info_ptr);
 
+#if PLATFORM_WASM && !PLATFORM_EXCEPTIONS_DISABLED
+		try
+		{
+			PNGWriteGuard PNGGuard(&png_ptr, &info_ptr);
+			png_bytep* row_pointers = (png_bytep*) png_malloc( png_ptr, Height*sizeof(png_bytep) );
+			PNGGuard.SetRowPointers( row_pointers );
+#else
 		png_bytep* row_pointers = (png_bytep*) png_malloc( png_ptr, Height*sizeof(png_bytep) );
 		
 		PNGWriteGuard PNGGuard(&png_ptr, &info_ptr);
@@ -197,6 +204,7 @@ void FPngImageWrapper::Compress(int32 Quality)
 			UE_LOGF(LogImageWrapper, Error, "PNG Compress Error");
 			return;
 		}
+#endif
 
 		// ---------------------------------------------------------------------------------------------------------
 		// Anything allocated on the stack after this point will not be destructed correctly in the case of an error
@@ -281,6 +289,15 @@ void FPngImageWrapper::Compress(int32 Quality)
 
 			png_write_png(png_ptr, info_ptr, Transform, NULL);
 		}
+#if PLATFORM_WASM && !PLATFORM_EXCEPTIONS_DISABLED
+		}
+		catch (const FPNGImageCRCError& e)
+		{
+			CompressedData.Empty();
+			UE_LOGF(LogImageWrapper, Error, "PNG Compress Error: %ls", *e.ErrorText);
+			return;
+		}
+#endif
 	}
 }
 
@@ -405,10 +422,11 @@ void FPngImageWrapper::UncompressPNGData(const ERGBFormat InFormat, const int32 
 	try
 #endif
 	{
-		png_bytep* row_pointers = (png_bytep*) png_malloc( png_ptr, Height*sizeof(png_bytep) );
 		PNGReadGuard PNGGuard( &png_ptr, &info_ptr );
+		png_bytep* row_pointers = (png_bytep*) png_malloc( png_ptr, Height*sizeof(png_bytep) );
 		PNGGuard.SetRowPointers(row_pointers);
 
+#if !(PLATFORM_WASM && !PLATFORM_EXCEPTIONS_DISABLED)
 		// Store the current stack pointer in the jump buffer. setjmp will return non-zero in the case of a read error.
 #if PLATFORM_ANDROID
 		//Preserve old single thread code on some platform in relation to a type incompatibility at compile time.
@@ -422,6 +440,7 @@ void FPngImageWrapper::UncompressPNGData(const ERGBFormat InFormat, const int32 
 			UE_LOGF(LogImageWrapper, Error, "PNG Decompress Error");
 			return;
 		}
+#endif
 
 		// ---------------------------------------------------------------------------------------------------------
 		// Anything allocated on the stack after this point will not be destructed correctly in the case of an error
@@ -537,6 +556,10 @@ void FPngImageWrapper::UncompressPNGData(const ERGBFormat InFormat, const int32 
 		 *	catches our custom exception thrown in user_error_fn.
 		 */
 		UE_LOGF(LogImageWrapper, Error, "FPNGImageCRCError: %ls", *e.ErrorText);
+#if PLATFORM_WASM
+		RawData.Empty();
+		return;
+#endif
 	}
 #endif
 
@@ -582,6 +605,11 @@ bool FPngImageWrapper::LoadPNGHeader()
 		png_infop info_ptr = png_create_info_struct(png_ptr);
 		check(info_ptr);
 
+#if PLATFORM_WASM && !PLATFORM_EXCEPTIONS_DISABLED
+		try
+		{
+			PNGReadGuard PNGGuard(&png_ptr, &info_ptr);
+#else
 		PNGReadGuard PNGGuard(&png_ptr, &info_ptr);
 
 		// Store the current stack pointer in the jump buffer. setjmp will return non-zero in the case of a read error.
@@ -604,6 +632,7 @@ bool FPngImageWrapper::LoadPNGHeader()
 		try
 #endif
 		{
+#endif
 			png_set_read_fn(png_ptr, this, FPngImageWrapper::user_read_compressed);
 
 			png_read_info(png_ptr, info_ptr);
@@ -683,7 +712,11 @@ void FPngImageWrapper::user_read_compressed(png_structp png_ptr, png_bytep data,
 	{
 		UE_LOGF(LogImageWrapper, Warning, "Bad PNG read length: %llu", length);
 		ctx->SetError(TEXT("Invalid length in read_compressed")); // this doesn't seem to get logged on failure.
+#if PLATFORM_WASM && !PLATFORM_EXCEPTIONS_DISABLED
+		png_error(png_ptr, "Invalid length in read_compressed");
+#else
 		return;
+#endif
 	}
 
 	FGuardedInt64 GuardedEndOffset = FGuardedInt64(ctx->ReadOffset) + length;
@@ -691,7 +724,11 @@ void FPngImageWrapper::user_read_compressed(png_structp png_ptr, png_bytep data,
 	{
 		UE_LOG(LogImageWrapper, Warning, TEXT("Bad PNG read position: offset %" INT64_FMT " num %lld length: %llu"), ctx->ReadOffset, ctx->CompressedData.Num(), length);
 		ctx->SetError(TEXT("Invalid read position for CompressedData.")); // this doesn't seem to get logged on failure.
+#if PLATFORM_WASM && !PLATFORM_EXCEPTIONS_DISABLED
+		png_error(png_ptr, "Invalid read position for CompressedData.");
+#else
 		return;
+#endif
 	}
 
 	FMemory::Memcpy(data, &ctx->CompressedData[ctx->ReadOffset], length);
@@ -724,6 +761,14 @@ void FPngImageWrapper::user_error_fn(png_structp png_ptr, png_const_charp error_
 		UE_LOGF(LogImageWrapper, Error, "PNG Error(%ls): %ls", ctx->DebugImageName != nullptr ? ctx->DebugImageName : TEXT(""), *ErrorMsg);
 
 	#if !PLATFORM_EXCEPTIONS_DISABLED
+	#if PLATFORM_WASM
+		// On Wasm with exceptions enabled (-WasmExceptions / -fwasm-exceptions -sSUPPORT_LONGJMP=wasm),
+		// unwinding via libpng's png_longjmp runs Wasm SJLJ cleanup destructors (PNGReadGuard /
+		// PNGWriteGuard -> png_destroy_*_struct) before catch(__c_longjmp) tests png_ptr->jmp_buf_local,
+		// causing a use-after-free and an uncaught __c_longjmp WebAssembly.Exception. Always unwind
+		// libpng fatal errors via C++ exception instead.
+		throw FPNGImageCRCError(ErrorMsg);
+	#else
 		/** 
 		 *	libPNG has a known issue in version 1.5.2 causing 
 		 *	an unhandled exception upon a CRC error. This code 
@@ -734,6 +779,7 @@ void FPngImageWrapper::user_error_fn(png_structp png_ptr, png_const_charp error_
 		{
 			throw FPNGImageCRCError(ErrorMsg);
 		}
+	#endif
 	#endif
 	}
 

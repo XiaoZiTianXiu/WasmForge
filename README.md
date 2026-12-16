@@ -4,6 +4,7 @@
 [![Platform](https://img.shields.io/badge/Target-WebAssembly%20%2B%20WebGPU-654FF0?logo=webassembly)](Engine/Platforms/Wasm/Docs/README.md)
 [![WasmNetGateway License](https://img.shields.io/badge/WasmNetGateway-MIT%20%2F%20Apache--2.0-2EA043)](Engine/Platforms/Wasm/Programs/WasmNetGateway/LICENSE-MIT)
 [![Hygiene & Gateway CI](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml/badge.svg)](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml)
+[![QQ Group](https://img.shields.io/badge/QQ%20Group-597551670-12B7F5?logo=tencentqq&logoColor=white)](#community)
 
 > [!IMPORTANT]
 > **WasmForge is an independently maintained modified fork of Unreal Engine 5.9** for WebAssembly & WebGPU, maintained by **XiaoZiTianXiu** and contributors. WasmForge is **not** affiliated with, endorsed by, or supported by Epic Games, Inc.
@@ -110,6 +111,14 @@ flowchart LR
 - [Web Package Lightweighting Guide](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
 - [Zero-Black-Frame & Domestic GPU Compatibility](Engine/Platforms/Wasm/Docs/DomesticGPUCompatibility.md)
 - [Contributing Guide](CONTRIBUTING.md) & [Security Policy](SECURITY.md)
+
+---
+
+## Community
+
+- **QQ Group**: **`597551670`** (Technical discussion, troubleshooting, and showcases)
+- **GitHub Discussions**: https://github.com/XiaoZiTianXiu/WasmForge/discussions
+- **Issue Tracker**: https://github.com/XiaoZiTianXiu/WasmForge/issues
 
 ---
 

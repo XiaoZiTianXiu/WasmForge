@@ -36,14 +36,17 @@ addToLibrary({
         var message = String(event.message || error || '');
         if (error && typeof WebAssembly == 'object' && typeof WebAssembly.Exception == 'function' && error instanceof WebAssembly.Exception) {
           trap = true;
-          if (typeof Module == 'object' && typeof Module.getExceptionMessage == 'function') {
+          var getExMsg = typeof getExceptionMessage == 'function'
+            ? getExceptionMessage
+            : (typeof Module == 'object' && typeof Module.getExceptionMessage == 'function' ? Module.getExceptionMessage : null);
+          if (getExMsg) {
             try {
-              var decoded = Module.getExceptionMessage(error);
+              var decoded = getExMsg(error);
               if (Array.isArray(decoded)) {
                 message = 'Uncaught C++ exception [' + String(decoded[0] || 'unknown') + ']: ' + String(decoded[1] || '');
               }
             } catch (decodeErr) {
-              // keep default message if decoding fails
+              message = 'Uncaught non-C++ WebAssembly.Exception (e.g. __c_longjmp): ' + message;
             }
           }
         }

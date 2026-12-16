@@ -4,6 +4,7 @@
 [![目标平台](https://img.shields.io/badge/Target-WebAssembly%20%2B%20WebGPU-654FF0?logo=webassembly)](Engine/Platforms/Wasm/Docs/README.md)
 [![WasmNetGateway 协议](https://img.shields.io/badge/WasmNetGateway-MIT%20%2F%20Apache--2.0-2EA043)](Engine/Platforms/Wasm/Programs/WasmNetGateway/LICENSE-MIT)
 [![CI 状态](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml/badge.svg)](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml)
+[![QQ 交流群](https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-597551670-12B7F5?logo=tencentqq&logoColor=white)](#社区交流)
 
 > [!IMPORTANT]
 > **WasmForge 是一个独立维护的 Unreal Engine 5.9 修改版分支（Independently Maintained Modified Fork of Unreal Engine）**，专注 WebAssembly 与 WebGPU 浏览器端生产级增强，由 **XiaoZiTianXiu** 及社区贡献者独立维护。WasmForge 与 Epic Games, Inc. 无官方隶属、背书或支持关系。
@@ -109,6 +110,14 @@ flowchart LR
 - [网页包体无损/近无损轻量化指南](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
 - [零黑块与国产显卡适配指南](Engine/Platforms/Wasm/Docs/DomesticGPUCompatibility.md)
 - [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+
+---
+
+## 社区交流
+
+- **QQ 交流群**：**`597551670`**（欢迎加入交流 UE5 WebAssembly / WebGPU 移植、渲染优化、国产显卡适配与项目落地经验）
+- **GitHub Discussions**：https://github.com/XiaoZiTianXiu/WasmForge/discussions
+- **问题反馈（Issues）**：https://github.com/XiaoZiTianXiu/WasmForge/issues
 
 ---
 
