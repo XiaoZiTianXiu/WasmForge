@@ -74,7 +74,7 @@ namespace UE::Wasm::Sockets
  * Main thread: registers socket Id's rings and installs the page's relay channel once. Datagrams written to the send ring
  * go out on one WebSocket per destination; messages arriving on those WebSockets land in the receive ring.
  */
-EM_JS(void, WasmSockets_Open, (int Id, double SendRing, double RecvRing, double RelayText, int SlotCount, int SlotSize), {
+EM_JS(void, WasmSockets_Open, (int Id, double SendRing, double RecvRing, double RelayText, double WtRelayText, double WtCertHashText, double TokenText, int SlotCount, int SlotSize), {
 	var Sockets = Module["ueSockets"] = Module["ueSockets"] || {};
 	var Relay = RelayText ? UTF8ToString(RelayText) : "";
 	if (!Relay) {
@@ -82,14 +82,35 @@ EM_JS(void, WasmSockets_Open, (int Id, double SendRing, double RecvRing, double 
 	} else if (Relay.indexOf("://") < 0) {
 		Relay = (location.protocol === "https:" ? "wss://" : "ws://") + Relay;
 	}
-	Sockets[Id] = { Send: SendRing, Recv: RecvRing, Relay: Relay, Slots: SlotCount, SlotSize: SlotSize, Conns: new Map(), Closed: false };
+	var WtRelay = WtRelayText ? UTF8ToString(WtRelayText) : "";
+	if (WtRelay && WtRelay.indexOf("://") < 0) {
+		WtRelay = "https://" + WtRelay;
+	}
+	var WtCertHash = WtCertHashText ? UTF8ToString(WtCertHashText) : (Module["ueWebTransportCertHash"] || "");
+	var Token = TokenText ? UTF8ToString(TokenText) : (Module["ueWebRelayToken"] || "");
+	var CertHashes = null;
+	if (WtCertHash) {
+		try {
+			var bin = atob(WtCertHash.trim());
+			var bytes = new Uint8Array(bin.length);
+			for (var i = 0; i < bin.length; ++i) { bytes[i] = bin.charCodeAt(i); }
+			CertHashes = [{ algorithm: "sha-256", value: bytes }];
+		} catch (e) {
+			console.warn("WEB SOCKETS invalid -WebTransportCertHash base64: " + e);
+		}
+	}
+	Sockets[Id] = {
+		Send: SendRing, Recv: RecvRing, Relay: Relay, WtRelay: WtRelay,
+		CertHashes: CertHashes, Token: Token,
+		Slots: SlotCount, SlotSize: SlotSize, Conns: new Map(), Closed: false
+	};
 	if (!Module["ueSocketsLogged"]) {
 		Module["ueSocketsLogged"] = true;
-		console.log("WEB SOCKETS datagrams over the relay at " + Relay);
+		console.log("WEB SOCKETS relay=" + Relay + (WtRelay ? (" webtransport=" + WtRelay) : ""));
 	}
 });
 
-/** Main thread: sends everything queued in socket Id's send ring, opening a WebSocket per new destination */
+/** Main thread: sends everything queued in socket Id's send ring, preferring WebTransport datagrams with WebSocket fallback */
 EM_JS(void, WasmSockets_Drain, (int Id), {
 	var S = Module["ueSockets"] && Module["ueSockets"][Id];
 	if (!S || S.Closed) { return; }
@@ -97,15 +118,68 @@ EM_JS(void, WasmSockets_Drain, (int Id), {
 	var State = new Int32Array(Buffer, S.Send, 4);
 	var Base = S.Send + 16;
 	var Read = Atomics.load(State, 0), Write = Atomics.load(State, 1);
+
+	var PushRecv = function(Conn, RawBytes) {
+		if (S.Closed) { return; }
+		var Data = RawBytes;
+		var FromIp = Conn.Ip >>> 0, FromPort = Conn.Port;
+		if (Conn.Beacon) {
+			if (Data.length < 6) { return; }
+			var View = new DataView(Data.buffer, Data.byteOffset, Data.byteLength);
+			FromIp = View.getUint32(0, false); FromPort = View.getUint16(4, false);
+			Data = Data.subarray(6);
+		}
+		var RecvState = new Int32Array(HEAP8.buffer, S.Recv, 4);
+		var RRead = Atomics.load(RecvState, 0), RWrite = Atomics.load(RecvState, 1);
+		if (((RWrite - RRead) >>> 0) >= S.Slots || Data.length > S.SlotSize - 12) {
+			Atomics.add(RecvState, 2, 1);
+			return;
+		}
+		var Slot = S.Recv + 16 + ((RWrite >>> 0) % S.Slots) * S.SlotSize;
+		var Header = new Uint32Array(HEAP8.buffer, Slot, 3);
+		Header[0] = Data.length; Header[1] = FromIp; Header[2] = FromPort;
+		new Uint8Array(HEAP8.buffer, Slot + 12, Data.length).set(Data);
+		Atomics.store(RecvState, 1, (RWrite + 1) | 0);
+	};
+
+	var BuildEndpointPath = function(Beacon, Address, Port) {
+		var Path = Beacon ? ("/beacon?port=" + Port) : ("/udp?to=" + Address + ":" + Port);
+		if (S.Token) {
+			Path += "&token=" + encodeURIComponent(S.Token);
+		}
+		return Path;
+	};
+
+	var OpenWebSocketFallback = function(Conn, Address, Port, Path) {
+		if (S.Closed || Conn.Ws) { return; }
+		try {
+			Conn.Ws = new WebSocket(S.Relay + Path);
+		} catch (Error) {
+			console.log("WEB SOCKETS could not open " + S.Relay + " for " + Address + ":" + Port + ": " + Error);
+			Conn.RetryAt = Date.now() + 2000;
+			return;
+		}
+		Conn.Ws.binaryType = "arraybuffer";
+		Conn.Ws.onopen = function() {
+			console.log("WEB SOCKETS WebSocket relay connected for " + Address + ":" + Port);
+			for (var I = 0; I < Conn.Pending.length; ++I) { Conn.Ws.send(Conn.Pending[I]); }
+			Conn.Pending = [];
+		};
+		Conn.Ws.onmessage = function(Event) {
+			PushRecv(Conn, new Uint8Array(Event.data));
+		};
+		Conn.Ws.onerror = function() { console.log("WEB SOCKETS WebSocket relay error for " + Address + ":" + Port + " (" + S.Relay + ")"); };
+		Conn.Ws.onclose = function(Event) {
+			console.log("WEB SOCKETS WebSocket relay closed for " + Address + ":" + Port + " (code " + Event.code + "); retrying in 2 s if still in use");
+			Conn.RetryAt = Date.now() + 2000;
+			Conn.Pending = [];
+		};
+	};
+
 	var Deliver = function(Ip, Port, Bytes) {
-		// A datagram to the broadcast address (the LAN beacon's queries) goes over the relay's /beacon channel: the relay
-		// broadcasts it on its LAN and sends back every datagram arriving on that port, each prefixed with its source
-		// (u32 IPv4 big-endian, u16 port big-endian), so replies from any host come back on the one WebSocket
 		var Beacon = (Ip >>> 0) === 0xffffffff;
 		var Key = (Beacon ? "beacon:" : Ip + ":") + Port;
 		var Conn = S.Conns.get(Key);
-		// A closed relay connection (refused destination, relay gone) stays in the map for a while, so a game sending at
-		// tick rate drops those datagrams instead of opening a WebSocket per send
 		if (Conn && Conn.RetryAt) {
 			if (Date.now() < Conn.RetryAt) { return; }
 			S.Conns.delete(Key);
@@ -113,52 +187,61 @@ EM_JS(void, WasmSockets_Drain, (int Id), {
 		}
 		if (!Conn) {
 			var Address = ((Ip >>> 24) & 255) + "." + ((Ip >>> 16) & 255) + "." + ((Ip >>> 8) & 255) + "." + (Ip & 255);
-			Conn = { Ip: Ip, Port: Port, Beacon: Beacon, Pending: [], Ws: null, Failed: false };
+			var Path = BuildEndpointPath(Beacon, Address, Port);
+			Conn = { Ip: Ip, Port: Port, Beacon: Beacon, Pending: [], Ws: null, Wt: null, WtWriter: null, WtReady: false, Failed: false };
 			S.Conns.set(Key, Conn);
-			try {
-				Conn.Ws = new WebSocket(S.Relay + (Beacon ? "/beacon?port=" + Port : "/udp?to=" + Address + ":" + Port));
-			} catch (Error) {
-				console.log("WEB SOCKETS could not open " + S.Relay + " for " + Address + ":" + Port + ": " + Error);
-				Conn.RetryAt = Date.now() + 2000;
-				return;
+
+			if (S.WtRelay && typeof WebTransport === "function") {
+				try {
+					var WtOpts = S.CertHashes ? { serverCertificateHashes: S.CertHashes } : undefined;
+					var Wt = new WebTransport(S.WtRelay + Path, WtOpts);
+					Conn.Wt = Wt;
+					Wt.ready.then(function() {
+						if (S.Closed || Conn.Wt !== Wt) { return; }
+						Conn.WtReady = true;
+						Conn.WtWriter = Wt.datagrams.writable.getWriter();
+						console.log("WEB SOCKETS WebTransport datagrams connected for " + Address + ":" + Port);
+						for (var I = 0; I < Conn.Pending.length; ++I) {
+							Conn.WtWriter.write(Conn.Pending[I]).catch(function() {});
+						}
+						Conn.Pending = [];
+						var Reader = Wt.datagrams.readable.getReader();
+						var Pump = function() {
+							Reader.read().then(function(Res) {
+								if (Res.done || S.Closed) { return; }
+								if (Res.value) { PushRecv(Conn, Res.value); }
+								Pump();
+							}).catch(function() {});
+						};
+						Pump();
+					}).catch(function(Err) {
+						console.warn("WEB SOCKETS WebTransport failed for " + Address + ":" + Port + " (" + Err + "); falling back to WebSocket");
+						Conn.Wt = null; Conn.WtWriter = null; Conn.WtReady = false;
+						OpenWebSocketFallback(Conn, Address, Port, Path);
+					});
+					Wt.closed.then(function() {
+						if (!S.Closed && Conn.Wt === Wt) {
+							Conn.Wt = null; Conn.WtWriter = null; Conn.WtReady = false;
+							Conn.RetryAt = Date.now() + 2000;
+							Conn.Pending = [];
+						}
+					}).catch(function() {});
+				} catch (Err) {
+					console.warn("WEB SOCKETS WebTransport init threw (" + Err + "); falling back to WebSocket");
+					OpenWebSocketFallback(Conn, Address, Port, Path);
+				}
+			} else {
+				OpenWebSocketFallback(Conn, Address, Port, Path);
 			}
-			Conn.Ws.binaryType = "arraybuffer";
-			Conn.Ws.onopen = function() {
-				console.log("WEB SOCKETS relay connected for " + Address + ":" + Port);
-				for (var I = 0; I < Conn.Pending.length; ++I) { Conn.Ws.send(Conn.Pending[I]); }
-				Conn.Pending = [];
-			};
-			Conn.Ws.onmessage = function(Event) {
-				if (S.Closed) { return; }
-				var Data = new Uint8Array(Event.data);
-				var FromIp = Conn.Ip >>> 0, FromPort = Conn.Port;
-				if (Conn.Beacon) {
-					if (Data.length < 6) { return; }
-					var View = new DataView(Event.data);
-					FromIp = View.getUint32(0, false); FromPort = View.getUint16(4, false);
-					Data = Data.subarray(6);
-				}
-				var RecvState = new Int32Array(HEAP8.buffer, S.Recv, 4);
-				var RRead = Atomics.load(RecvState, 0), RWrite = Atomics.load(RecvState, 1);
-				if (((RWrite - RRead) >>> 0) >= S.Slots || Data.length > S.SlotSize - 12) {
-					Atomics.add(RecvState, 2, 1);
-					return;
-				}
-				var Slot = S.Recv + 16 + ((RWrite >>> 0) % S.Slots) * S.SlotSize;
-				var Header = new Uint32Array(HEAP8.buffer, Slot, 3);
-				Header[0] = Data.length; Header[1] = FromIp; Header[2] = FromPort;
-				new Uint8Array(HEAP8.buffer, Slot + 12, Data.length).set(Data);
-				Atomics.store(RecvState, 1, (RWrite + 1) | 0);
-			};
-			Conn.Ws.onerror = function() { console.log("WEB SOCKETS relay error for " + Address + ":" + Port + " (" + S.Relay + ")"); };
-			Conn.Ws.onclose = function(Event) {
-				console.log("WEB SOCKETS relay closed for " + Address + ":" + Port + " (code " + Event.code + "); retrying in 2 s if still in use");
-				Conn.RetryAt = Date.now() + 2000;
-				Conn.Pending = [];
-			};
 		}
-		if (Conn.RetryAt || !Conn.Ws) { return; }
-		if (Conn.Ws.readyState === 1) { Conn.Ws.send(Bytes); } else if (Conn.Ws.readyState === 0) { Conn.Pending.push(Bytes); }
+		if (Conn.RetryAt) { return; }
+		if (Conn.WtReady && Conn.WtWriter) {
+			Conn.WtWriter.write(Bytes).catch(function() {});
+		} else if (Conn.Ws && Conn.Ws.readyState === 1) {
+			Conn.Ws.send(Bytes);
+		} else if (Conn.Wt || (Conn.Ws && Conn.Ws.readyState === 0)) {
+			if (Conn.Pending.length < 64) { Conn.Pending.push(Bytes); }
+		}
 	};
 	while (Read !== Write) {
 		var Slot = Base + ((Read >>> 0) % S.Slots) * S.SlotSize;
@@ -170,13 +253,19 @@ EM_JS(void, WasmSockets_Drain, (int Id), {
 	Atomics.store(State, 0, Read);
 });
 
-/** Main thread: closes socket Id's WebSockets; nothing writes to its rings afterwards */
+/** Main thread: closes socket Id's WebTransport and WebSocket connections; nothing writes to its rings afterwards */
 EM_JS(void, WasmSockets_Close, (int Id), {
 	var Sockets = Module["ueSockets"];
 	var S = Sockets && Sockets[Id];
 	if (!S) { return; }
 	S.Closed = true;
 	S.Conns.forEach(function(Conn) {
+		if (Conn.WtWriter) {
+			try { Conn.WtWriter.releaseLock(); } catch (Error) {}
+		}
+		if (Conn.Wt) {
+			try { Conn.Wt.close(); } catch (Error) {}
+		}
 		if (Conn.Ws) {
 			Conn.Ws.onmessage = null; Conn.Ws.onclose = null; Conn.Ws.onerror = null; Conn.Ws.onopen = null;
 			try { Conn.Ws.close(); } catch (Error) {}
@@ -187,7 +276,7 @@ EM_JS(void, WasmSockets_Close, (int Id), {
 
 namespace UE::Wasm::Sockets
 {
-	/** The relay from -WebRelay=host:port (empty: the page's host); read once, kept for the main thread */
+	/** The WebSocket relay from -WebRelay=host:port (empty: the page's host); read once, kept for the main thread */
 	static const char* RelayText()
 	{
 		static FAnsiString Relay = []()
@@ -197,6 +286,42 @@ namespace UE::Wasm::Sockets
 			return FAnsiString(TCHAR_TO_UTF8(*Value));
 		}();
 		return Relay.IsEmpty() ? nullptr : *Relay;
+	}
+
+	/** Optional HTTP/3 WebTransport datagram relay from -WebTransportRelay=https://host:port */
+	static const char* WtRelayText()
+	{
+		static FAnsiString Relay = []()
+		{
+			FString Value;
+			FParse::Value(FCommandLine::Get(), TEXT("WebTransportRelay="), Value);
+			return FAnsiString(TCHAR_TO_UTF8(*Value));
+		}();
+		return Relay.IsEmpty() ? nullptr : *Relay;
+	}
+
+	/** Optional base64 SHA-256 certificate hash for self-signed dev WebTransport certs (-WebTransportCertHash=...) */
+	static const char* WtCertHashText()
+	{
+		static FAnsiString Hash = []()
+		{
+			FString Value;
+			FParse::Value(FCommandLine::Get(), TEXT("WebTransportCertHash="), Value);
+			return FAnsiString(TCHAR_TO_UTF8(*Value));
+		}();
+		return Hash.IsEmpty() ? nullptr : *Hash;
+	}
+
+	/** Optional authentication token passed as ?token= (-WebRelayToken=...) */
+	static const char* RelayTokenText()
+	{
+		static FAnsiString Token = []()
+		{
+			FString Value;
+			FParse::Value(FCommandLine::Get(), TEXT("WebRelayToken="), Value);
+			return FAnsiString(TCHAR_TO_UTF8(*Value));
+		}();
+		return Token.IsEmpty() ? nullptr : *Token;
 	}
 
 	/** The socket subsystem's last error, per thread like errno: SE_EWOULDBLOCK after an empty receive */
@@ -278,7 +403,8 @@ namespace UE::Wasm::Sockets
 			emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(), [](void* Arg)
 			{
 				FOpen* Open = static_cast<FOpen*>(Arg);
-				WasmSockets_Open(Open->Id, double(UPTRINT(Open->Send)), double(UPTRINT(Open->Recv)), double(UPTRINT(RelayText())),
+				WasmSockets_Open(Open->Id, double(UPTRINT(Open->Send)), double(UPTRINT(Open->Recv)),
+					double(UPTRINT(RelayText())), double(UPTRINT(WtRelayText())), double(UPTRINT(WtCertHashText())), double(UPTRINT(RelayTokenText())),
 					int32(FSlotRing::SlotCount), int32(FSlotRing::SlotSize));
 				delete Open;
 			}, new FOpen{ Id, SendRing, RecvRing });
