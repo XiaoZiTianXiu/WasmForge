@@ -1171,15 +1171,22 @@ window.ueCompat = (() => {
   // A stage cooked with ASTC textures (ue-texture-formats names texture-compression-astc) passes -WebGPUASTC: the RHI asks for
   // ASTC by itself only on an adapter without BC, so on one with both (iPhones, Apple silicon Macs) every ASTC texture had
   // a format the device lacked. A page with texture sets leaves it to the loader, which adds it for the chosen set only
-  const domesticQueryArgs = () => {
-    const mode = String(query.get('domestic') || '').toLowerCase();
-    if (mode === 'perf' || mode === 'performance') return ['-WebGPUDomesticPerfMode'];
-    if (mode === 'safe' || mode === 'conservative') return ['-WebGPUDomesticSafeMode'];
-    if (mode === 'off' || mode === '0') return ['-NoWebGPUDomesticSafeMode'];
-    return [];
+  const wasmForgeRuntimeArgs = () => {
+    const out = [];
+    const domesticMode = String(query.get('domestic') || setting('ue-domestic-gpu', 'auto')).toLowerCase();
+    if (domesticMode === 'perf' || domesticMode === 'performance') out.push('-WebGPUDomesticPerfMode');
+    else if (domesticMode === 'safe' || domesticMode === 'conservative') out.push('-WebGPUDomesticSafeMode');
+    else if (domesticMode === 'off' || domesticMode === '0') out.push('-NoWebGPUDomesticSafeMode');
+
+    const zeroBlackParam = query.get('zeroblack');
+    const zeroBlackEnabled = zeroBlackParam !== null
+      ? (zeroBlackParam !== '0' && zeroBlackParam.toLowerCase() !== 'false')
+      : (setting('ue-zero-black-frame', '1') !== '0');
+    if (zeroBlackEnabled) out.push('-WebGPUZeroBlackFrame');
+    return out;
   };
   function textureArgs(args) {
-    const list = (args || []).concat(domesticQueryArgs());
+    const list = (args || []).concat(wasmForgeRuntimeArgs());
     if (textureSets.length) return list;
     return policy.textureFormats.includes('texture-compression-astc') && !list.includes('-WebGPUASTC') ? list.concat(['-WebGPUASTC']) : list;
   }

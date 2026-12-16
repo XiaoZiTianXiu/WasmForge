@@ -5,6 +5,7 @@
 [![WasmNetGateway 协议](https://img.shields.io/badge/WasmNetGateway-MIT%20%2F%20Apache--2.0-2EA043)](Engine/Platforms/Wasm/Programs/WasmNetGateway/LICENSE-MIT)
 [![CI 状态](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml/badge.svg)](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml)
 [![QQ 交流群](https://img.shields.io/badge/QQ%20%E4%BA%A4%E6%B5%81%E7%BE%A4-597551670-12B7F5?logo=tencentqq&logoColor=white)](#社区交流)
+[![Wiki 文档](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-GitHub%20Wiki-24292F?logo=github)](https://github.com/XiaoZiTianXiu/WasmForge/wiki)
 
 > [!IMPORTANT]
 > **WasmForge 是一个独立维护的 Unreal Engine 5.9 修改版分支（Independently Maintained Modified Fork of Unreal Engine）**，专注 WebAssembly 与 WebGPU 浏览器端生产级增强，由 **XiaoZiTianXiu** 及社区贡献者独立维护。WasmForge 与 Epic Games, Inc. 无官方隶属、背书或支持关系。
@@ -82,7 +83,9 @@ flowchart LR
    :: 仅当启用 -WasmExceptions 时需要
    python Engine\Platforms\Wasm\Build\BuildThirdParty.py FreeType2WasmEH libPNGWasmEH
    ```
-5. **编译与打包**：
+5. **编译与一键打包**：
+   - 编辑器内直接打开 **项目设置（Project Settings）→ Platforms → Wasm → WasmForge**，可视化勾选 **零黑块（Zero-Black-Frame）**、**国产显卡模式（Auto / Performance / Conservative / Off）**、**SizeOpt / ThinLTO / 链接期剥离调试信息**、**打包后体积分析报告** 与 **归档国产显卡一键启动脚本**，随后点击顶部 **Platforms → Wasm → Package Project** 即可一站式出包。
+   - 命令行打包方式：
    ```bat
    Engine\Build\BatchFiles\RunUBT.bat UnrealEditor Win64 Development
    Engine\Build\BatchFiles\RunUBT.bat UnrealGame Wasm Development
@@ -101,6 +104,7 @@ flowchart LR
 ---
 
 ## 专题文档
+- **[WasmForge GitHub Wiki（完整中英知识库）](https://github.com/XiaoZiTianXiu/WasmForge/wiki)**
 - [独立 Fork 声明与协议边界](FORK_NOTICES.md)
 - [官方 UE 5.9 Wasm 文档](Engine/Platforms/Wasm/Docs/README.md)
 - [插件生态兼容指南](Engine/Platforms/Wasm/Docs/PluginCompatibility.md)

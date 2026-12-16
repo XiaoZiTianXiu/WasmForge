@@ -2292,6 +2292,82 @@ public class WasmPlatform : Platform
 		}
 		WriteCacheList(SC.StageDirectory, Pieces, Layout);
 		LogServeHint();
+		if (Settings.GetBool("bRunStageSizeAnalyzer", true))
+		{
+			RunStageSizeAnalyzer(SC.StageDirectory);
+		}
+	}
+
+	/// <summary>WasmForge: Runs WasmStageAnalyzer.py after packaging so Editor "Platforms -> Wasm -> Package Project"
+	/// immediately prints wire-size breakdown, first-paint time estimates, and lightweighting advice in the Output Log.</summary>
+	static void RunStageSizeAnalyzer(DirectoryReference StageDirectory)
+	{
+		FileReference Analyzer = FileReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Platforms", "Wasm", "Build", "Tools", "WasmStageAnalyzer.py");
+		if (!FileReference.Exists(Analyzer))
+		{
+			return;
+		}
+		string PythonExe = null;
+		DirectoryReference PyRoot = DirectoryReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Binaries", "ThirdParty", "Python3");
+		if (DirectoryReference.Exists(PyRoot))
+		{
+			string RelExe = OperatingSystem.IsWindows() ? Path.Combine("Win64", "python.exe") : Path.Combine(OperatingSystem.IsMacOS() ? "Mac" : "Linux", "bin", "python3");
+			foreach (DirectoryReference VerDir in DirectoryReference.EnumerateDirectories(PyRoot))
+			{
+				FileReference Candidate = FileReference.Combine(VerDir, RelExe);
+				if (FileReference.Exists(Candidate))
+				{
+					PythonExe = Candidate.FullName;
+					break;
+				}
+			}
+		}
+		PythonExe ??= OperatingSystem.IsWindows() ? "python" : "python3";
+		try
+		{
+			System.Diagnostics.ProcessStartInfo Psi = new System.Diagnostics.ProcessStartInfo
+			{
+				FileName = PythonExe,
+				Arguments = $"-I -B \"{Analyzer.FullName}\" \"{StageDirectory.FullName}\"",
+				UseShellExecute = false,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				CreateNoWindow = true,
+				StandardOutputEncoding = Encoding.UTF8,
+				StandardErrorEncoding = Encoding.UTF8,
+			};
+			using System.Diagnostics.Process Proc = System.Diagnostics.Process.Start(Psi);
+			if (Proc == null)
+			{
+				return;
+			}
+			string Stdout = Proc.StandardOutput.ReadToEnd();
+			string Stderr = Proc.StandardError.ReadToEnd();
+			if (!Proc.WaitForExit(30000))
+			{
+				try { Proc.Kill(); } catch { }
+				Logger.LogWarning("Wasm: WasmStageAnalyzer timed out after 30 s (packaging output is unaffected).");
+				return;
+			}
+			if (Proc.ExitCode == 0 && !String.IsNullOrWhiteSpace(Stdout))
+			{
+				foreach (string Line in Stdout.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None))
+				{
+					if (!String.IsNullOrWhiteSpace(Line))
+					{
+						Logger.LogInformation("[WasmForge StageReport] {Line}", Line);
+					}
+				}
+			}
+			else if (!String.IsNullOrWhiteSpace(Stderr))
+			{
+				Logger.LogWarning("Wasm: WasmStageAnalyzer exited with code {Code}: {Err}", Proc.ExitCode, Stderr.Trim());
+			}
+		}
+		catch (Exception Ex)
+		{
+			Logger.LogInformation("Wasm: skipped post-package stage size analyzer ({Message})", Ex.Message);
+		}
 	}
 
 	/// <summary>An archived package plays from a double click: the page needs a web server (a file:// page cannot load the game),
@@ -2428,6 +2504,88 @@ public class WasmPlatform : Platform
 			File.SetUnixFileMode(ShFile.FullName, File.GetUnixFileMode(ShFile.FullName) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
 		}
 		Logger.LogInformation("Wasm: launchers {Bat} and {Sh} (with serve.py) written to {Archive}", BatFile.GetFileName(), ShFile.GetFileName(), ArchiveRoot);
+
+		PageSettings Settings = PageSettings.Read(Params, SC);
+		if (Settings.GetBool("bIncludeDomesticGpuLaunchers", true))
+		{
+			string ServeNoOpenArgs = $"--root \"{PageFolder}\" --port {LauncherPort} --port-tries 10 --exit-after-session 10";
+			string LocalUrl = $"http://127.0.0.1:{LauncherPort}/index.html?ue-session=1";
+			string DomesticBat = String.Join("\r\n", new[]
+			{
+				"@echo off",
+				$"rem WasmForge: Plays {Game} on Windows domestic GPUs (Moore Threads / Jingjia / Glenfly / Innosilicon) with WebGPU + Vulkan flags.",
+				"setlocal EnableExtensions",
+				"set \"ERRORLEVEL=\"",
+				"pushd \"%~dp0\" || (pause & exit /b 1)",
+				"if not exist serve.py (echo serve.py is missing next to %~nx0 & pause & popd & exit /b 1)",
+				"set \"PY=py -3\"", PyCheck, "if not errorlevel 1 goto findbrowser",
+				"set \"PY=python\"", PyCheck, "if not errorlevel 1 goto findbrowser",
+				"set \"PY=python3\"", PyCheck, "if not errorlevel 1 goto findbrowser",
+				"set \"ENGPY=\"",
+				"for /f \"tokens=2,*\" %%a in ('reg query \"HKCU\\SOFTWARE\\Epic Games\\Unreal Engine\\Builds\" 2^>nul ^| findstr /c:\"REG_SZ\"') do call :engine \"%%b\"",
+				"for /f \"tokens=2,*\" %%a in ('reg query \"HKLM\\SOFTWARE\\EpicGames\\Unreal Engine\" /s /v InstalledDirectory 2^>nul ^| findstr /c:\"REG_SZ\"') do call :engine \"%%b\"",
+				"if not defined ENGPY goto nopython",
+				"set PY=%ENGPY%", PyCheck, "if not errorlevel 1 goto findbrowser",
+				":nopython",
+				"echo Python 3.8 or newer is needed to serve the game on this computer: https://www.python.org/downloads/",
+				"pause & popd & exit /b 1",
+				":findbrowser",
+				"set \"BROWSER=\"",
+				"for %%P in (\"%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe\" \"%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe\" \"%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe\" \"%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe\" \"%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe\") do if exist %%~P if not defined BROWSER set \"BROWSER=%%~P\"",
+				"if defined BROWSER (",
+				$"  start \"\" \"%BROWSER%\" --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan --enable-gpu-rasterization --enable-zero-copy \"{LocalUrl}\"",
+				$"  %PY% -I -B serve.py {ServeNoOpenArgs}",
+				") else (",
+				$"  %PY% -I -B serve.py {ServeArgs}",
+				")",
+				"set \"RC=%errorlevel%\"",
+				"if not \"%RC%\"==\"0\" pause",
+				"popd & exit /b %RC%",
+				":engine",
+				"if defined ENGPY exit /b 0",
+				"set \"E=%~1\"",
+				"set \"E=%E:/=\\%\"",
+				"for /d %%D in (\"%E%\\Engine\\Binaries\\ThirdParty\\Python3\\*\") do if exist \"%%D\\Win64\\python.exe\" set ENGPY=\"%%D\\Win64\\python.exe\"",
+				"if not defined ENGPY for /d %%D in (\"%E%\\Engine\\Binaries\\ThirdParty\\Python3\\Win*\") do if exist \"%%D\\python.exe\" set ENGPY=\"%%D\\python.exe\"",
+				"exit /b 0",
+				"",
+			});
+			string DomesticSh = String.Join("\n", new[]
+			{
+				"#!/bin/sh",
+				$"# WasmForge: Plays {Game} on UOS / Kylin / Linux domestic GPUs with Chromium Vulkan WebGPU flags.",
+				"# Pass --prime on dual-GPU laptops/desktops to export DRI_PRIME=1.",
+				"case \"$0\" in */*) cd \"${0%/*}\" || exit 1;; esac",
+				"for A in \"$@\"; do [ \"$A\" = \"--prime\" ] && export DRI_PRIME=1; done",
+				"ok() { \"$1\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; }",
+				"PY=",
+				"for N in python3 python; do P=$(command -v \"$N\") && ok \"$P\" && { PY=$P; break; }; done",
+				"if [ -z \"$PY\" ]; then echo \"Python 3.8 or newer is needed to serve the game.\"; exit 1; fi",
+				"BROWSER=",
+				"for B in chromium chromium-browser google-chrome google-chrome-stable browser qaxbrowser-safe microsoft-edge; do P=$(command -v \"$B\" 2>/dev/null) && { BROWSER=$P; break; }; done",
+				"if [ -n \"$BROWSER\" ]; then",
+				$"  \"$PY\" -I -B serve.py {ServeNoOpenArgs} &",
+				"  SRV_PID=$!",
+				"  sleep 1",
+				$"  \"$BROWSER\" --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist \"{LocalUrl}\" >/dev/null 2>&1 &",
+				"  wait \"$SRV_PID\"",
+				"else",
+				$"  exec \"$PY\" -I -B serve.py {ServeArgs}",
+				"fi",
+				"",
+			});
+			FileReference DomesticBatFile = FileReference.Combine(ArchiveRoot, $"Play_{Game}{LauncherSuffix}_DomesticGPU.bat");
+			FileReference DomesticShFile = FileReference.Combine(ArchiveRoot, $"play-{Game.ToLowerInvariant()}{LauncherSuffix}-uos-kylin.sh");
+			FileReference.MakeWriteable(DomesticBatFile);
+			FileReference.MakeWriteable(DomesticShFile);
+			File.WriteAllText(DomesticBatFile.FullName, DomesticBat, new UTF8Encoding(false));
+			File.WriteAllText(DomesticShFile.FullName, DomesticSh, new UTF8Encoding(false));
+			if (!OperatingSystem.IsWindows())
+			{
+				File.SetUnixFileMode(DomesticShFile.FullName, File.GetUnixFileMode(DomesticShFile.FullName) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+			}
+			Logger.LogInformation("Wasm: domestic GPU launchers {Bat} and {Sh} written to {Archive}", DomesticBatFile.GetFileName(), DomesticShFile.GetFileName(), ArchiveRoot);
+		}
 	}
 
 	public override IProcessResult RunClient(ERunOptions ClientRunFlags, string ClientApp, string ClientCmdLine, ProjectParams Params)
@@ -3187,6 +3345,12 @@ public class WasmPlatform : Platform
 			return Config.TryGetValue(Section, Key, out int Value) ? Value : Default;
 		}
 
+		public bool GetBool(string Key, bool Default)
+		{
+			string Value = Get(Key);
+			return Value == null ? Default : BoolMeta(Value) == "1";
+		}
+
 		/// <summary>An array setting (+Key=... lines); empty when unset</summary>
 		public IReadOnlyList<string> GetArray(string Key)
 		{
@@ -3233,6 +3397,9 @@ public class WasmPlatform : Platform
 			("IOSPthreadPoolSize", "ue-pool-ios", PoolMeta),
 			("AndroidPthreadPoolSize", "ue-pool-android", PoolMeta),
 			("DesktopPthreadPoolSize", "ue-pool-desktop", PoolMeta),
+			// WasmForge: Zero-Black-Frame and Chinese domestic GPU profile controls
+			("bZeroBlackFrame", "ue-zero-black-frame", BoolMeta),
+			("DomesticGpuMode", "ue-domestic-gpu", DomesticGpuMeta),
 		};
 
 		/// <summary>The project's CrashReportClient settings ([CrashReportClient] in its Engine config: the section the engine
@@ -3265,6 +3432,26 @@ public class WasmPlatform : Platform
 		static string PoolMeta(string Value)
 		{
 			return Int32.TryParse(Value, out int Size) ? Math.Clamp(Size, 0, 128).ToString() : "0";
+		}
+
+		/// <summary>EWasmDomesticGpuMode as the page reads it: auto, perf, safe, or off</summary>
+		static string DomesticGpuMeta(string Value)
+		{
+			string Name = Value.Trim();
+			Name = Name.Substring(Name.LastIndexOf(':') + 1);
+			if (Name.Equals("Performance", StringComparison.OrdinalIgnoreCase) || Name.Equals("perf", StringComparison.OrdinalIgnoreCase) || Name == "1")
+			{
+				return "perf";
+			}
+			if (Name.Equals("Conservative", StringComparison.OrdinalIgnoreCase) || Name.Equals("safe", StringComparison.OrdinalIgnoreCase) || Name == "2")
+			{
+				return "safe";
+			}
+			if (Name.Equals("Off", StringComparison.OrdinalIgnoreCase) || Name == "3")
+			{
+				return "off";
+			}
+			return "auto";
 		}
 
 		/// <summary>Each set key replaces its <meta name="..." content="..."> value (added to the head when the template has no

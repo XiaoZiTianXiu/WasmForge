@@ -163,8 +163,10 @@ namespace UnrealBuildTool
 		public bool bDuplicateFunctionElimination = true;
 
 		/// <summary>Compile modules at -Oz/-Os when their OptimizationLevel asks for size
-		/// (OptimizeForSizeModules, -OptimizationLevel=Size). Opt-in (default false: the default -O3/-O2 everywhere); -WasmSizeOpt</summary>
+		/// (OptimizeForSizeModules, -OptimizationLevel=Size). Opt-in (default false: the default -O3/-O2 everywhere); -WasmSizeOpt
+		/// or Project Settings -> Platforms -> Wasm -> WasmForge -> Optimize Wasm Binary For Size.</summary>
 		[CommandLine("-WasmSizeOpt")]
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/WasmTargetPlatform.WasmTargetSettings", "bOptimizeWasmForSize")]
 		[RequiresUniqueBuildEnvironment]
 		public bool bHonorSizeOptimization = false;
 
@@ -175,8 +177,10 @@ namespace UnrealBuildTool
 		public string LinkOptimization = "";
 
 		/// <summary>Link-time optimization, empty for none (default), "thin" or "full". Links of a
-		/// large game take far longer; measure frame time before keeping it. -WASMLTO=thin on the UBT command line</summary>
+		/// large game take far longer; measure frame time before keeping it. -WASMLTO=thin on the UBT command line
+		/// or Project Settings -> Platforms -> Wasm -> WasmForge -> Wasm Link-Time Optimization.</summary>
 		[CommandLine("-WASMLTO=")]
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/WasmTargetPlatform.WasmTargetSettings", "WasmLtoMode")]
 		[RequiresUniqueBuildEnvironment]
 		public string LTO = "";
 
@@ -184,6 +188,7 @@ namespace UnrealBuildTool
 		/// Requires matching Wasm EH builds of FreeType2 and libPNG in Engine/Platforms/Wasm/Intermediate/ThirdParty/wasm-eh/
 		/// (build with: python Engine/Platforms/Wasm/Build/BuildThirdParty.py FreeType2WasmEH libPNGWasmEH).</summary>
 		[CommandLine("-WasmExceptions")]
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/WasmTargetPlatform.WasmTargetSettings", "bUseWasmExceptions")]
 		[RequiresUniqueBuildEnvironment]
 		public bool bUseWasmExceptions = false;
 
@@ -191,7 +196,38 @@ namespace UnrealBuildTool
 		/// runs and omits separate DWARF sidecars while keeping Development assertions intact. Useful on memory-constrained
 		/// Windows hosts; combine with BINARYEN_CORES to cap Binaryen worker memory.</summary>
 		[CommandLine("-WasmStripLinkDebugInfo")]
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/WasmTargetPlatform.WasmTargetSettings", "bStripLinkDebugInfo")]
 		public bool bStripLinkDebugInfo = false;
+
+		/// <summary>Normalizes WasmLtoMode enum/config values (e.g. None, Thin, Full) to "", "thin", or "full".</summary>
+		internal static string NormalizeLtoMode(string Value)
+		{
+			if (string.IsNullOrWhiteSpace(Value))
+			{
+				return "";
+			}
+			string Trimmed = Value.Trim();
+			int ScopeIdx = Trimmed.LastIndexOf("::", System.StringComparison.Ordinal);
+			if (ScopeIdx >= 0)
+			{
+				Trimmed = Trimmed.Substring(ScopeIdx + 2);
+			}
+			if (Trimmed.Equals("None", System.StringComparison.OrdinalIgnoreCase)
+				|| Trimmed.Equals("Off", System.StringComparison.OrdinalIgnoreCase)
+				|| Trimmed == "0")
+			{
+				return "";
+			}
+			if (Trimmed.Equals("Thin", System.StringComparison.OrdinalIgnoreCase) || Trimmed == "1")
+			{
+				return "thin";
+			}
+			if (Trimmed.Equals("Full", System.StringComparison.OrdinalIgnoreCase) || Trimmed == "2")
+			{
+				return "full";
+			}
+			return Trimmed;
+		}
 
 		/// <summary>Extra compiler arguments (for size: -fc++-static-destructors=thread-local drops the exit-time destructor
 		/// registrations of globals; measure first)</summary>
@@ -236,7 +272,7 @@ namespace UnrealBuildTool
 		public bool bDuplicateFunctionElimination => Inner.bDuplicateFunctionElimination;
 		public bool bHonorSizeOptimization => Inner.bHonorSizeOptimization;
 		public string LinkOptimization => Inner.LinkOptimization;
-		public string LTO => Inner.LTO;
+		public string LTO => WasmTargetRules.NormalizeLtoMode(Inner.LTO);
 		public bool bUseWasmExceptions => Inner.bUseWasmExceptions;
 		public bool bStripLinkDebugInfo => Inner.bStripLinkDebugInfo;
 		public string ExtraCompileArgs => Inner.ExtraCompileArgs;

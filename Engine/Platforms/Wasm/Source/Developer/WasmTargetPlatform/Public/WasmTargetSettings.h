@@ -120,6 +120,32 @@ enum class EWasmQueryArgs : uint8
 	Off,
 };
 
+/** WasmForge: Runtime performance/safety profile for Chinese domestic GPUs */
+UENUM(BlueprintType)
+enum class EWasmDomesticGpuMode : uint8
+{
+	/** Automatically detect domestic GPUs by PCI Vendor ID / adapter name and pick Performance or Conservative profile */
+	Auto,
+	/** Force Domestic Performance profile (768 MB Mobile Deferred pool, RenderBundles, dynamic UBOs, ZeroBlackFrame) */
+	Performance,
+	/** Force Domestic Conservative profile (64-bit half-float bandwidth guard, no occlusion query stalls, ZeroBlackFrame) */
+	Conservative,
+	/** Disable automatic domestic GPU adjustments */
+	Off,
+};
+
+/** WasmForge: Link-time optimization mode for smaller/faster .wasm binaries (maps to -WASMLTO=) */
+UENUM(BlueprintType)
+enum class EWasmLtoMode : uint8
+{
+	/** No LTO (fastest link times) */
+	None,
+	/** ThinLTO: strong size & speed wins with parallel linking (recommended for Shipping) */
+	Thin,
+	/** Full LTO: maximum binary reduction with significantly longer link times */
+	Full,
+};
+
 UCLASS(config = Engine, defaultconfig, BlueprintType)
 class WASMTARGETPLATFORM_API UWasmTargetSettings : public UObject
 {
@@ -448,4 +474,43 @@ public:
 	 *  groups stay in their library's container. An entry for a mobile format names a chunk every tier loads instead */
 	UPROPERTY(EditAnywhere, config, Category = "Packaging")
 	TArray<FString> ShaderColdContainers;
+
+	// ---- WasmForge ----------------------------------------------------------------------------------------------------
+	// One-click production controls for Zero-Black-Frame rendering, Chinese domestic GPU adaptation, binary lightweighting,
+	// and post-package diagnostics. Every option here takes effect directly from Editor "Platforms -> Wasm -> Package Project".
+
+	/** Guarantee live draws never skip for asynchronously compiling WebGPU pipelines (zero transient black mosaic blocks)
+	 *  while keeping loading-cover prewarm fast and asynchronous. Passes -WebGPUZeroBlackFrame via index.html. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Zero-Black-Frame Pipelines"))
+	bool bZeroBlackFrame = true;
+
+	/** Chinese domestic GPU runtime profile (Moore Threads, Jingjia Micro, Glenfly, Zhaoxin, Innosilicon, Huawei Maleoon, Loongson).
+	 *  Auto classifies high-VRAM discrete GPUs into Performance and Xinchuang/integrated GPUs into Conservative automatically. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Domestic GPU Mode"))
+	EWasmDomesticGpuMode DomesticGpuMode = EWasmDomesticGpuMode::Auto;
+
+	/** Compile size-flagged modules at -Oz/-Os (-WasmSizeOpt) for smaller .wasm downloads (recommended for Shipping). */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Optimize Wasm Binary For Size (-WasmSizeOpt)"))
+	bool bOptimizeWasmForSize = false;
+
+	/** Link-time optimization mode (-WASMLTO=thin|full) for smaller and faster Shipping .wasm binaries. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Wasm Link-Time Optimization (-WASMLTO)"))
+	EWasmLtoMode WasmLtoMode = EWasmLtoMode::None;
+
+	/** Strip DWARF debug sections in wasm-ld before Binaryen runs (-WasmStripLinkDebugInfo) to sharply lower peak host RAM during linking. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Strip Debug Info At Link (-WasmStripLinkDebugInfo)"))
+	bool bStripLinkDebugInfo = false;
+
+	/** Opt-in native WebAssembly exception handling (-fwasm-exceptions -sSUPPORT_LONGJMP=wasm).
+	 *  Requires building FreeType2WasmEH and libPNGWasmEH via Engine/Platforms/Wasm/Build/BuildThirdParty.py. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Native Wasm Exceptions (-WasmExceptions)"))
+	bool bUseWasmExceptions = false;
+
+	/** Automatically run WasmStageAnalyzer.py after packaging to log wire-size breakdown, load-time estimates, and lightweighting advice. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Log Stage Size & Lightweighting Report After Packaging"))
+	bool bRunStageSizeAnalyzer = true;
+
+	/** Generate ready-to-run Windows Vulkan and UOS/Kylin Linux WebGPU launchers alongside Play_<Game>.bat when archiving a package. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Include Domestic GPU Launchers In Archive"))
+	bool bIncludeDomesticGpuLaunchers = true;
 };

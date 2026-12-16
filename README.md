@@ -5,6 +5,7 @@
 [![WasmNetGateway License](https://img.shields.io/badge/WasmNetGateway-MIT%20%2F%20Apache--2.0-2EA043)](Engine/Platforms/Wasm/Programs/WasmNetGateway/LICENSE-MIT)
 [![Hygiene & Gateway CI](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml/badge.svg)](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml)
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-597551670-12B7F5?logo=tencentqq&logoColor=white)](#community)
+[![Wiki](https://img.shields.io/badge/Docs-GitHub%20Wiki-24292F?logo=github)](https://github.com/XiaoZiTianXiu/WasmForge/wiki)
 
 > [!IMPORTANT]
 > **WasmForge is an independently maintained modified fork of Unreal Engine 5.9** for WebAssembly & WebGPU, maintained by **XiaoZiTianXiu** and contributors. WasmForge is **not** affiliated with, endorsed by, or supported by Epic Games, Inc.
@@ -83,6 +84,8 @@ flowchart LR
    python Engine\Platforms\Wasm\Build\BuildThirdParty.py FreeType2WasmEH libPNGWasmEH
    ```
 5. **Build Editor & Package a Wasm Project**:
+   - In the Unreal Editor, open **Project Settings → Platforms → Wasm → WasmForge** to visually toggle **Zero-Black-Frame Pipelines**, **Domestic GPU Mode** (`Auto` / `Performance` / `Conservative` / `Off`), **Optimize Wasm Binary For Size**, **Wasm LTO**, **Strip Link Debug Info**, **Post-Package Stage Size Report**, and **Archive Domestic GPU Launchers**, then click **Platforms → Wasm → Package Project**.
+   - Or package via CLI:
    ```bat
    Engine\Build\BatchFiles\RunUBT.bat UnrealEditor Win64 Development
    Engine\Build\BatchFiles\RunUBT.bat UnrealGame Wasm Development
@@ -102,6 +105,7 @@ flowchart LR
 
 ## Documentation Index
 
+- **[WasmForge GitHub Wiki (Bilingual Knowledge Base)](https://github.com/XiaoZiTianXiu/WasmForge/wiki)**
 - [Independent Fork Notice & License Boundaries](FORK_NOTICES.md)
 - [Official UE 5.9 Wasm Guide](Engine/Platforms/Wasm/Docs/README.md)
 - [Plugin Ecosystem Compatibility](Engine/Platforms/Wasm/Docs/PluginCompatibility.md)
