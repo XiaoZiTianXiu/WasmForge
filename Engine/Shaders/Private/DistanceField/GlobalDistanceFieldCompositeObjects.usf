@@ -28,6 +28,7 @@ Texture3D<uint> ParentPageTableLayerTexture;
 
 StructuredBuffer<uint> ComposeTileBuffer;
 StructuredBuffer<uint> PageTileBuffer;
+uint ComposePageStartOffset;
 float InfluenceRadius;
 float InfluenceRadiusSq;
 uint3 ClipmapResolution;
@@ -92,8 +93,13 @@ void CompositeObjectsIntoPagesCS(
 	const FDFVector3 PreViewTranslation = MakeDFVector3(PreViewTranslationHigh, PreViewTranslationLow);
 
 	uint ThreadIndex = (GroupThreadId.z * THREADGROUP_SIZE + GroupThreadId.y) * THREADGROUP_SIZE + GroupThreadId.x;
+#if GLOBAL_DISTANCE_FIELD_COMPOSE_2D_DISPATCH
+	uint3 PageGridCoord = UnpackPageUpdateTile(ComposeTileBuffer[ComposePageStartOffset + GroupId.x]);
+	uint LinearPageGroupOffset = GroupId.y;
+#else
 	uint3 PageGridCoord = UnpackPageUpdateTile(ComposeTileBuffer[GroupId.x / GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM]);
 	uint LinearPageGroupOffset = GroupId.x % GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM;
+#endif
 
 	uint3 PageGroupOffset;
 	PageGroupOffset.x = LinearPageGroupOffset % GLOBAL_DISTANCE_FIELD_PAGE_GROUP_X;

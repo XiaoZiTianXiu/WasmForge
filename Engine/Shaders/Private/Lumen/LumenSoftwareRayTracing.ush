@@ -345,7 +345,21 @@ FHeightfieldRayStep HeightfieldRayStep(FLumenCardData LumenCardData, uint LocalC
 
 	FLumenCardSample CardSample = ComputeSurfaceCacheSample(LumenCardData, LocalCardIndex, LocalSamplePosition.xy, SampleRadius, bHiResSurface);
 
+#if COMPILER_WGSL
+	// Browser WebGPU does not expose linear filtering on R16Unorm (LumenCardScene.DepthAtlas).
+	// Gather the 2x2 neighborhood with a non-filtering sampler and interpolate manually to avoid stepped heights.
+	float2 DepthAtlasTexelPos = CardSample.PhysicalAtlasUV * LumenCardScene.PhysicalAtlasSize - 0.5f;
+	float2 DepthBilinearFrac = frac(DepthAtlasTexelPos);
+	float2 DepthGatherUV = (floor(DepthAtlasTexelPos) + 1.0f) * LumenCardScene.InvPhysicalAtlasSize;
+	// GatherRed returns (x=(0,1), y=(1,1), z=(1,0), w=(0,0)); .wzxy reorders to (00, 10, 01, 11).
+	float4 GatheredDepths = LumenCardScene.DepthAtlas.GatherRed(GlobalPointClampedSampler, DepthGatherUV).wzxy;
+	float NormalizedDepth = lerp(
+		lerp(GatheredDepths.x, GatheredDepths.y, DepthBilinearFrac.x),
+		lerp(GatheredDepths.z, GatheredDepths.w, DepthBilinearFrac.x),
+		DepthBilinearFrac.y);
+#else
 	float NormalizedDepth = Texture2DSampleLevel(LumenCardScene.DepthAtlas, GlobalBilinearClampedSampler, CardSample.PhysicalAtlasUV, 0).x;
+#endif
 
 	FHeightfieldRayStep RayStep;
 	RayStep.tValue = tValue;

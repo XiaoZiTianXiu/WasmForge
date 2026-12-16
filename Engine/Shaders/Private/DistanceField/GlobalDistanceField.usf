@@ -173,7 +173,11 @@ void ClearIndirectArgBufferCS(
 	if (all(DispatchThreadId) == 0)
 	{
 		const uint3 ClearValue = uint3(0, 1, 1);
+	#if GLOBAL_DISTANCE_FIELD_COMPOSE_2D_DISPATCH
+		WriteDispatchIndirectArgs(RWPageComposeIndirectArgBuffer, 0, uint3(0, GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM, 1));
+	#else
 		WriteDispatchIndirectArgs(RWPageComposeIndirectArgBuffer, 0, ClearValue);
+	#endif
 		WriteDispatchIndirectArgs(RWPageUpdateIndirectArgBuffer, 0, ClearValue);
 		WriteDispatchIndirectArgs(RWCullGridUpdateIndirectArgBuffer, 0, ClearValue);
 		WriteDispatchIndirectArgs(RWBuildObjectGridIndirectArgBuffer, 0, ClearValue);
@@ -555,10 +559,40 @@ void AllocatePagesCS(
 		if (Page.bValid)
 		{
 			uint DestIndex;
+		#if GLOBAL_DISTANCE_FIELD_COMPOSE_2D_DISPATCH
+			InterlockedAdd(RWPageComposeIndirectArgBuffer[0], 1, DestIndex);
+			RWPageComposeTileBuffer[DestIndex] = PackPageUpdateTile(PageGridCoord);
+		#else
 			InterlockedAdd(RWPageComposeIndirectArgBuffer[0], GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM, DestIndex);
 			RWPageComposeTileBuffer[DestIndex / GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM] = PackPageUpdateTile(PageGridCoord);
+		#endif
 
 			InterlockedAdd(RWBuildObjectGridIndirectArgBuffer[0], 1);
+		}
+	}
+}
+
+#endif
+
+#ifdef BuildPageComposeChunkIndirectArgsCS
+
+Buffer<uint> SourcePageComposeIndirectArgBuffer;
+RWBuffer<uint> RWChunkedPageComposeIndirectArgBuffer;
+uint NumComposeChunks;
+uint MaxPagesPerChunk;
+
+[numthreads(1, 1, 1)]
+void BuildPageComposeChunkIndirectArgsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (DispatchThreadId.x == 0)
+	{
+		const uint TotalPages = SourcePageComposeIndirectArgBuffer[0];
+		for (uint ChunkIndex = 0; ChunkIndex < NumComposeChunks; ++ChunkIndex)
+		{
+			const uint ChunkStart = ChunkIndex * MaxPagesPerChunk;
+			const uint RemainingPages = TotalPages > ChunkStart ? (TotalPages - ChunkStart) : 0u;
+			const uint ChunkPages = min(RemainingPages, MaxPagesPerChunk);
+			WriteDispatchIndirectArgs(RWChunkedPageComposeIndirectArgBuffer, ChunkIndex, ChunkPages, GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM, 1u);
 		}
 	}
 }

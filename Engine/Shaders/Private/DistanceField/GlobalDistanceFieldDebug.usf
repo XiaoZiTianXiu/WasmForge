@@ -34,7 +34,11 @@ void GlobalDistanceFieldAccumulateUpdatedPagesCS(
 {
 	if (all(DispatchThreadId.xyz == 0))
 	{
+	#if GLOBAL_DISTANCE_FIELD_COMPOSE_2D_DISPATCH
+		InterlockedAdd(RWPageStatsBuffer[2], PageComposeIndirectArgBuffer[0]);
+	#else
 		InterlockedAdd(RWPageStatsBuffer[2], PageComposeIndirectArgBuffer[0] / GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM);
+	#endif
 	}
 }
 

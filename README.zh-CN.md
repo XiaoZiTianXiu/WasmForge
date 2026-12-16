@@ -17,6 +17,7 @@ Epic Games 在 `UE 5.9.0-release` 中正式引入了官方 `Engine/Platforms/Was
 |---|---|---|
 | **官方 Wasm 底座** | `Engine/Platforms/Wasm`、ES3.1 Forward/Deferred、SM5 Desktop、HTTP (`fetch`)、WebSockets、Launch On、Oodle、VolumetricFog | **100% 完整保留官方 5.9.0 底座** |
 | **Lumen Reflections（SM5 桌面档）** | 默认关闭（`r.Lumen.Reflections.Allow=0`） | **默认开启**：修复 WGSL Subgroup 发散前缀偏移并提升反射 UAV 格式至 `PF_FloatRGBA` |
+| **大世界 Lumen 与 GlobalSDF** | 大图 GlobalSDF 1D 派发超 `65535`、Radiosity 无跨帧累积、`R16Unorm` 地形深度阶梯伪影 | **2D/自动分片 GlobalSDF 合成**、**`PF_FloatRGBA` Radiosity 跨帧累积**、**Heightfield 2×2 Gather 手工双线性插值**，以及定向离屏阴影 16-Storage-Buffer 零拷贝精简 |
 | **实验性 WebGPU Nanite** | 不支持（`bSupportsNanite=false`） | **项目按需开启**（`r.Nanite.ProjectEnabled=True`）：基于 `COMPILER_WGSL` 的无锁 3-Word 32 位存储缓冲原子 VisBuffer 模拟路径 |
 | **浏览器多人联机传输** | 仅含开发用 Python WebSocket 脚本（`ws_relay.py`） | **`SocketSubsystemWasm` 升级为 HTTP/3 WebTransport 不可靠数据报优先 + WS/WSS 自动回退**，配套纯标准 Rust 独立中继网关 **`WasmNetGateway`**（MIT/Apache-2.0，零第三方 Fork 依赖） |
 | **浏览器原生 `<video>` 视频材质** | 仅支持商业 Bink Media | Clean-Room **`WasmBrowserMedia`** 插件：原生硬件解码 MP4 / WebM / HLS / DASH 直出 `UMediaPlayer` 与 `UMediaTexture` |

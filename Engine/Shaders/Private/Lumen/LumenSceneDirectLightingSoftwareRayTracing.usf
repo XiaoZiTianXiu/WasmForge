@@ -194,6 +194,13 @@ void LumenSceneDirectLightingTraceDistanceFieldShadowsCS(
 	if (!ShadowMaskRay.bShadowFactorComplete)
 	{
 		FDeferredLightData LightData;
+	#if COMPILER_WGSL && (OFFSCREEN_SHADOWING_TRACE_MESH_SDF || OFFSCREEN_SHADOWING_TRACE_HEIGHTFIELDS)
+		// Per-object distance-field and heightfield offscreen shadow permutations are only dispatched
+		// for standalone directional lights (bUseLightTilesPerLightType == 0). Reading light parameters
+		// directly from uniforms drops the unused LumenPackedLights storage buffer so the stage stays
+		// within WebGPU's 16-storage-buffer limit without per-dispatch gather copies.
+		LightData = InitDeferredLightFromUniforms(LIGHT_TYPE);
+	#else
 		if (bUseLightTilesPerLightType != 0)
 		{
 			LightData = LoadLumenLight(LightTile.LightIndex, DFHackToFloat(PrimaryView.PreViewTranslation), GetViewExposure(ViewIndex)).DeferredLightData;
@@ -202,6 +209,7 @@ void LumenSceneDirectLightingTraceDistanceFieldShadowsCS(
 		{
 			LightData = InitDeferredLightFromUniforms(LIGHT_TYPE);
 		}
+	#endif
 
 		FLumenCardData CardData = GetLumenCardData(CardPage.CardIndex);
 		FLumenSurfaceCacheData SurfaceCacheData = GetSurfaceCacheData(CardData, CardUV, AtlasUV);

@@ -1544,6 +1544,26 @@ class FClearIndirectArgBufferCS : public FGlobalShader
 
 IMPLEMENT_GLOBAL_SHADER(FClearIndirectArgBufferCS, "/Engine/Private/DistanceField/GlobalDistanceField.usf", "ClearIndirectArgBufferCS", SF_Compute);
 
+class FBuildPageComposeChunkIndirectArgsCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FBuildPageComposeChunkIndirectArgsCS);
+	SHADER_USE_PARAMETER_STRUCT(FBuildPageComposeChunkIndirectArgsCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, SourcePageComposeIndirectArgBuffer)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RWChunkedPageComposeIndirectArgBuffer)
+		SHADER_PARAMETER(uint32, NumComposeChunks)
+		SHADER_PARAMETER(uint32, MaxPagesPerChunk)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsWebGPUShaderPlatform(Parameters.Platform) && ShouldCompileDistanceFieldAOShaders(Parameters.Platform);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FBuildPageComposeChunkIndirectArgsCS, "/Engine/Private/DistanceField/GlobalDistanceField.usf", "BuildPageComposeChunkIndirectArgsCS", SF_Compute);
+
 class FBuildGridTilesCS : public FGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FBuildGridTilesCS);
@@ -1698,6 +1718,7 @@ class FCompositeObjectsIntoPagesCS : public FGlobalShader
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<UNORM float>, RWCoverageAtlasTexture)
 		RDG_BUFFER_ACCESS(ComposeIndirectArgBuffer, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ComposeTileBuffer)
+		SHADER_PARAMETER(uint32, ComposePageStartOffset)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HeightfieldMarkedPageBuffer)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint>, RWPageTableCombinedTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint>, ParentPageTableLayerTexture)
@@ -2916,19 +2937,6 @@ void UpdateGlobalDistanceFieldCache(
 			{
 				if (Scene->DistanceFieldSceneData.NumObjectsInBuffer > 0 || PackedClipmap.UpdateRegionHeightfield.ComponentDescriptions.Num() > 0)
 				{
-					FCompositeObjectsIntoPagesCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FCompositeObjectsIntoPagesCS::FParameters>();
-					PassParameters->RWPageAtlasTexture = PageAtlasTextureUAV;
-					PassParameters->RWCoverageAtlasTexture = CoverageAtlasTextureUAV;
-					PassParameters->RWPageTableCombinedTexture = PageTableCombinedTextureUAV;
-					PassParameters->ComposeIndirectArgBuffer = PackedClipmap.PageComposeIndirectArgBuffer;
-					PassParameters->ComposeTileBuffer = GraphBuilder.CreateSRV(PackedClipmap.PageComposeTileBuffer, PF_R32_UINT);
-					PassParameters->ParentPageTableLayerTexture = ParentPageTableLayerTexture;
-					PassParameters->CullGridObjectHeader = GraphBuilder.CreateSRV(PackedClipmap.CullGridObjectHeader, PF_R32_UINT);
-					PassParameters->CullGridObjectArray = GraphBuilder.CreateSRV(PackedClipmap.CullGridObjectArray, PF_R32_UINT);
-					PassParameters->DistanceFieldObjectBuffers = DistanceFieldObjectBuffers;
-					PassParameters->DistanceFieldAtlas = DistanceFieldAtlas;
-					PassParameters->GlobalDistanceFieldUpdateParameters = PackedClipmap.UpdateParameters;
-
 					FCompositeObjectsIntoPagesCS::FPermutationDomain PermutationVector;
 					PermutationVector.Set<FCompositeObjectsIntoPagesCS::FComposeParentDistanceField>(ParentPageTableLayerTexture != nullptr);
 					PermutationVector.Set<FCompositeObjectsIntoPagesCS::FProcessDistanceFields>(Scene->DistanceFieldSceneData.NumObjectsInBuffer > 0);
@@ -2936,13 +2944,59 @@ void UpdateGlobalDistanceFieldCache(
 					PermutationVector.Set<FCompositeObjectsIntoPagesCS::FOffsetDataStructure>(GDistanceFieldOffsetDataStructure);
 					auto ComputeShader = View.ShaderMap->GetShader<FCompositeObjectsIntoPagesCS>(PermutationVector);
 
-					FComputeShaderUtils::AddPass(
-						GraphBuilder,
-						RDG_EVENT_NAME("CompositeObjectsIntoPages Clipmap:%d", PackedClipmap.Index),
-						ComputeShader,
-						PassParameters,
-						PackedClipmap.PageComposeIndirectArgBuffer,
-						0);
+					constexpr uint32 WebGPUMaxWorkgroupsPerDim = 65535u;
+					const uint32 MaxClipmapPages = uint32(PackedClipmap.PageGridResolution.X) * uint32(PackedClipmap.PageGridResolution.Y) * uint32(PackedClipmap.PageGridResolution.Z);
+					const bool bUseChunkedWebGPUDispatch = IsWebGPUShaderPlatform(View.GetShaderPlatform()) && MaxClipmapPages > WebGPUMaxWorkgroupsPerDim;
+
+					FRDGBufferRef DispatchIndirectArgBuffer = PackedClipmap.PageComposeIndirectArgBuffer;
+					uint32 NumDispatchChunks = 1u;
+
+					if (bUseChunkedWebGPUDispatch)
+					{
+						NumDispatchChunks = FMath::DivideAndRoundUp(MaxClipmapPages, WebGPUMaxWorkgroupsPerDim);
+						DispatchIndirectArgBuffer = GraphBuilder.CreateBuffer(
+							FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(NumDispatchChunks),
+							TEXT("GlobalDistanceField.PageComposeChunkIndirectArgs"));
+
+						FBuildPageComposeChunkIndirectArgsCS::FParameters* ChunkArgsParams = GraphBuilder.AllocParameters<FBuildPageComposeChunkIndirectArgsCS::FParameters>();
+						ChunkArgsParams->SourcePageComposeIndirectArgBuffer = GraphBuilder.CreateSRV(PackedClipmap.PageComposeIndirectArgBuffer, PF_R32_UINT);
+						ChunkArgsParams->RWChunkedPageComposeIndirectArgBuffer = GraphBuilder.CreateUAV(DispatchIndirectArgBuffer, PF_R32_UINT);
+						ChunkArgsParams->NumComposeChunks = NumDispatchChunks;
+						ChunkArgsParams->MaxPagesPerChunk = WebGPUMaxWorkgroupsPerDim;
+
+						auto ChunkArgsShader = View.ShaderMap->GetShader<FBuildPageComposeChunkIndirectArgsCS>();
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("BuildPageComposeChunkIndirectArgs Clipmap:%d", PackedClipmap.Index),
+							ChunkArgsShader,
+							ChunkArgsParams,
+							FIntVector(1, 1, 1));
+					}
+
+					for (uint32 ChunkIndex = 0u; ChunkIndex < NumDispatchChunks; ++ChunkIndex)
+					{
+						FCompositeObjectsIntoPagesCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FCompositeObjectsIntoPagesCS::FParameters>();
+						PassParameters->RWPageAtlasTexture = PageAtlasTextureUAV;
+						PassParameters->RWCoverageAtlasTexture = CoverageAtlasTextureUAV;
+						PassParameters->RWPageTableCombinedTexture = PageTableCombinedTextureUAV;
+						PassParameters->ComposeIndirectArgBuffer = DispatchIndirectArgBuffer;
+						PassParameters->ComposeTileBuffer = GraphBuilder.CreateSRV(PackedClipmap.PageComposeTileBuffer, PF_R32_UINT);
+						PassParameters->ComposePageStartOffset = ChunkIndex * WebGPUMaxWorkgroupsPerDim;
+						PassParameters->ParentPageTableLayerTexture = ParentPageTableLayerTexture;
+						PassParameters->CullGridObjectHeader = GraphBuilder.CreateSRV(PackedClipmap.CullGridObjectHeader, PF_R32_UINT);
+						PassParameters->CullGridObjectArray = GraphBuilder.CreateSRV(PackedClipmap.CullGridObjectArray, PF_R32_UINT);
+						PassParameters->DistanceFieldObjectBuffers = DistanceFieldObjectBuffers;
+						PassParameters->DistanceFieldAtlas = DistanceFieldAtlas;
+						PassParameters->GlobalDistanceFieldUpdateParameters = PackedClipmap.UpdateParameters;
+
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("CompositeObjectsIntoPages Clipmap:%d", PackedClipmap.Index),
+							ComputeShader,
+							PassParameters,
+							DispatchIndirectArgBuffer,
+							ChunkIndex * sizeof(FRHIDispatchIndirectParameters));
+					}
 				}
 			}
 		}

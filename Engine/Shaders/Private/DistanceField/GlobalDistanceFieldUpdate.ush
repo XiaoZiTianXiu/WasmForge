@@ -5,6 +5,15 @@
 #define GLOBAL_DISTANCE_FIELD_PAGE_GROUP_X (GLOBAL_DISTANCE_FIELD_PAGE_RESOLUTION_IN_ATLAS / 4)
 #define GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM (GLOBAL_DISTANCE_FIELD_PAGE_GROUP_X * GLOBAL_DISTANCE_FIELD_PAGE_GROUP_X * GLOBAL_DISTANCE_FIELD_PAGE_GROUP_X)
 
+// WebGPU caps compute workgroups per dimension at 65535. Packing (NumPages * 8) into GroupId.x
+// overflows on large-scene clipmap recaptures (> 8191 pages). On WGSL targets, store page count
+// in GroupId.x and per-page sub-tile groups (GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM) in GroupId.y.
+#if COMPILER_WGSL
+	#define GLOBAL_DISTANCE_FIELD_COMPOSE_2D_DISPATCH 1
+#else
+	#define GLOBAL_DISTANCE_FIELD_COMPOSE_2D_DISPATCH 0
+#endif
+
 uint3 UnpackPageUpdateTile(uint PackedPageTile)
 {
 	uint3 GridCoord;

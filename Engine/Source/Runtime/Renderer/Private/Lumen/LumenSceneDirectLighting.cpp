@@ -203,7 +203,17 @@ EPixelFormat Lumen::GetDirectLightingAtlasFormat()
 
 EPixelFormat Lumen::GetIndirectLightingAtlasFormat()
 {
-	return Lumen::GetLightingDataFormat();
+	const EPixelFormat DefaultFormat = Lumen::GetLightingDataFormat();
+	// On WebGPU with texture-formats-tier2, RGBA16F (PF_FloatRGBA) supports read-write storage
+	// (TypedUAVLoad) whereas RG11B10Ufloat (PF_FloatR11G11B10) is write-only. Promote the
+	// surface-cache indirect lighting atlas so Lumen Radiosity temporal accumulation stays active.
+	if (IsWebGPUShaderPlatform(GMaxRHIShaderPlatform)
+		&& !UE::PixelFormat::HasCapabilities(DefaultFormat, EPixelFormatCapabilities::TypedUAVLoad)
+		&& UE::PixelFormat::HasCapabilities(PF_FloatRGBA, EPixelFormatCapabilities::TypedUAVLoad))
+	{
+		return PF_FloatRGBA;
+	}
+	return DefaultFormat;
 }
 
 class FLumenGatheredLight
