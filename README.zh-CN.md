@@ -1,5 +1,10 @@
 # WasmForge
 
+[![基础引擎](https://img.shields.io/badge/Unreal%20Engine-5.9.0--release-0E1128?logo=unrealengine)](https://www.unrealengine.com/)
+[![目标平台](https://img.shields.io/badge/Target-WebAssembly%20%2B%20WebGPU-654FF0?logo=webassembly)](Engine/Platforms/Wasm/Docs/README.md)
+[![WasmNetGateway 协议](https://img.shields.io/badge/WasmNetGateway-MIT%20%2F%20Apache--2.0-2EA043)](Engine/Platforms/Wasm/Programs/WasmNetGateway/LICENSE-MIT)
+[![CI 状态](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml/badge.svg)](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml)
+
 > [!IMPORTANT]
 > **WasmForge 是一个独立维护的 Unreal Engine 5.9 修改版分支（Independently Maintained Modified Fork of Unreal Engine）**，专注 WebAssembly 与 WebGPU 浏览器端生产级增强，由 **XiaoZiTianXiu** 及社区贡献者独立维护。WasmForge 与 Epic Games, Inc. 无官方隶属、背书或支持关系。
 >
@@ -24,6 +29,33 @@ Epic Games 在 `UE 5.9.0-release` 中正式引入了官方 `Engine/Platforms/Was
 | **UE5 插件大生态兼容** | 核心插件 + GeoReferencing / CommonUI / Bink | 扩展 **`Water`** GPU QuadTree、**`PCG`** StaticMesh DI、**`Niagara`** StaticMesh 与 2D/3D 流体网格、**`ChaosFlesh`**、**`Interchange`** 运行时导入、**`GLTFExporter`**、**`MikkTSpace`**、**`ACLPlugin`**、**`RigLogic`** |
 | **World Partition 空间分块** | 需手工维护 `DefaultPakFileRules.ini` | **`WasmSpatialChunks.py`**：基于 2D Morton Z 序曲线自动生成确定性 `Platforms=Wasm` 分块规则 |
 | **Windows 构建与大内存增强** | 标准 UBT / 4 GiB 默认上限 | Windows 中文/非 ASCII 路径 UTF-8 构建脚本（`chcp 65001`）、可选原生 **Wasm EH**（`-WasmExceptions`）、低内存去 DWARF 链接（`-WasmStripLinkDebugInfo`）、原生 Memory64 最高 **16 GiB** 校验 |
+
+---
+
+## 整体架构
+
+```mermaid
+flowchart LR
+  subgraph Browser["浏览器标签页（WebAssembly Memory64 + WebGPU）"]
+    UE["WasmForge 运行时\n(UE 5.9 Wasm + WebGPURHI)"]
+    Render["SM5 桌面 / ES3.1 移动渲染\nLumen GI & Reflections\n大世界 GlobalSDF\nOpt-in WebGPU Nanite"]
+    Media["WasmBrowserMedia\nHTML5 <video> -> UMediaTexture"]
+    Net["SocketSubsystemWasm\nWebTransport 数据报 + WS 回退"]
+    UE --> Render
+    UE --> Media
+    UE --> Net
+  end
+
+  subgraph Infra["部署与联机基础设施"]
+    CDN["静态资源 CDN\nCOOP/COEP + 空间分块\n(WasmSpatialChunks.py)"]
+    GW["WasmNetGateway (Rust)\nMIT / Apache-2.0\nHTTP/3 QUIC + TLS + CIDR 策略"]
+    DS["Unreal 独立服务器\n(标准 UDP)"]
+  end
+
+  CDN -- "流式 Pak / IoStore" --> UE
+  Net -- "HTTP/3 Datagrams / WSS" --> GW
+  GW -- "UDP 转发" --> DS
+```
 
 ---
 
@@ -58,9 +90,26 @@ Epic Games 在 `UE 5.9.0-release` 中正式引入了官方 `Engine/Platforms/Was
 
 ---
 
+## 当前验证状态与路线图
+
+- **已验证**：全部引擎与插件 C++ 改动均已在 Wasm Clang 24 与 Win64 MSVC 下通过编译；UBT 单元测试、`WasmSpatialChunks.py` 自测、`WasmNetGateway` 真实 WebSocket/WebTransport→UDP 联调测试及 `WasmForgeAudit.py` 洁净室审计全部通过。
+- **实验性与后续计划**：
+  - 实验性 WebGPU Nanite（`r.Nanite.ProjectEnabled=True`）需浏览器支持 WebGPU `subgroups`，推荐桌面端 Chrome / Edge 测试。
+  - 欢迎提交大地形 Lumen / Reflections / `WasmBrowserMedia` / `WasmNetGateway` 的浏览器端实机性能报告与 PR。
+
+---
+
 ## 专题文档
 - [独立 Fork 声明与协议边界](FORK_NOTICES.md)
+- [官方 UE 5.9 Wasm 文档](Engine/Platforms/Wasm/Docs/README.md)
 - [插件生态兼容指南](Engine/Platforms/Wasm/Docs/PluginCompatibility.md)
 - [浏览器原生视频材质 (`WasmBrowserMedia`)](Engine/Platforms/Wasm/Docs/BrowserMedia.md)
 - [多人联机网关 (`WasmNetGateway`)](Engine/Platforms/Wasm/Docs/MultiplayerGateway.md)
 - [实验性 WebGPU Nanite 指南](Engine/Platforms/Wasm/Docs/ExperimentalNanite.md)
+- [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+
+---
+
+## 开源许可说明
+- **Unreal Engine 引擎本体与修改代码**：遵循 **Unreal Engine End User License Agreement**（[`LICENSE.md`](LICENSE.md)）。
+- **`WasmNetGateway`（`Engine/Platforms/Wasm/Programs/WasmNetGateway/`）**：独立采用 **MIT OR Apache-2.0** 双许可。

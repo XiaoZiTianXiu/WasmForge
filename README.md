@@ -1,17 +1,22 @@
 # WasmForge
 
+[![Base Engine](https://img.shields.io/badge/Unreal%20Engine-5.9.0--release-0E1128?logo=unrealengine)](https://www.unrealengine.com/)
+[![Platform](https://img.shields.io/badge/Target-WebAssembly%20%2B%20WebGPU-654FF0?logo=webassembly)](Engine/Platforms/Wasm/Docs/README.md)
+[![WasmNetGateway License](https://img.shields.io/badge/WasmNetGateway-MIT%20%2F%20Apache--2.0-2EA043)](Engine/Platforms/Wasm/Programs/WasmNetGateway/LICENSE-MIT)
+[![Hygiene & Gateway CI](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml/badge.svg)](https://github.com/XiaoZiTianXiu/WasmForge/actions/workflows/wasmforge-hygiene.yml)
+
 > [!IMPORTANT]
 > **WasmForge is an independently maintained modified fork of Unreal Engine 5.9** for WebAssembly & WebGPU, maintained by **XiaoZiTianXiu** and contributors. WasmForge is **not** affiliated with, endorsed by, or supported by Epic Games, Inc.
 >
-> All Epic Code and Modified Code in this repository are governed by the **Unreal Engine End User License Agreement** (December 10, 2026), included in [`LICENSE.md`](LICENSE.md) and available at https://www.unrealengine.com/eula. By downloading or using this repository, you agree to the Unreal Engine EULA. See [`FORK_NOTICES.md`](FORK_NOTICES.md) for trademark attributions and standalone tool licenses (`WasmNetGateway` is dual-licensed MIT OR Apache-2.0).
+> All Epic Code and Modified Code in this repository are governed by the **Unreal Engine End User License Agreement** (December 10, 2026), included in [`LICENSE.md`](LICENSE.md) and available at https://www.unrealengine.com/eula. By downloading or using this repository, you agree to the Unreal Engine EULA. See [`FORK_NOTICES.md`](FORK_NOTICES.md) for trademark attributions and standalone tool licenses (`WasmNetGateway` is independently dual-licensed **MIT OR Apache-2.0**).
 
 English | [简体中文](README.zh-CN.md)
 
 ---
 
-## Why WasmForge?
+## Overview
 
-Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` platform (`WebGPURHI`, `ShaderFormatWGSL`, mobile + desktop SM5 tiers, HTTP over `fetch`, WebSockets, Launch On, and Crash Reporting). **WasmForge** builds cleanly on top of official `5.9.0-release` (`3eff67728f3a`) with production-focused, clean-room enhancements for large 3D games, digital twins, and browser multiplayer:
+Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` platform (`WebGPURHI`, `ShaderFormatWGSL`, mobile + desktop SM5 tiers, HTTP over `fetch`, WebSockets, Launch On, and Crash Reporting). **WasmForge** builds cleanly on top of official `5.9.0-release` (`3eff67728f3a`) with clean-room, production-focused enhancements for large 3D games, digital twins, and browser multiplayer:
 
 | Capability | Official UE 5.9.0-release Wasm | WasmForge (UE 5.9 Enhanced Fork) |
 |---|---|---|
@@ -24,6 +29,33 @@ Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` pla
 | **UE5 Plugin Ecosystem Parity** | Core + GeoReferencing / CommonUI / Bink | **`Water`** GPU QuadTree, **`PCG`** StaticMesh DI, **`Niagara`** StaticMesh & Fluid Grid2D/3D, **`ChaosFlesh`**, **`Interchange`** runtime import, **`GLTFExporter`**, **`MikkTSpace`**, **`ACLPlugin`**, **`RigLogic`** |
 | **World Partition Spatial Chunking** | Manual `DefaultPakFileRules.ini` | Deterministic 2D Morton Z-order chunk planner (**`WasmSpatialChunks.py`**) |
 | **Windows Build & Memory Tooling** | Standard UBT / 4 GiB default | Windows UTF-8 (`chcp 65001`) build steps, opt-in native **Wasm EH** (`-WasmExceptions`), low-memory **`-WasmStripLinkDebugInfo`**, and validated native Memory64 up to **16 GiB** |
+
+---
+
+## Architecture at a Glance
+
+```mermaid
+flowchart LR
+  subgraph Browser["Browser Tab (WebAssembly Memory64 + WebGPU)"]
+    UE["WasmForge Runtime\n(UE 5.9 Wasm + WebGPURHI)"]
+    Render["SM5 Desktop / ES3.1\nLumen GI & Reflections\nLarge-World GlobalSDF\nOpt-in WebGPU Nanite"]
+    Media["WasmBrowserMedia\nHTML5 <video> -> UMediaTexture"]
+    Net["SocketSubsystemWasm\nWebTransport Datagrams + WS Fallback"]
+    UE --> Render
+    UE --> Media
+    UE --> Net
+  end
+
+  subgraph Infra["Deployment & Server Infrastructure"]
+    CDN["Static CDN\nCOOP/COEP + Spatial Chunks\n(WasmSpatialChunks.py)"]
+    GW["WasmNetGateway (Rust)\nMIT / Apache-2.0\nHTTP/3 QUIC + TLS + CIDR Policy"]
+    DS["Unreal Dedicated Server\n(Standard UDP)"]
+  end
+
+  CDN -- "Streaming Paks / IoStore" --> UE
+  Net -- "HTTP/3 Datagrams / WSS" --> GW
+  GW -- "UDP Packets" --> DS
+```
 
 ---
 
@@ -55,6 +87,15 @@ Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` pla
    Engine\Build\BatchFiles\RunUBT.bat UnrealGame Wasm Development
    Engine\Build\BatchFiles\RunUAT.bat BuildCookRun -project=<MyGame>.uproject -platform=Wasm -clientconfig=Development -build -cook -stage -pak -iostore -package -archive -archivedirectory=<OutDir> -unattended -utf8output
    ```
+
+---
+
+## Verification Status & Roadmap
+
+- **Verified**: All WasmForge C++ engine & plugin changes compile cleanly under Wasm Clang 24 and Win64 MSVC; UBT unit tests, `WasmSpatialChunks.py` self-tests, `WasmNetGateway` live WebSocket/WebTransport-to-UDP integration tests, and `WasmForgeAudit.py` clean-room hygiene checks pass.
+- **Experimental / In Progress**:
+  - Opt-in WebGPU Nanite (`r.Nanite.ProjectEnabled=True`) requires browser WebGPU `subgroups` and is intended for desktop Chrome/Edge testing.
+  - End-to-end visual regression benchmarks in Chrome/Edge across Large World Landscape + Lumen Reflections + `WasmBrowserMedia` + `WasmNetGateway` multiplayer are welcome via Issues & PRs.
 
 ---
 
