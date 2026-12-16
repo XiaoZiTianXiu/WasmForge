@@ -872,8 +872,9 @@ class FInstanceCull_CS : public FNaniteGlobalShader
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
-		// Only some platforms support native 64-bit atomics.
-		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform))
+		// Only some platforms support native 64-bit atomics (or WasmForge's 32-bit storage-buffer VisBuffer emulation on WebGPU).
+		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform)
+			&& !FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(Parameters.Platform))
 		{
 			return false;
 		}
@@ -1564,8 +1565,9 @@ class FMicropolyRasterizeCS : public FNaniteMaterialShader
 		
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 		
-		// Only some platforms support native 64-bit atomics.
-		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform))
+		// Only some platforms support native 64-bit atomics (or WasmForge's 32-bit storage-buffer VisBuffer emulation on WebGPU).
+		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform)
+			&& !FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(Parameters.Platform))
 		{
 			return false;
 		}
@@ -1858,8 +1860,9 @@ class FHWRasterizeVS : public FNaniteMaterialShader
 			return false;
 		}
 		
-		// Only some platforms support native 64-bit atomics.
-		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform))
+		// Only some platforms support native 64-bit atomics (or WasmForge's 32-bit storage-buffer VisBuffer emulation on WebGPU).
+		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform)
+			&& !FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(Parameters.Platform))
 		{
 			return false;
 		}
@@ -2014,8 +2017,9 @@ class FHWRasterizeMS : public FNaniteMaterialShader
 
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
-		// Only some platforms support native 64-bit atomics.
-		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform))
+		// Only some platforms support native 64-bit atomics (or WasmForge's 32-bit storage-buffer VisBuffer emulation on WebGPU).
+		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform)
+			&& !FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(Parameters.Platform))
 		{
 			return false;
 		}
@@ -2189,8 +2193,9 @@ public:
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
-		// Only some platforms support native 64-bit atomics.
-		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform))
+		// Only some platforms support native 64-bit atomics (or WasmForge's 32-bit storage-buffer VisBuffer emulation on WebGPU).
+		if (!FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(Parameters.Platform)
+			&& !FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(Parameters.Platform))
 		{
 			return false;
 		}
@@ -6842,7 +6847,7 @@ FRasterContext InitRasterContext(
 
 		const uint32 NumPixels = static_cast<uint32>(FMath::Max(1, RasterContext.TextureSize.X) * FMath::Max(1, RasterContext.TextureSize.Y));
 		RasterContext.EmulatedVisBuffer = GraphBuilder.CreateBuffer(
-			FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumPixels * 3u),
+			FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumPixels * 2u),
 			TEXT("Nanite.WebGPU.EmulatedVisBuffer"));
 		RasterContext.Parameters.OutEmulatedVisBuffer = GraphBuilder.CreateUAV(RasterContext.EmulatedVisBuffer);
 		RasterContext.Parameters.EmulatedVisBufferSize = RasterContext.TextureSize;

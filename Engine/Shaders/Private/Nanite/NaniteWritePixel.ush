@@ -30,15 +30,24 @@ void WritePixel(
 )
 {
 #if NANITE_WEBGPU_EMULATED_VISBUFFER
-	const uint Base = (PixelPos.y * EmulatedVisBufferSize.x + PixelPos.x) * 3u;
+	// Wait-free, tear-free 2-word layout per pixel:
+	//   [Base + 0] = exact 32-bit IEEE-754 float depth bits (monotonic atomicMax)
+	//   [Base + 1] = intact 32-bit payload (VisibleClusterIndex << 7 | TriIndex), never split across words
+	// Writing the full 32-bit payload via a single indivisible InterlockedExchange after winning strict
+	// DepthInt > PrevDepth and re-verifying CurDepth == DepthInt guarantees no bitwise chimera cluster IDs.
+	const uint Base = (PixelPos.y * EmulatedVisBufferSize.x + PixelPos.x) * 2u;
 	uint PrevDepth = 0u;
 	InterlockedMax(OutEmulatedVisBuffer[Base + 0u], DepthInt, PrevDepth);
 	#if !DEPTH_ONLY
-	if (DepthInt >= PrevDepth)
+	if (DepthInt > PrevDepth)
 	{
-		const uint DepthKey16 = (DepthInt >> 14u) & 0xFFFFu;
-		InterlockedMax(OutEmulatedVisBuffer[Base + 1u], (DepthKey16 << 16u) | (PixelValue & 0xFFFFu));
-		InterlockedMax(OutEmulatedVisBuffer[Base + 2u], (DepthKey16 << 16u) | (PixelValue >> 16u));
+		uint CurDepth = 0u;
+		InterlockedOr(OutEmulatedVisBuffer[Base + 0u], 0u, CurDepth);
+		if (CurDepth == DepthInt)
+		{
+			uint IgnoredPrevPayload = 0u;
+			InterlockedExchange(OutEmulatedVisBuffer[Base + 1u], PixelValue, IgnoredPrevPayload);
+		}
 	}
 	#endif
 #elif DEPTH_ONLY
@@ -72,7 +81,7 @@ struct FVisBufferPixel
 #if VIRTUAL_TEXTURE_TARGET
 		return OutDepthBufferArray[ PhysicalPosition ] < DepthInt;
 #elif NANITE_WEBGPU_EMULATED_VISBUFFER
-		const uint Base = (Position.y * EmulatedVisBufferSize.x + Position.x) * 3u;
+		const uint Base = (Position.y * EmulatedVisBufferSize.x + Position.x) * 2u;
 		return OutEmulatedVisBuffer[Base + 0u] < DepthInt;
 #elif DEPTH_ONLY
 		return OutDepthBuffer[ Position ] < DepthInt;
