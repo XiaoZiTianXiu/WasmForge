@@ -1,0 +1,58 @@
+# Web Package Lightweighting Guide (Zero-Loss & Near-Lossless)
+
+Large Unreal Engine 5.9 WebAssembly + WebGPU builds can shrink **45%–75% on the wire**—and drop **First-Paint boot downloads below 80 MB even for gigabyte-scale open worlds**—without sacrificing visual fidelity.
+
+WasmForge bundles [`WasmStageAnalyzer.py`](../Build/Tools/WasmStageAnalyzer.py) alongside [`WasmSpatialChunks.py`](../Build/Tools/WasmSpatialChunks.py) to measure every byte bucket and generate ready-to-use project presets.
+
+---
+
+## 1. Where Web Package Bytes Actually Come From
+
+| Payload Bucket | Typical Share | Zero-Loss Levers (0% Visual Change) | Near-Lossless Levers (<1% Perceptual Diff) |
+| --- | --- | --- | --- |
+| **Textures (`.ucas`)** | 55%–75% | **Oodle Leviathan `Optimal2`** (`-10%` to `-18%`), strip unused assets/maps (`bCookMapsOnly=True`) | Perceptual `TextureLODGroups` caps in `WasmDeviceProfiles.ini` (`World` 1024–2048, `WorldNormalMap` 1024, `WorldSpecular`/ORM masks 512–1024; Hero/UI/Sky kept at 2048) (`-40%` to `-60%`) |
+| **`.wasm` + `.js` Binary** | 10%–25% | **`-clientconfig=Shipping` + `-WasmLTO=thin` + `-WasmSizeOpt` + `-WasmStripLinkDebugInfo`**, disable unused `.uproject` plugins, **Brotli-11** `.wasm.br` (`-65%` to `-72%` wire) | — (purely lossless) |
+| **Meshes & Collision** | 10%–20% | Keep **`r.Nanite.ProjectEnabled=False`** when shipping non-Nanite web builds (avoids dual Nanite + fallback data) | Set `MinLOD=1` on distant props/background foliage while keeping hero assets at `LOD0` (`-25%` to `-45%`) |
+| **Shaders** | 5%–15% | Cook **only the target WebGPU tier(s)** (`bTargetMobileDeferredTier=False` for desktop-only showcases), `bShareMaterialShaderCode=True` | Trim unused material quality permutations |
+| **Audio** | 5%–12% | UE 5.9 default **RAD Audio (`RADA`)** (`-55%` vs Bink), `bStageOnlyNativeCultureWithoutICU=True` | Mono 32 kHz for ambient/3D SFX, 44.1 kHz for music/dialogue |
+| **First-Paint Perceived Size** | Critical! | **`WasmSpatialChunks.py`** Morton Z-order World Partition splitting + **`-WasmRelayoutDir=`** boot container ordering + Service Worker caching (`sw.js`) | Stream distant cells on demand after player spawns |
+
+---
+
+## 2. Two Recommended Presets
+
+Generate ready-to-use config files directly into your project (or print to stdout):
+
+```bash
+# Profile 1: 100% bit-exact visual quality (~35-50% smaller wire payload)
+python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --emit-preset lossless
+
+# Profile 2: Balanced near-lossless (<1% perceptual diff at 1080p-1440p, ~55-75% smaller)
+python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --emit-preset balanced --out-dir <YourProjectDir>
+```
+
+### Recommended Shipping Build & Package Command
+
+```bat
+Engine\Build\BatchFiles\RunUAT.bat BuildCookRun ^
+  -project=<MyGame>.uproject ^
+  -platform=Wasm ^
+  -clientconfig=Shipping ^
+  -build -cook -stage -pak -iostore -package -archive ^
+  -archivedirectory=<OutDir> ^
+  -ubtargs="-WasmLTO=thin -WasmSizeOpt -WasmStripLinkDebugInfo" ^
+  -compressed -unattended -utf8output
+```
+
+---
+
+## 3. Analyze Any Staged Build
+
+Point `WasmStageAnalyzer.py` at your staged `Wasm` output directory to inspect raw size, Brotli `.br` wire size, First-Paint boot payload, estimated transfer time at 20 Mbps / 100 Mbps, and prioritized savings:
+
+```bash
+python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py <StagedBuilds>/Wasm
+python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py <StagedBuilds>/Wasm --json
+```
+
+Combine with [`WasmSpatialChunks.py`](../Build/Tools/WasmSpatialChunks.py) on large World Partition scenes so `pakchunk0` contains only the startup core and spawn neighborhood while distant zones stream lazily in `pakchunk1+`.
