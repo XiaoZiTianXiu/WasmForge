@@ -1530,7 +1530,8 @@ FRDGTextureRef FDeferredShadingSceneRenderer::RenderLumenReflections(
 			0);
 	}
 
-	FRDGTextureDesc TraceRadianceDesc(FRDGTextureDesc::Create2DArray(ReflectionTracingParameters.ReflectionTracingBufferSize, PF_FloatRGB, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV, TracedClosureCount));
+	const EPixelFormat ReflectionLightingFormat = IsWebGPUShaderPlatform(View.GetShaderPlatform()) ? PF_FloatRGBA : PF_FloatRGB;
+	FRDGTextureDesc TraceRadianceDesc(FRDGTextureDesc::Create2DArray(ReflectionTracingParameters.ReflectionTracingBufferSize, ReflectionLightingFormat, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV, TracedClosureCount));
 	ReflectionTracingParameters.TraceRadiance = GraphBuilder.CreateTexture(TraceRadianceDesc, TEXT("Lumen.Reflections.TraceRadiance"));
 	ReflectionTracingParameters.RWTraceRadiance = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(ReflectionTracingParameters.TraceRadiance));
 
@@ -1589,7 +1590,7 @@ FRDGTextureRef FDeferredShadingSceneRenderer::RenderLumenReflections(
 	const FIntPoint EffectiveViewExtent = FrameTemporaries.ViewExtent;
 
 	FRDGTextureRef ResolvedSpecularIndirect = GraphBuilder.CreateTexture(
-		FRDGTextureDesc::Create2DArray(EffectiveTextureResolution, PF_FloatRGB, FClearValueBinding::Transparent, TexCreate_ShaderResource | TexCreate_UAV, ResolvedClosureCount),
+		FRDGTextureDesc::Create2DArray(EffectiveTextureResolution, ReflectionLightingFormat, FClearValueBinding::Transparent, TexCreate_ShaderResource | TexCreate_UAV, ResolvedClosureCount),
 			bFrontLayer ? TEXT("Lumen.Reflections.FrontLayer.ResolvedSpecularIndirect") : TEXT("Lumen.Reflections.ResolvedSpecularIndirect"));
 
 	FRDGTextureRef ResolvedSpecularIndirectDepth = GraphBuilder.CreateTexture(
@@ -1876,7 +1877,7 @@ FRDGTextureRef FDeferredShadingSceneRenderer::RenderLumenReflections(
 
 		// Final reflection output
 		SpecularIndirect = GraphBuilder.CreateTexture(
-			FRDGTextureDesc::Create2DArray(EffectiveTextureResolution, PF_FloatRGB, FClearValueBinding::Transparent, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable, ResolvedClosureCount),
+			FRDGTextureDesc::Create2DArray(EffectiveTextureResolution, ReflectionLightingFormat, FClearValueBinding::Transparent, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable, ResolvedClosureCount),
 			bFrontLayer ? TEXT("Lumen.Reflections.FrontLayer.SpecularIndirect") : TEXT("Lumen.Reflections.SpecularIndirect"));
 
 		// Spatial filter
@@ -2128,11 +2129,12 @@ void FDeferredShadingSceneRenderer::RenderRayTracedTranslucencyView(
 			0);
 	}
 
-	FRDGTextureDesc TraceRadianceDesc(FRDGTextureDesc::Create2DArray(ReflectionTracingParameters.ReflectionTracingBufferSize, PF_FloatR11G11B10, FClearValueBinding::Transparent, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount));
+	const EPixelFormat RTTranslucencyLightingFormat = IsWebGPUShaderPlatform(View.GetShaderPlatform()) ? PF_FloatRGBA : PF_FloatR11G11B10;
+	FRDGTextureDesc TraceRadianceDesc(FRDGTextureDesc::Create2DArray(ReflectionTracingParameters.ReflectionTracingBufferSize, RTTranslucencyLightingFormat, FClearValueBinding::Transparent, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount));
 	ReflectionTracingParameters.TraceRadiance = GraphBuilder.CreateTexture(TraceRadianceDesc, TEXT("Lumen.RTTranslucency.TraceRadiance"));
 	ReflectionTracingParameters.RWTraceRadiance = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(ReflectionTracingParameters.TraceRadiance));
 
-	FRDGTextureDesc TraceThroughputDesc(FRDGTextureDesc::Create2DArray(ReflectionTracingParameters.ReflectionTracingBufferSize, PF_FloatR11G11B10, FClearValueBinding::White, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount));
+	FRDGTextureDesc TraceThroughputDesc(FRDGTextureDesc::Create2DArray(ReflectionTracingParameters.ReflectionTracingBufferSize, RTTranslucencyLightingFormat, FClearValueBinding::White, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount));
 	FRDGTextureRef TraceThroughputTexture = GraphBuilder.CreateTexture(TraceThroughputDesc, TEXT("Lumen.RTTranslucency.TraceThroughput"));
 	ReflectionTracingParameters.RWTraceThroughput = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(TraceThroughputTexture));
 

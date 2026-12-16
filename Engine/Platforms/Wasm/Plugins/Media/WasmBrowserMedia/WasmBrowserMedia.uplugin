@@ -1,0 +1,32 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Wasm Browser Media Player",
+	"Description": "Native browser HTML5 <video> decoder backend (MP4, WebM, HLS, DASH) for UE Media Player and Media Texture on WebAssembly/WebGPU.",
+	"Category": "Media Players",
+	"CreatedBy": "WasmForge Contributors",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "WasmBrowserMedia",
+			"Type": "RuntimeNoCommandlet",
+			"LoadingPhase": "PostEngineInit",
+			"PlatformAllowList": [
+				"Wasm"
+			]
+		},
+		{
+			"Name": "WasmBrowserMediaFactory",
+			"Type": "RuntimeNoCommandlet",
+			"LoadingPhase": "PostEngineInit"
+		}
+	]
+}

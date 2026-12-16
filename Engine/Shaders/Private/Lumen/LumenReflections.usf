@@ -132,6 +132,53 @@ void ReflectionTileClassificationBuildListsCS(
 	const bool bIsValid   = all(TileData.Coord < TileViewportDimensions);
 #endif
 
+#if COMPILER_WGSL
+	// Evaluate subgroup reductions uniformly across the wave on WebGPU to avoid divergent-lane prefix offsets.
+	bool bTileUsed = false;
+	if (bIsValid)
+	{
+	#if SUPPORT_DOWNSAMPLE_FACTOR
+		bTileUsed = SharedTileUsed[ThreadOffset.y * THREADGROUP_SIZE + ThreadOffset.x] != 0;
+	#else
+		const uint3 TileCoordFlatten = uint3(TileData.Coord + ResolveTileViewportMin, TileData.ClosureIndex);
+		bTileUsed = (LumenTileBitmask[TileCoordFlatten] & LUMEN_TILE_BITMASK_REFLECTIONS) != 0;
+	#endif
+	}
+
+	// Active tiles
+	{
+		const bool bWriteActive = bIsValid && bTileUsed;
+		const uint NumTilesInWave = WaveActiveCountBits(bWriteActive);
+		const uint LaneOffset = WavePrefixCountBits(bWriteActive);
+		uint GlobalTileOffset = 0;
+		if (WaveIsFirstLane() && NumTilesInWave > 0)
+		{
+			InterlockedAdd(RWReflectionTileIndirectArgs[0], NumTilesInWave, GlobalTileOffset);
+		}
+		GlobalTileOffset = WaveReadLaneFirst(GlobalTileOffset);
+		if (bWriteActive)
+		{
+			RWReflectionTileData[GlobalTileOffset + LaneOffset] = PackTileData(TileData);
+		}
+	}
+
+	// Unused tiles
+	{
+		const bool bWriteUnused = bIsValid && !bTileUsed;
+		const uint NumTilesInWave = WaveActiveCountBits(bWriteUnused);
+		const uint LaneOffset = WavePrefixCountBits(bWriteUnused);
+		uint GlobalTileOffset = 0;
+		if (WaveIsFirstLane() && NumTilesInWave > 0)
+		{
+			InterlockedAdd(RWReflectionClearTileIndirectArgs[0], NumTilesInWave, GlobalTileOffset);
+		}
+		GlobalTileOffset = WaveReadLaneFirst(GlobalTileOffset);
+		if (bWriteUnused)
+		{
+			RWReflectionClearTileData[GlobalTileOffset + LaneOffset] = PackTileData(TileData);
+		}
+	}
+#else
 	if (bIsValid)
 	{
 		bool bTileUsed;
@@ -179,6 +226,7 @@ void ReflectionTileClassificationBuildListsCS(
 			}
 		}
 	}
+#endif
 	
 #else // !WAVE_OPS
 
