@@ -590,6 +590,46 @@ class FRasterClearCS : public FNaniteGlobalShader
 };
 IMPLEMENT_GLOBAL_SHADER(FRasterClearCS, "/Engine/Private/Nanite/NaniteRasterClear.usf", "RasterClear", SF_Compute);
 
+class FWebGPUEmulatedVisBufferSeedCS : public FNaniteGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FWebGPUEmulatedVisBufferSeedCS);
+	SHADER_USE_PARAMETER_STRUCT(FWebGPUEmulatedVisBufferSeedCS, FNaniteGlobalShader);
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return DoesPlatformSupportNanite(Parameters.Platform) && FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(Parameters.Platform);
+	}
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntPoint, EmulatedVisBufferSize)
+		SHADER_PARAMETER(uint32, bDepthOnlyMode)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<UlongType>, InVisBuffer64)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, InDepthBuffer)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutEmulatedVisBuffer)
+	END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FWebGPUEmulatedVisBufferSeedCS, "/Engine/Private/Nanite/NaniteWebGPUEmulatedVisBuffer.usf", "SeedEmulatedVisBufferCS", SF_Compute);
+
+class FWebGPUEmulatedVisBufferResolveCS : public FNaniteGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FWebGPUEmulatedVisBufferResolveCS);
+	SHADER_USE_PARAMETER_STRUCT(FWebGPUEmulatedVisBufferResolveCS, FNaniteGlobalShader);
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return DoesPlatformSupportNanite(Parameters.Platform) && FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(Parameters.Platform);
+	}
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntPoint, EmulatedVisBufferSize)
+		SHADER_PARAMETER(uint32, bDepthOnlyMode)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, InEmulatedVisBuffer)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<UlongType>, OutVisBuffer64)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, OutDepthBuffer)
+	END_SHADER_PARAMETER_STRUCT()
+};
+IMPLEMENT_GLOBAL_SHADER(FWebGPUEmulatedVisBufferResolveCS, "/Engine/Private/Nanite/NaniteWebGPUEmulatedVisBuffer.usf", "ResolveEmulatedVisBufferCS", SF_Compute);
+
 class FPrimitiveFilter_CS : public FNaniteGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FPrimitiveFilter_CS);
@@ -6168,6 +6208,7 @@ FBinningData FRenderer::AddPass_Rasterize(
 	CreateSkipBarrierUAV(RasterParameters.OutVisBuffer64);
 	CreateSkipBarrierUAV(RasterParameters.OutDbgBuffer64);
 	CreateSkipBarrierUAV(RasterParameters.OutDbgBuffer32);
+	CreateSkipBarrierUAV(RasterParameters.OutEmulatedVisBuffer);
 
 	const ERDGPassFlags AsyncComputeFlag = (Scheduling == ERasterScheduling::HardwareAndSoftwareOverlap) ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::Compute;
 
@@ -6401,6 +6442,32 @@ FBinningData FRenderer::AddPass_Rasterize(
 		);
 
 		GraphBuilder.SetPassWorkload(SWPatchesPass, PassWorkload);
+	}
+
+	if (RasterContext.EmulatedVisBuffer != nullptr)
+	{
+		FWebGPUEmulatedVisBufferResolveCS::FParameters* ResolveParams = GraphBuilder.AllocParameters<FWebGPUEmulatedVisBufferResolveCS::FParameters>();
+		ResolveParams->EmulatedVisBufferSize = RasterContext.TextureSize;
+		ResolveParams->bDepthOnlyMode = (RasterContext.RasterMode == EOutputBufferMode::DepthOnly) ? 1u : 0u;
+		ResolveParams->InEmulatedVisBuffer = GraphBuilder.CreateSRV(RasterContext.EmulatedVisBuffer);
+		if (RasterContext.RasterMode == EOutputBufferMode::DepthOnly)
+		{
+			ResolveParams->OutDepthBuffer = GraphBuilder.CreateUAV(RasterContext.DepthBuffer);
+			ResolveParams->OutVisBuffer64 = GraphBuilder.CreateUAV(RasterContext.VisBuffer64);
+		}
+		else
+		{
+			ResolveParams->OutVisBuffer64 = GraphBuilder.CreateUAV(RasterContext.VisBuffer64);
+			ResolveParams->OutDepthBuffer = GraphBuilder.CreateUAV(RasterContext.DepthBuffer);
+		}
+		TShaderMapRef<FWebGPUEmulatedVisBufferResolveCS> ResolveCS(SharedContext.ShaderMap);
+		FComputeShaderUtils::AddPass(
+			GraphBuilder,
+			RDG_EVENT_NAME("Nanite::WebGPUResolveEmulatedVisBuffer"),
+			ERDGPassFlags::Compute,
+			ResolveCS,
+			ResolveParams,
+			FComputeShaderUtils::GetGroupCount(RasterContext.TextureSize, 8));
 	}
 
 	return ClusterBinning;
@@ -6765,6 +6832,43 @@ FRasterContext InitRasterContext(
 		InitParams.NumRects,
 		InitParams.ExternalDepthBuffer
 	);
+
+	if (FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(SharedContext.ShaderPlatform)
+		&& RasterContext.DepthBuffer->Desc.Dimension != ETextureDimension::Texture2DArray)
+	{
+		RasterContext.VisualizeActive = false;
+		RasterContext.VisualizeModeOverdraw = false;
+		RasterContext.bAllowTessellation = false;
+
+		const uint32 NumPixels = static_cast<uint32>(FMath::Max(1, RasterContext.TextureSize.X) * FMath::Max(1, RasterContext.TextureSize.Y));
+		RasterContext.EmulatedVisBuffer = GraphBuilder.CreateBuffer(
+			FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumPixels * 3u),
+			TEXT("Nanite.WebGPU.EmulatedVisBuffer"));
+		RasterContext.Parameters.OutEmulatedVisBuffer = GraphBuilder.CreateUAV(RasterContext.EmulatedVisBuffer);
+		RasterContext.Parameters.EmulatedVisBufferSize = RasterContext.TextureSize;
+
+		if (InitParams.bClearTarget)
+		{
+			AddClearUAVPass(GraphBuilder, RasterContext.Parameters.OutEmulatedVisBuffer, 0u);
+		}
+		else
+		{
+			FWebGPUEmulatedVisBufferSeedCS::FParameters* SeedParams = GraphBuilder.AllocParameters<FWebGPUEmulatedVisBufferSeedCS::FParameters>();
+			SeedParams->EmulatedVisBufferSize = RasterContext.TextureSize;
+			SeedParams->bDepthOnlyMode = (RasterContext.RasterMode == EOutputBufferMode::DepthOnly) ? 1u : 0u;
+			SeedParams->InVisBuffer64 = RasterContext.VisBuffer64;
+			SeedParams->InDepthBuffer = RasterContext.DepthBuffer;
+			SeedParams->OutEmulatedVisBuffer = RasterContext.Parameters.OutEmulatedVisBuffer;
+			TShaderMapRef<FWebGPUEmulatedVisBufferSeedCS> SeedCS(SharedContext.ShaderMap);
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("Nanite::WebGPUSeedEmulatedVisBuffer"),
+				ERDGPassFlags::Compute,
+				SeedCS,
+				SeedParams,
+				FComputeShaderUtils::GetGroupCount(RasterContext.TextureSize, 8));
+		}
+	}
 
 	return RasterContext;
 }

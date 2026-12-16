@@ -1486,6 +1486,13 @@ bool DoesPlatformSupportNanite(EShaderPlatform Platform, bool bCheckForProjectSe
 
 bool NaniteAtomicsSupported()
 {
+	// WasmForge: WebGPU SM5 emulates Nanite visibility-buffer atomics via wait-free 32-bit storage-buffer atomics
+	// when WebGPU subgroups (wave operations) are supported by the active adapter.
+	if (IsWebGPUShaderPlatform(GMaxRHIShaderPlatform))
+	{
+		return GRHISupportsWaveOperations;
+	}
+
 	// Are 64bit image atomics supported by the GPU/Driver/OS/API?
 	bool bAtomicsSupported = GRHISupportsAtomicUInt64;
 
@@ -1686,6 +1693,12 @@ bool DoesPlatformSupportClassicShadowMaps(EShaderPlatform Platform)
 
 bool DoesPlatformSupportVirtualShadowMaps(EShaderPlatform Platform)
 {
+	// WebGPU lacks 64-bit texture atomics for VSM physical page pools; keep WebGPU Nanite on classic/CSM shadows.
+	if (IsWebGPUShaderPlatform(Platform))
+	{
+		return false;
+	}
+
 	// VSM allowed for this project/platform
 	static FShaderPlatformCachedIniValue<int32> CVarPlatformVSMProjectEnabled(TEXT("r.Shadow.Virtual.ProjectEnabled"));
 	bool bIsProjectEnable = CVarPlatformVSMProjectEnabled.Get(Platform) != 0;

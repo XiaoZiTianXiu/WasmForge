@@ -12,6 +12,10 @@
 RWTexture2D<uint>		OutDepthBuffer;
 RWTexture2DArray<uint>	OutDepthBufferArray;
 RWTexture2D<UlongType>	OutVisBuffer64;
+#if NANITE_WEBGPU_EMULATED_VISBUFFER
+RWStructuredBuffer<uint> OutEmulatedVisBuffer;
+uint2 EmulatedVisBufferSize;
+#endif
 
 #if VISUALIZE
 RWTexture2D<UlongType>	OutDbgBuffer64;
@@ -25,7 +29,19 @@ void WritePixel(
 	uint DepthInt
 )
 {
-#if DEPTH_ONLY
+#if NANITE_WEBGPU_EMULATED_VISBUFFER
+	const uint Base = (PixelPos.y * EmulatedVisBufferSize.x + PixelPos.x) * 3u;
+	uint PrevDepth = 0u;
+	InterlockedMax(OutEmulatedVisBuffer[Base + 0u], DepthInt, PrevDepth);
+	#if !DEPTH_ONLY
+	if (DepthInt >= PrevDepth)
+	{
+		const uint DepthKey16 = (DepthInt >> 14u) & 0xFFFFu;
+		InterlockedMax(OutEmulatedVisBuffer[Base + 1u], (DepthKey16 << 16u) | (PixelValue & 0xFFFFu));
+		InterlockedMax(OutEmulatedVisBuffer[Base + 2u], (DepthKey16 << 16u) | (PixelValue >> 16u));
+	}
+	#endif
+#elif DEPTH_ONLY
 	InterlockedMax( OutDepthBuffer[ PixelPos ], DepthInt );
 #elif COMPILER_SUPPORTS_UINT64_IMAGE_ATOMICS
 	const UlongType Pixel = PackUlongType(uint2(PixelValue, DepthInt));
@@ -55,6 +71,9 @@ struct FVisBufferPixel
 
 #if VIRTUAL_TEXTURE_TARGET
 		return OutDepthBufferArray[ PhysicalPosition ] < DepthInt;
+#elif NANITE_WEBGPU_EMULATED_VISBUFFER
+		const uint Base = (Position.y * EmulatedVisBufferSize.x + Position.x) * 3u;
+		return OutEmulatedVisBuffer[Base + 0u] < DepthInt;
 #elif DEPTH_ONLY
 		return OutDepthBuffer[ Position ] < DepthInt;
 #elif COMPILER_SUPPORTS_UINT64_IMAGE_ATOMICS

@@ -19,6 +19,8 @@ BEGIN_SHADER_PARAMETER_STRUCT(FRasterParameters,)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<UlongType>,	OutVisBuffer64)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<UlongType>,	OutDbgBuffer64)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>,			OutDbgBuffer32)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>,	OutEmulatedVisBuffer)
+	SHADER_PARAMETER(FIntPoint,									EmulatedVisBufferSize)
 END_SHADER_PARAMETER_STRUCT()
 
 namespace Nanite
@@ -69,6 +71,7 @@ struct FRasterContext
 	FRDGTextureRef		VisBuffer64;
 	FRDGTextureRef		DbgBuffer64;
 	FRDGTextureRef		DbgBuffer32;
+	FRDGBufferRef		EmulatedVisBuffer = nullptr;
 
 	TRDGUniformBufferRef<FAVBOITExtinctionPassUniformParameters> ExtinctionPassUniformBuffer = nullptr;
 

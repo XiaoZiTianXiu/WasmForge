@@ -430,6 +430,11 @@ END_SHADER_PARAMETER_STRUCT()
 class FNaniteGlobalShader : public FGlobalShader
 {
 public:
+	static inline bool UsesWebGPUEmulatedVisBuffer(EShaderPlatform Platform)
+	{
+		return IsWebGPUShaderPlatform(Platform);
+	}
+
 	FNaniteGlobalShader() = default;
 	FNaniteGlobalShader(const ShaderMetaType::CompiledShaderInitializerType& Initializer)
 	: FGlobalShader(Initializer)
@@ -450,6 +455,11 @@ public:
 
 		// Use the spline mesh texture when possible for performance
 		OutEnvironment.SetDefine(TEXT("USE_SPLINE_MESH_SCENE_RESOURCES"), UseSplineMeshSceneResources(Parameters.Platform));
+
+		if (UsesWebGPUEmulatedVisBuffer(Parameters.Platform))
+		{
+			OutEnvironment.SetDefine(TEXT("NANITE_WEBGPU_EMULATED_VISBUFFER"), 1);
+		}
 
 		// Force shader model 6.0+
 		OutEnvironment.CompilerFlags.Add(CFLAG_ForceDXC);
@@ -597,6 +607,12 @@ public:
 		OutEnvironment.SetDefine(TEXT("NANITE_USE_SHADING_UNIFORM_BUFFER"), 0);
 		OutEnvironment.SetDefine(TEXT("NANITE_USE_RASTER_UNIFORM_BUFFER"), 1);
 		OutEnvironment.SetDefine(TEXT("NANITE_USE_VIEW_UNIFORM_BUFFER"), 0);
+
+		if (FNaniteGlobalShader::UsesWebGPUEmulatedVisBuffer(Parameters.Platform))
+		{
+			OutEnvironment.SetDefine(TEXT("NANITE_WEBGPU_EMULATED_VISBUFFER"), 1);
+			OutEnvironment.CompilerFlags.Add(CFLAG_WaveOperations);
+		}
 
 		// Force definitions of GetObjectWorldPosition(), etc..
 		OutEnvironment.SetDefine(TEXT("HAS_PRIMITIVE_UNIFORM_BUFFER"), 1);

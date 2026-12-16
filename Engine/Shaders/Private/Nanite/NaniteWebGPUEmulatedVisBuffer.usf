@@ -1,0 +1,71 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Clean-room wait-free 32-bit storage-buffer atomic VisBuffer seed & resolve passes for WebGPU Nanite.
+// Layout per pixel (3 uint32 words at Base = (Pos.y * Width + Pos.x) * 3):
+//   [0] = Exact 32-bit IEEE-754 float depth bits (updated via atomicMax)
+//   [1] = (DepthKey16 << 16) | (Payload & 0xFFFF)
+//   [2] = (DepthKey16 << 16) | (Payload >> 16)
+// where DepthKey16 = (DepthInt >> 14) & 0xFFFF (strictly monotonic over saturated [0, 1] floats).
+
+#include "../Common.ush"
+
+uint2 EmulatedVisBufferSize;
+uint bDepthOnlyMode;
+
+Texture2D<UlongType> InVisBuffer64;
+Texture2D<uint> InDepthBuffer;
+RWStructuredBuffer<uint> OutEmulatedVisBuffer;
+
+StructuredBuffer<uint> InEmulatedVisBuffer;
+RWTexture2D<UlongType> OutVisBuffer64;
+RWTexture2D<uint> OutDepthBuffer;
+
+[numthreads(8, 8, 1)]
+void SeedEmulatedVisBufferCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= EmulatedVisBufferSize))
+	{
+		return;
+	}
+
+	const uint Base = (DispatchThreadId.y * EmulatedVisBufferSize.x + DispatchThreadId.x) * 3u;
+	if (bDepthOnlyMode != 0u)
+	{
+		const uint DepthInt = InDepthBuffer.Load(int3(DispatchThreadId.xy, 0));
+		OutEmulatedVisBuffer[Base + 0u] = DepthInt;
+		OutEmulatedVisBuffer[Base + 1u] = 0u;
+		OutEmulatedVisBuffer[Base + 2u] = 0u;
+	}
+	else
+	{
+		const uint2 Vis = UnpackUlongType(InVisBuffer64.Load(int3(DispatchThreadId.xy, 0)));
+		const uint Payload = Vis.x;
+		const uint DepthInt = Vis.y;
+		const uint DepthKey16 = (DepthInt >> 14u) & 0xFFFFu;
+		OutEmulatedVisBuffer[Base + 0u] = DepthInt;
+		OutEmulatedVisBuffer[Base + 1u] = (DepthInt != 0u) ? ((DepthKey16 << 16u) | (Payload & 0xFFFFu)) : 0u;
+		OutEmulatedVisBuffer[Base + 2u] = (DepthInt != 0u) ? ((DepthKey16 << 16u) | (Payload >> 16u)) : 0u;
+	}
+}
+
+[numthreads(8, 8, 1)]
+void ResolveEmulatedVisBufferCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= EmulatedVisBufferSize))
+	{
+		return;
+	}
+
+	const uint Base = (DispatchThreadId.y * EmulatedVisBufferSize.x + DispatchThreadId.x) * 3u;
+	const uint DepthInt = InEmulatedVisBuffer[Base + 0u];
+	if (bDepthOnlyMode != 0u)
+	{
+		OutDepthBuffer[DispatchThreadId.xy] = DepthInt;
+	}
+	else
+	{
+		const uint LoWord = InEmulatedVisBuffer[Base + 1u];
+		const uint HiWord = InEmulatedVisBuffer[Base + 2u];
+		const uint Payload = (DepthInt != 0u) ? ((LoWord & 0xFFFFu) | ((HiWord & 0xFFFFu) << 16u)) : 0u;
+		OutVisBuffer64[DispatchThreadId.xy] = PackUlongType(uint2(Payload, DepthInt));
+	}
+}
