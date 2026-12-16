@@ -1,0 +1,24 @@
+[package]
+name = "wasm-net-gateway"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Standalone, zero-dependency-fork WebTransport (HTTP/3 datagrams) + WebSocket UDP relay for WasmForge / Unreal Engine 5.9 Wasm multiplayer."
+publish = false
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+ipnet = "2.10"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.43", features = ["full"] }
+tokio-rustls = "0.26"
+tokio-tungstenite = "0.26"
+url = "2.5"
+wtransport = { version = "0.6", default-features = false, features = ["ring"] }

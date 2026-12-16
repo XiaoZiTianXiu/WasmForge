@@ -273,3 +273,12 @@ Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/**
 # Ignore large FB data files
 /Engine/Source/ThirdParty/Facebook/IOS/**/*.yml
 /Engine/Source/ThirdParty/Facebook/IOS/**/*.json
+
+# WasmForge: allow GitHub Actions workflows and standalone Rust WasmNetGateway sources
+!/.github/
+!/.github/workflows/
+!/.github/workflows/*.yml
+!/Engine/Platforms/Wasm/Programs/WasmNetGateway/Cargo.toml
+!/Engine/Platforms/Wasm/Programs/WasmNetGateway/LICENSE-MIT
+!/Engine/Platforms/Wasm/Programs/WasmNetGateway/src/
+!/Engine/Platforms/Wasm/Programs/WasmNetGateway/src/*.rs
