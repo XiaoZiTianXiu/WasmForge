@@ -96,7 +96,13 @@ flowchart LR
 
 ## Verification Status & Roadmap
 
-- **Verified**: All WasmForge C++ engine & plugin changes compile cleanly under Wasm Clang 24 and Win64 MSVC; UBT unit tests, `WasmSpatialChunks.py` self-tests, `WasmNetGateway` live WebSocket/WebTransport-to-UDP integration tests, and `WasmForgeAudit.py` clean-room hygiene checks pass.
+- **Verified**: All WasmForge C++ engine & plugin changes compile cleanly under Wasm Clang 24 and Win64 MSVC; UBT/UAT builds, `WasmSpatialChunks.py` & `WasmStageAnalyzer.py` self-tests, `WasmNetGateway` live WebSocket/WebTransport-to-UDP integration tests, live Chromium WebGPU `?compat=1` diagnostics, and `WasmForgeAudit.py` clean-room hygiene checks pass.
+
+<p align="center">
+  <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-compat-report.png" alt="WasmForge Live WebGPU Compatibility & Domestic GPU Diagnostic Report (?compat=1)" width="510" />
+  <br />
+  <sub>Real Chromium WebGPU <code>?compat=1</code> live probe &amp; diagnostic export (<code>gpu_bench</code>, shader compiler detection, and one-click JSON export).</sub>
+</p>
 - **Experimental / In Progress**:
   - Opt-in WebGPU Nanite (`r.Nanite.ProjectEnabled=True`) requires browser WebGPU `subgroups` and is intended for desktop Chrome/Edge testing.
   - End-to-end visual regression benchmarks in Chrome/Edge across Large World Landscape + Lumen Reflections + `WasmBrowserMedia` + `WasmNetGateway` multiplayer are welcome via Issues & PRs.

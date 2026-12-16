@@ -96,7 +96,13 @@ flowchart LR
 
 ## 当前验证状态与路线图
 
-- **已验证**：全部引擎与插件 C++ 改动均已在 Wasm Clang 24 与 Win64 MSVC 下通过编译；UBT 单元测试、`WasmSpatialChunks.py` 自测、`WasmNetGateway` 真实 WebSocket/WebTransport→UDP 联调测试及 `WasmForgeAudit.py` 洁净室审计全部通过。
+- **已验证**：全部引擎、Editor 设置与插件 C++ 改动均已在 Wasm Clang 24 与 Win64 MSVC 下通过编译；UBT / UAT 编译、`WasmSpatialChunks.py` 与 `WasmStageAnalyzer.py` 自测、`WasmNetGateway` 真实 WebSocket/WebTransport→UDP 联调测试、Chromium 真机 WebGPU `?compat=1` 诊断页及 `WasmForgeAudit.py` 洁净室审计全部通过。
+
+<p align="center">
+  <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-compat-report.png" alt="WasmForge 真机 Chromium WebGPU 诊断页截图（?compat=1）" width="510" />
+  <br />
+  <sub>真机 Chromium WebGPU <code>?compat=1</code> 实时探测与诊断导出界面（实时 <code>gpu_bench</code> 吞吐、DXC/FXC 检测、11 项运行环境校验与一键导出 JSON）。</sub>
+</p>
 - **实验性与后续计划**：
   - 实验性 WebGPU Nanite（`r.Nanite.ProjectEnabled=True`）需浏览器支持 WebGPU `subgroups`，推荐桌面端 Chrome / Edge 测试。
   - 欢迎提交大地形 Lumen / Reflections / `WasmBrowserMedia` / `WasmNetGateway` 的浏览器端实机性能报告与 PR。

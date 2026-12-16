@@ -282,3 +282,5 @@ Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/**
 !/Engine/Platforms/Wasm/Programs/WasmNetGateway/LICENSE-MIT
 !/Engine/Platforms/Wasm/Programs/WasmNetGateway/src/
 !/Engine/Platforms/Wasm/Programs/WasmNetGateway/src/*.rs
+!/Engine/Platforms/Wasm/Docs/images/
+!/Engine/Platforms/Wasm/Docs/images/*.png

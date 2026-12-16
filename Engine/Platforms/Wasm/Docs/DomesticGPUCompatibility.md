@@ -35,6 +35,8 @@ Instead of throttling every domestic GPU to mobile phone limits, WasmForge autom
   - `?domestic=off` → disable automatic domestic GPU tuning (`-NoWebGPUDomesticSafeMode`)
   - `?tier=deferred` / `?tier=forward` / `?tier=desktop` → override renderer tier
   - `?compat=1` → open the interactive **GPU Diagnostic Report** card and click **Download JSON** (`wasmforge-gpu-diagnostics.json`) to share with driver vendors or attach to bug reports
+
+![WasmForge Live WebGPU Compatibility & Diagnostic Report](images/wasmforge-compat-report.png)
 - **Engine command-line switches**:
   - `-WebGPUDomesticPerfMode` / `-WebGPUDomesticSafeMode` / `-NoWebGPUDomesticSafeMode`
   - `-WebGPUForceSubgroups` / `-WebGPUNoSubgroups`
