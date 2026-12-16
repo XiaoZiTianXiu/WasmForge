@@ -308,6 +308,43 @@ window.ueCompat = (() => {
     return adapter.features.has('subgroups') || adapter.features.has('shader-f16') ? 'dxc' : 'fxc (likely)';
   }
 
+  // WasmForge: Classify Chinese domestic GPUs so the page avoids SFU/IPC bench mis-downgrades and surfaces
+  // actionable driver/OS guidance across Windows, UOS, and Kylin.
+  function detectDomesticGpu(info) {
+    const text = [info && info.vendor, info && info.architecture, info && info.device, info && info.description]
+      .filter(Boolean).join(' ').toLowerCase();
+    if (!text) return { detected: false, family: '', profile: 'none' };
+    if (/moore threads|mthreads|\bmtt\s*[sx]|\bmusa\b/.test(text)) {
+      const lowPower = /\bmtt\s*(s10|m\d*)\b/.test(text);
+      return { detected: true, family: 'Moore Threads (MTT)', profile: lowPower ? 'conservative' : 'performance' };
+    }
+    if (/innosilicon|fenghua|fantasy/.test(text)) {
+      return { detected: true, family: 'Innosilicon (Fenghua)', profile: 'performance' };
+    }
+    if (/biren|metax|lisuan|iluvatar|vastai/.test(text)) {
+      return { detected: true, family: 'Domestic Discrete GPU', profile: 'performance' };
+    }
+    if (/jingjia|\bjm\s*(7|9|11)/.test(text)) {
+      return { detected: true, family: 'Jingjia Micro (JM)', profile: 'conservative' };
+    }
+    if (/glenfly|arise/.test(text)) {
+      return { detected: true, family: 'Glenfly (Arise)', profile: 'conservative' };
+    }
+    if (/zhaoxin|c-1080|c-960|\bkx-|\bkh-/.test(text)) {
+      return { detected: true, family: 'Zhaoxin', profile: 'conservative' };
+    }
+    if (/maleoon|huawei/.test(text)) {
+      return { detected: true, family: 'Huawei (Maleoon)', profile: 'conservative' };
+    }
+    if (/loongson|7a2000|9a1000|\blg100|\blg200/.test(text)) {
+      return { detected: true, family: 'Loongson', profile: 'conservative' };
+    }
+    if (/phytium/.test(text)) {
+      return { detected: true, family: 'Phytium', profile: 'conservative' };
+    }
+    return { detected: false, family: '', profile: 'none' };
+  }
+
   // An integrated GPU, from the adapter's vendor and architecture: true, false, or null when the browser says nothing (Firefox)
   // or the name does not tell (an AMD APU reports the same rdna-N as a discrete card; the GPU timing check of the resolution
   // calibration decides those). Chrome on Windows runs WebGPU on the compositor's GPU and ignores powerPreference, so a
@@ -315,9 +352,12 @@ window.ueCompat = (() => {
   function integrated(info) {
     const vendor = (info.vendor || '').toLowerCase();
     const architecture = (info.architecture || '').toLowerCase();
-    if (!vendor && !architecture) return null;
+    const desc = [info.device, info.description].filter(Boolean).join(' ').toLowerCase();
+    if (!vendor && !architecture && !desc) return null;
     if (vendor === 'intel') return !/hpg|alchemist|battlemage/.test(architecture);
     if (vendor === 'nvidia') return false;
+    if (/zhaoxin|c-1080|c-960|loongson|7a2000/.test(vendor + ' ' + desc)) return true;
+    if (/moore threads|mthreads|\bmtt\s*s|innosilicon|fenghua|jingjia|\bjm9|\bjm11|glenfly|arise|biren|metax|lisuan/.test(vendor + ' ' + desc)) return false;
     return null;
   }
 
@@ -499,6 +539,7 @@ window.ueCompat = (() => {
         features: [...adapter.features].sort(), limits,
         shader_compiler: shaderCompiler(adapter),
         integrated: integrated(info),
+        domestic: detectDomesticGpu(info),
       };
       const handheld = browser().os === 'Android' || browser().os === 'iOS';
       if (handheld) summary.gpu_family = gpuFamily(info);
@@ -575,12 +616,23 @@ window.ueCompat = (() => {
     if (b.mobile && policy.mobile === 'warn') list.push('Phones and tablets are not supported: the game needs a keyboard and mouse or a gamepad, and more memory than most phones give a page.');
     if (navigator.deviceMemory && policy.minMemoryGb && navigator.deviceMemory < policy.minMemoryGb) list.push(`This device reports ${navigator.deviceMemory} GB of memory; the game is made for ${policy.minMemoryGb} GB or more, so it may run out.`);
     if (policy.minCpus && (navigator.hardwareConcurrency || 0) < policy.minCpus) list.push(`This device reports ${navigator.hardwareConcurrency || '?'} logical CPUs; the game is made for ${policy.minCpus} or more, so it may not keep up.`);
-    if (adapter && adapter.shader_compiler === 'fxc (likely)') list.push('The browser compiles shaders with FXC here (no DXC), so the first start compiles about 6x slower.');
+    if (adapter && adapter.shader_compiler === 'fxc (likely)') {
+      list.push(adapter.domestic && adapter.domestic.detected
+        ? `The browser compiles shaders with FXC on ${adapter.domestic.family} (no DXC), which slows first-load pipeline compilation ~6x. Update the GPU driver or launch Chromium with --use-angle=vulkan --enable-features=Vulkan.`
+        : 'The browser compiles shaders with FXC here (no DXC), so the first start compiles about 6x slower.');
+    }
     if (adapter && adapter.integrated && browser().os === 'Windows') {
-      list.push('The game is running on the integrated GPU. If this computer also has an NVIDIA or AMD graphics card, open '
+      list.push('The game is running on the integrated GPU. If this computer also has a discrete GPU (NVIDIA, AMD, Intel Arc, Moore Threads / 摩尔线程, Jingjia / 景嘉微, Glenfly / 格兰菲, or Innosilicon / 芯动风华), open '
         + 'Windows Settings > System > Display > Graphics, add ' + browser().name + ', set it to High performance, and restart the browser.');
     }
-    if (adapter && adapter.fallback) list.push('WebGPU is running on a software renderer (no GPU), so the game will be very slow.');
+    if (adapter && adapter.domestic && adapter.domestic.detected) {
+      list.push(`WasmForge Domestic GPU profile active: ${adapter.domestic.family} (${adapter.domestic.profile}). Use ?domestic=perf|safe|off to override, or ?compat=1 to export a driver diagnostic report.`);
+    }
+    if (adapter && adapter.fallback) {
+      list.push(onLinux()
+        ? 'WebGPU is running on a software renderer (SwiftShader/llvmpipe). On UOS/Kylin Linux, launch Chromium with --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan --ignore-gpu-blocklist (and DRI_PRIME=1 on dual-GPU systems).'
+        : 'WebGPU is running on a software renderer (no GPU), so the game will be very slow.');
+    }
     return list;
   }
 
@@ -645,6 +697,24 @@ window.ueCompat = (() => {
         // (each sample's timer, so the result names the timer of the sample it reports)
         const samples = [], timers = [];
         let staleLogged = false, endSamples = 0, wallSamples = 0, lastBegin = null;
+        // WasmForge: When timing falls back to wall clock (no timestamp-query, common on domestic Linux Vulkan drivers),
+        // measure empty-submit IPC round-trip latency once so Chromium IPC jitter does not mis-demote discrete GPUs.
+        let ipcBaselineMs = null;
+        const measureIpcBaseline = async () => {
+          if (ipcBaselineMs !== null) return ipcBaselineMs;
+          let best = Infinity;
+          for (let k = 0; k < 2; k++) {
+            const emptyEnc = device.createCommandEncoder();
+            const e0 = performance.now();
+            device.queue.submit([emptyEnc.finish()]);
+            await device.queue.onSubmittedWorkDone();
+            const dt = performance.now() - e0;
+            if (dt > 0 && dt < best) best = dt;
+          }
+          ipcBaselineMs = Number.isFinite(best) ? best : 0;
+          return ipcBaselineMs;
+        };
+        if (!timed) await measureIpcBaseline();
         // No long warm-up: data-center GPUs were at boost clocks during the check and a 400 ms warm-up only pushed one into
         // its power limit, about 10 % slower; round 0 below warms the pipeline
         const warmStart = performance.now();
@@ -681,9 +751,15 @@ window.ueCompat = (() => {
               }
               staleLogged = true;
               if (endToEnd) ms = fromAnchor;
+              else {
+                const ipc = await measureIpcBaseline();
+                ms = Math.max(0.05, wall - Math.min(ipc * 0.85, wall * 0.5));
+              }
               timer = endToEnd ? 'timestamp (end to end)' : 'wall (stale timestamps)';
               if (round > 0) endToEnd ? endSamples++ : wallSamples++;
             }
+          } else if (ipcBaselineMs > 0) {
+            ms = Math.max(0.05, wall - Math.min(ipcBaselineMs * 0.85, wall * 0.5));
           }
           if (round > 0) { samples.push(ms / draws); timers.push(timer); } // round 0 is the first with timestamps
         }
@@ -695,6 +771,7 @@ window.ueCompat = (() => {
         samples.sort((x, y) => x - y);
         const median = samples[Math.floor(samples.length / 2)];
         return { ms: +ms.toFixed(3), median_ms: +median.toFixed(3), total_ms: Math.round(performance.now() - warmStart), mpix_per_ms: +(width * height / 1e6 / ms).toFixed(2),
+          ...(ipcBaselineMs !== null ? { ipc_ms: +ipcBaselineMs.toFixed(3) } : {}),
           timer, samples: samples.map(x => +x.toFixed(3)) };
       } catch (e) {
         return { error: String(e) };
@@ -991,7 +1068,16 @@ window.ueCompat = (() => {
     if (firefox && deferred) return forward('Firefox: the forward renderer until the deferred one is validated there (?tier=deferred or the menu still chooses it)');
     if (!deferred && missing.length) return forward('the GPU has no ' + missing.join(', '));
     if (!(ms > 0)) return forward('no GPU timing');
-    if (!desktopTiers.some(t => ms <= t.ms)) return { ...forward('a GPU below the ' + (deferred ? 'deferred' : 'desktop') + ' tier\'s class'), byTiming: (sm5 && !missing.length && defaultTier === 'auto') || (deferred && !deferredShort.length) };
+    // WasmForge: Domestic discrete performance GPUs (Moore Threads MTT S-series, Innosilicon Fenghua, Biren, MetaX, Lisuan)
+    // can read slower on the 48-iteration sin() SFU micro-bench or wall-clock IPC while handling real PBR scenes well on Mobile Deferred.
+    // Fast cards with ms <= desktopTiers still reach SM5 when available; cards in (desktopTiers, 0.85 ms] stay on Mobile Deferred instead of falling to Forward.
+    const isDomesticPerf = !!(adapter && adapter.domestic && adapter.domestic.profile === 'performance');
+    if (!desktopTiers.some(t => ms <= t.ms)) {
+      if (isDomesticPerf && deferred && !deferredShort.length && ms <= 0.85) {
+        return deferredTier('domestic discrete GPU performance tier (' + adapter.domestic.family + ')');
+      }
+      return { ...forward('a GPU below the ' + (deferred ? 'deferred' : 'desktop') + ' tier\'s class'), byTiming: (sm5 && !missing.length && defaultTier === 'auto') || (deferred && !deferredShort.length) };
+    }
     if (sm5 && !missing.length && defaultTier === 'auto') return desktop('GPU class');
     if (deferred) return deferredTier('GPU class' + (sm5 && missing.length ? ' (the GPU has no ' + missing.join(', ') + ')' : ''));
     return forward('the desktop tier only on ?tier=desktop or the menu (ue-default-tier)');
@@ -1085,8 +1171,15 @@ window.ueCompat = (() => {
   // A stage cooked with ASTC textures (ue-texture-formats names texture-compression-astc) passes -WebGPUASTC: the RHI asks for
   // ASTC by itself only on an adapter without BC, so on one with both (iPhones, Apple silicon Macs) every ASTC texture had
   // a format the device lacked. A page with texture sets leaves it to the loader, which adds it for the chosen set only
+  const domesticQueryArgs = () => {
+    const mode = String(query.get('domestic') || '').toLowerCase();
+    if (mode === 'perf' || mode === 'performance') return ['-WebGPUDomesticPerfMode'];
+    if (mode === 'safe' || mode === 'conservative') return ['-WebGPUDomesticSafeMode'];
+    if (mode === 'off' || mode === '0') return ['-NoWebGPUDomesticSafeMode'];
+    return [];
+  };
   function textureArgs(args) {
-    const list = args || [];
+    const list = (args || []).concat(domesticQueryArgs());
     if (textureSets.length) return list;
     return policy.textureFormats.includes('texture-compression-astc') && !list.includes('-WebGPUASTC') ? list.concat(['-WebGPUASTC']) : list;
   }
@@ -1393,15 +1486,24 @@ if (query.get('compat') === '1') {
       <p class="sub">${r.pass ? 'Yes.' : 'No: ' + h(r.reason)}</p>
       <p>${h(r.browser.name)} ${h(r.browser.version)} on ${h(r.browser.os)}; ${h(r.cpus)} logical CPUs${r.device_memory_gb ? ', ' + h(r.device_memory_gb) + ' GB' : ''}</p>
       <p>GPU: ${a ? h([a.vendor, a.architecture, a.device || a.description].filter(Boolean).join(' ') + (a.fallback ? ' (software)' : '') + (a.shader_compiler !== 'n/a' ? '; shader compiler ' + a.shader_compiler : '')) : 'none'}</p>
-      ${r.gpu_bench && r.gpu_bench.ms ? `<p>GPU check: ${h(r.gpu_bench.ms)} ms per draw (${h(r.gpu_bench.mpix_per_ms)} Mpix/ms, ${h(r.gpu_bench.timer)}); starting resolution ${h(r.screen_percentage ?? 'the default')} %</p>` : ''}
+      ${a && a.domestic && a.domestic.detected ? `<p>Domestic GPU Profile: <strong>${h(a.domestic.family)}</strong> (${h(a.domestic.profile)})</p>` : ''}
+      ${r.gpu_bench && r.gpu_bench.ms ? `<p>GPU check: ${h(r.gpu_bench.ms)} ms per draw (${h(r.gpu_bench.mpix_per_ms)} Mpix/ms, ${h(r.gpu_bench.timer)}${r.gpu_bench.ipc_ms !== undefined ? ', IPC ' + h(r.gpu_bench.ipc_ms) + ' ms' : ''}); starting resolution ${h(r.screen_percentage ?? 'the default')} %</p>` : ''}
       ${r.warnings.map(w => `<p style="color:var(--accent)">${h(w)}</p>`).join('')}
       <table>${rows}</table>
       <details><summary>Report (JSON)</summary><pre id="compat-json" style="white-space:pre-wrap;font-size:12px"></pre></details>
-      <div class="row" style="margin-top:12px"><button id="compat-copy">Copy the report</button></div></div>`;
+      <div class="row" style="margin-top:12px;gap:8px"><button id="compat-copy">Copy the report</button><button id="compat-download">Download JSON</button></div></div>`;
     document.body.style.overflow = 'auto';
     const json = JSON.stringify(r, null, 1);
     document.getElementById('compat-json').textContent = json;
     document.getElementById('compat-copy').onclick = () => navigator.clipboard.writeText(json);
+    document.getElementById('compat-download').onclick = () => {
+      const blob = new Blob([json], { type: 'application/json' });
+      const dl = document.createElement('a');
+      dl.href = URL.createObjectURL(blob);
+      dl.download = 'wasmforge-gpu-diagnostics.json';
+      dl.click();
+      setTimeout(() => URL.revokeObjectURL(dl.href), 1000);
+    };
     console.log('WEB_COMPAT ' + JSON.stringify(r));
   });
 }

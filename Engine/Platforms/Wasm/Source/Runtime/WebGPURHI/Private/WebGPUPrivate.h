@@ -377,8 +377,21 @@ struct FWebGPUDeviceState
 	FString AdapterName;
 	uint32 VendorId = 0;
 	WGPUBackendType Backend = WGPUBackendType_Undefined;
-	/** WasmForge: True on recognized Chinese domestic GPUs (Moore Threads, Jingjia Micro, Glenfly, Zhaoxin,
-	 *  Huawei Maleoon, Innosilicon, Loongson, Biren, MetaX, Lisuan) or when -WebGPUDomesticSafeMode is passed. */
+	/** WasmForge: Tiered Chinese domestic GPU runtime profile.
+	 *  - None: non-domestic GPU (standard UE 5.9 defaults).
+	 *  - Conservative: Jingjia Micro / Glenfly / Zhaoxin / Huawei Maleoon / Loongson (bandwidth- & stall-safe).
+	 *  - Performance: Moore Threads MTT S-series / Innosilicon Fenghua / Biren / MetaX / Lisuan discrete GPUs
+	 *    (unlocks larger texture streaming pool, dynamic uniform buffers, and RenderBundles while avoiding driver traps). */
+	enum class EDomesticGPUProfile : uint8
+	{
+		None = 0,
+		Conservative = 1,
+		Performance = 2,
+	};
+
+	EDomesticGPUProfile DomesticProfile = EDomesticGPUProfile::None;
+	FString DomesticLabel;
+	/** WasmForge: True on recognized Chinese domestic GPUs (DomesticProfile != None) or when -WebGPUDomesticSafeMode / -WebGPUDomesticPerfMode is passed. */
 	bool bDomesticSafeMode = false;
 	/** WasmForge: True when zero-black-frame mode is active (-WebGPUZeroBlackFrame, -WebGPUSyncPipelines,
 	 *  or bDomesticSafeMode). Keeps prewarm async while guaranteeing live draws never skip for compiling PSOs. */

@@ -777,10 +777,13 @@ namespace UE::WebGPU
 		const bool bWebKit = GWebGPU.WebKitMajor >= 0;   // the RHI's WebKit detector (WebGPUDevice.cpp)
 		// The default (-1) is off on WebKit: there render bundles still corrupt the frame (black floor, black geometry,
 		// missing shadows) even with vertex-only pipelines given an empty fragment stage, while r.WebGPU.RenderBundles=0
-		// renders correctly (UE-411296). Chromium keeps them (+11% on mobile forward)
+		// renders correctly (UE-411296). Chromium keeps them (+11% on mobile forward).
+		// WasmForge: On Chinese domestic GPUs, enable RenderBundles on all tiers (including SM5) to reduce per-draw
+		// CPU/driver submission overhead; ReadOnlyPasses safety probing remains active automatically.
+		const bool bDomesticBundles = GWebGPU.DomesticProfile != FWebGPUDeviceState::EDomesticGPUProfile::None && !bWebKit;
 		const bool bEnabled = CommandLine >= 0
 			? CommandLine > 0
-			: Value > 0 || (Value < 0 && GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5 && !bWebKit);
+			: Value > 0 || (Value < 0 && ((GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5 && !bWebKit) || bDomesticBundles));
 		static const bool bLogged = [&]()
 		{
 			UE_LOGF(LogWebGPU, Display, "WebGPU render bundles: %ls (r.WebGPU.RenderBundles %d, -WebGPURenderBundles %d, WebKit %d)",

@@ -126,8 +126,15 @@ void WebGPUSetupPixelFormats()
 			// uploaded to these formats read back changed. They can be blended into, so only where the device can also blend
 			// into 32-bit float targets; elsewhere they stay half floats. PF_G16 stays a half float everywhere: runtime virtual
 			// texture pools (WorldHeight) are budgeted from its 2-byte block size, and a 4-byte texel overruns that budget.
-			// r.WebGPU.Unorm16AsFloat32=0 keeps them half floats on the mobile tier (iOS tab memory limit)
-			const bool bUnorm16AsFloat32 = GWebGPU.bSM5 || CVarWebGPUUnorm16AsFloat32.GetValueOnAnyThread() != 0;
+			// r.WebGPU.Unorm16AsFloat32=0 keeps them half floats on the mobile tier (iOS tab memory limit).
+			// WasmForge: On domestic GPUs, prefer 64-bit RGBA16Float over 128-bit RGBA32Float (unless explicitly forced via
+			// project ini / command line) to preserve memory bandwidth and ROP throughput.
+			const bool bForcedUnorm16Float32 = (uint32(CVarWebGPUUnorm16AsFloat32.AsVariable()->GetFlags()) & ECVF_SetByMask) > uint32(ECVF_SetByDeviceProfile)
+				&& CVarWebGPUUnorm16AsFloat32.GetValueOnAnyThread() != 0;
+			const bool bDomesticKeepHalf = GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::Conservative
+				|| (GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::Performance && !GWebGPU.bSM5);
+			const bool bUnorm16AsFloat32 = bForcedUnorm16Float32
+				|| (!bDomesticKeepHalf && (GWebGPU.bSM5 || CVarWebGPUUnorm16AsFloat32.GetValueOnAnyThread() != 0));
 			if (GWebGPU.bFloat32Blendable && bUnorm16AsFloat32)
 			{
 				Set(PF_R16G16B16A16_UNORM, WGPUTextureFormat_RGBA32Float, WGPUTextureFormat_Undefined, S::Float, true);

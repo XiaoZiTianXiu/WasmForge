@@ -29,7 +29,7 @@ Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` pla
 | **Browser Native `<video>` Media** | Commercial Bink Media only | Clean-room **`WasmBrowserMedia`** plugin (MP4, WebM, HLS, DASH into `UMediaPlayer` / `UMediaTexture`) |
 | **UE5 Plugin Ecosystem Parity** | Core + GeoReferencing / CommonUI / Bink | **`Water`** GPU QuadTree, **`PCG`** StaticMesh DI, **`Niagara`** StaticMesh & Fluid Grid2D/3D, **`ChaosFlesh`**, **`Interchange`** runtime import, **`GLTFExporter`**, **`MikkTSpace`**, **`ACLPlugin`**, **`RigLogic`** |
 | **World Partition Spatial Chunking** | Manual `DefaultPakFileRules.ini` | Deterministic 2D Morton Z-order chunk planner (**`WasmSpatialChunks.py`**) + near-lossless stage size analyzer & preset emitter (**`WasmStageAnalyzer.py`**) |
-| **Windows Build & Memory Tooling** | Standard UBT / 4 GiB default | Windows UTF-8 (`chcp 65001`) build steps, opt-in native **Wasm EH** (`-WasmExceptions` + thread guards), low-memory **`-WasmStripLinkDebugInfo`**, validated Memory64 up to **16 GiB**, **`r.WebGPU.ZeroBlackFrame=1`**, and automatic **Domestic GPU Safe Mode** |
+| **Windows Build, Zero-Black-Frame & Domestic GPUs** | Standard UBT / 4 GiB default | Windows UTF-8 (`chcp 65001`), opt-in **Wasm EH** (`-WasmExceptions` + thread/PNG SJLJ guards), **`-WasmStripLinkDebugInfo`**, **16 GiB** Memory64, **`r.WebGPU.ZeroBlackFrame=1`**, and tiered **Domestic GPU Performance Unlock** (`Performance` + `Conservative` profiles, RenderBundles, 768 MB pool unlock, IPC-aware bench, Windows/UOS/Kylin launchers & `?compat=1` JSON diagnostic export) |
 
 ---
 

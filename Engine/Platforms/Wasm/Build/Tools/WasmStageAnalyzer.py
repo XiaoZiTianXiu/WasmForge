@@ -279,20 +279,47 @@ def analyze_stage(stage_dir: Path) -> StageReport:
 
 
 def generate_preset_files(profile: str) -> Dict[str, str]:
-    if profile not in ("lossless", "balanced", "domestic-safe"):
-        raise ValueError(f"Unsupported profile: {profile!r} (expected 'lossless', 'balanced', or 'domestic-safe')")
+    if profile not in ("lossless", "balanced", "domestic-safe", "domestic-perf"):
+        raise ValueError(f"Unsupported profile: {profile!r} (expected 'lossless', 'balanced', 'domestic-safe', or 'domestic-perf')")
 
     domestic_extra_engine = ""
     if profile == "domestic-safe":
         domestic_extra_engine = """
-; WasmForge Domestic GPU & Zero-Black-Frame Profile:
-; - Keep Mobile Deferred (ES3_1_DEFERRED) enabled as the golden PBR tier for Moore Threads / Jingjia / Glenfly / Zhaoxin / Huawei GPUs.
+; WasmForge Domestic GPU Conservative Safe & Zero-Black-Frame Profile
+; Target hardware: Jingjia Micro (JM9/JM11), Glenfly (Arise), Zhaoxin, Huawei Maleoon, Loongson (Windows / UOS / Kylin).
+; - Keep Mobile Deferred (ES3_1_DEFERRED) enabled as the golden PBR tier (zero subgroups / tier2 / 16-storage-buffer requirements).
 ; - Keep r.WebGPU.ZeroBlackFrame=1 so loading-cover prewarm stays fast & async while live draws NEVER skip (0 transient black blocks).
-; - Disable SSR temporal history and experimental Nanite to avoid driver-sensitive FP16/R11G11B10 NaN blocks and 8-storage-texture limits.
+; - Enable RenderBundles, disable per-pass timestamp barriers & occlusion query pass splits, and keep 16-bit targets at 64-bit half-float.
 bTargetMobileDeferredTier=True
 
 [ConsoleVariables]
 r.WebGPU.ZeroBlackFrame=1
+r.WebGPU.RenderBundles=1
+r.WebGPU.Unorm16AsFloat32=0
+r.WebGPU.GPUFrameTime=0
+r.AllowOcclusionQueries=0
+r.SSR.Quality=0
+
+[WebGPU.SM5]
+r.Lumen.Reflections.Allow=0
+r.SSR.Quality=0
+r.AntiAliasingMethod=2
+"""
+    elif profile == "domestic-perf":
+        domestic_extra_engine = """
+; WasmForge Domestic Discrete GPU Performance Unlock & Zero-Black-Frame Profile
+; Target hardware: Moore Threads (MTT S80/S70/S4000/S3000/X300), Innosilicon (Fenghua), Biren, MetaX, Lisuan (Windows / UOS / Kylin).
+; - Unlocks 768 MB texture streaming pool (lifting UE's 192 MB phone-tab cap on Mobile Deferred), RenderBundles on all tiers,
+;   and 100% crisp resolution while keeping ZeroBlackFrame=1 and avoiding driver-sensitive SSR/timestamp stalls.
+bTargetMobileDeferredTier=True
+
+[ConsoleVariables]
+r.WebGPU.ZeroBlackFrame=1
+r.WebGPU.RenderBundles=1
+r.WebGPU.Unorm16AsFloat32=0
+r.WebGPU.GPUFrameTime=0
+r.Streaming.PoolSize=768
+r.ScreenPercentage=100
 r.SSR.Quality=0
 
 [WebGPU.SM5]
@@ -462,18 +489,24 @@ def _run_self_test() -> int:
         assert "MULTI_TIER_SHADERS" not in opt_codes
         print("PASS: optimized Shipping + Brotli + spatially-chunked stage separates first-paint vs streamed payload")
 
-        # Test preset generation (all 3 profiles)
-        for profile in ("lossless", "balanced", "domestic-safe"):
+        # Test preset generation (all 4 profiles)
+        for profile in ("lossless", "balanced", "domestic-safe", "domestic-perf"):
             files = generate_preset_files(profile)
             assert "Platforms/Wasm/Config/WasmEngine.ini" in files
             assert "Platforms/Wasm/Config/WasmDeviceProfiles.ini" in files
             assert "PackageCompressionMethod=Leviathan" in files["Config/WasmForgeLightweight.DefaultGame.snippet.ini"]
-            if profile in ("balanced", "domestic-safe"):
+            if profile in ("balanced", "domestic-safe", "domestic-perf"):
                 assert "TEXTUREGROUP_WorldNormalMap" in files["Platforms/Wasm/Config/WasmDeviceProfiles.ini"]
-            if profile == "domestic-safe":
+            if profile in ("domestic-safe", "domestic-perf"):
                 assert "r.WebGPU.ZeroBlackFrame=1" in files["Platforms/Wasm/Config/WasmEngine.ini"]
+                assert "r.WebGPU.RenderBundles=1" in files["Platforms/Wasm/Config/WasmEngine.ini"]
+                assert "r.WebGPU.Unorm16AsFloat32=0" in files["Platforms/Wasm/Config/WasmEngine.ini"]
                 assert "r.SSR.Quality=0" in files["Platforms/Wasm/Config/WasmEngine.ini"]
-        print("PASS: lossless, balanced, and domestic-safe preset emitters generate valid UE 5.9 Wasm config blocks")
+            if profile == "domestic-safe":
+                assert "r.AllowOcclusionQueries=0" in files["Platforms/Wasm/Config/WasmEngine.ini"]
+            if profile == "domestic-perf":
+                assert "r.Streaming.PoolSize=768" in files["Platforms/Wasm/Config/WasmEngine.ini"]
+        print("PASS: lossless, balanced, domestic-safe, and domestic-perf preset emitters generate valid UE 5.9 Wasm config blocks")
 
         # Test JSON serialization round-trip
         encoded = json.dumps(asdict(opt_report))
@@ -489,7 +522,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Analyze WasmForge staged build size and emit lightweighting presets.")
     parser.add_argument("stage_dir", nargs="?", help="Path to staged Wasm folder (e.g. Saved/StagedBuilds/Wasm)")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON report")
-    parser.add_argument("--emit-preset", choices=("lossless", "balanced", "domestic-safe"), help="Emit WasmForge lightweighting / domestic-GPU preset")
+    parser.add_argument("--emit-preset", choices=("lossless", "balanced", "domestic-safe", "domestic-perf"), help="Emit WasmForge lightweighting / domestic-GPU preset")
     parser.add_argument("--out-dir", help="Target project directory to write preset files into (omit to print to stdout)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in deterministic self-tests")
     args = parser.parse_args(argv)

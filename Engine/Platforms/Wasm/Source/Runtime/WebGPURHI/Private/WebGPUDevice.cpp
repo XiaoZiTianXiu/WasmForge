@@ -1045,64 +1045,158 @@ namespace
 		return EGpuVendorId::Unknown;
 	}
 
-	/** WasmForge: Recognizes Chinese domestic GPU vendors by PCI vendor ID or browser adapter strings so
-	 *  conservative driver guards (disabling risky subgroups and enforcing zero-black-frame sync pipelines)
-	 *  engage automatically without blocking rendering. */
-	bool DetectDomesticGPUVendor(uint32 VendorId, const FString& AdapterText, FString& OutLabel)
+	/** WasmForge: Classifies Chinese domestic GPUs by PCI vendor ID or browser adapter strings into
+	 *  Performance (high-VRAM discrete GPUs like Moore Threads MTT S-series / Innosilicon Fenghua / Biren / MetaX / Lisuan)
+	 *  vs Conservative (Jingjia Micro / Glenfly / Zhaoxin / Huawei Maleoon / Loongson / integrated domestic GPUs). */
+	bool DetectDomesticGPUProfile(uint32 VendorId, const FString& AdapterText, FString& OutLabel, FWebGPUDeviceState::EDomesticGPUProfile& OutProfile)
 	{
+		using EProfile = FWebGPUDeviceState::EDomesticGPUProfile;
+		const FString Lower = AdapterText.ToLower();
+		const auto IsLowPowerMTT = [&Lower]()
+		{
+			return Lower.Contains(TEXT("mtt s10")) || Lower.Contains(TEXT("mtt m"));
+		};
+
 		switch (VendorId)
 		{
-		case 0x1ED5u: OutLabel = TEXT("Moore Threads (MTT)"); return true;
-		case 0x0731u: OutLabel = TEXT("Jingjia Micro (JM)"); return true;
-		case 0x6766u: OutLabel = TEXT("Glenfly (Arise)"); return true;
-		case 0x1D17u: OutLabel = TEXT("Zhaoxin"); return true;
-		case 0x1FDEu: OutLabel = TEXT("Innosilicon (Fenghua)"); return true;
-		case 0x19E5u: OutLabel = TEXT("Huawei (Maleoon)"); return true;
-		case 0x0014u: OutLabel = TEXT("Loongson"); return true;
-		default: break;
+		case 0x1ED5u:
+			OutLabel = TEXT("Moore Threads (MTT)");
+			OutProfile = IsLowPowerMTT() ? EProfile::Conservative : EProfile::Performance;
+			return true;
+		case 0x1FDEu:
+			OutLabel = TEXT("Innosilicon (Fenghua)");
+			OutProfile = EProfile::Performance;
+			return true;
+		case 0x0731u:
+			OutLabel = TEXT("Jingjia Micro (JM)");
+			OutProfile = EProfile::Conservative;
+			return true;
+		case 0x6766u:
+			OutLabel = TEXT("Glenfly (Arise)");
+			OutProfile = EProfile::Conservative;
+			return true;
+		case 0x1D17u:
+			OutLabel = TEXT("Zhaoxin");
+			OutProfile = EProfile::Conservative;
+			return true;
+		case 0x19E5u:
+			OutLabel = TEXT("Huawei (Maleoon)");
+			OutProfile = EProfile::Conservative;
+			return true;
+		case 0x0014u:
+			OutLabel = TEXT("Loongson");
+			OutProfile = EProfile::Conservative;
+			return true;
+		default:
+			break;
 		}
-		const FString Lower = AdapterText.ToLower();
-		if (Lower.Contains(TEXT("moore threads")) || Lower.Contains(TEXT("mthreads")) || Lower.Contains(TEXT("mtt s")) || Lower.Contains(TEXT("mtt x")))
+
+		if (Lower.Contains(TEXT("moore threads")) || Lower.Contains(TEXT("mthreads")) || Lower.Contains(TEXT("mtt s")) || Lower.Contains(TEXT("mtt x")) || Lower.Contains(TEXT("musa")))
 		{
 			OutLabel = TEXT("Moore Threads (MTT)");
+			OutProfile = IsLowPowerMTT() ? EProfile::Conservative : EProfile::Performance;
 			return true;
 		}
-		if (Lower.Contains(TEXT("jingjia")) || Lower.Contains(TEXT("jm9")) || Lower.Contains(TEXT("jm11")))
+		if (Lower.Contains(TEXT("innosilicon")) || Lower.Contains(TEXT("fenghua")) || Lower.Contains(TEXT("fantasy")))
+		{
+			OutLabel = TEXT("Innosilicon (Fenghua)");
+			OutProfile = EProfile::Performance;
+			return true;
+		}
+		if (Lower.Contains(TEXT("biren")) || Lower.Contains(TEXT("metax")) || Lower.Contains(TEXT("lisuan")) || Lower.Contains(TEXT("iluvatar")) || Lower.Contains(TEXT("vastai")))
+		{
+			OutLabel = TEXT("Domestic Discrete GPU");
+			OutProfile = EProfile::Performance;
+			return true;
+		}
+		if (Lower.Contains(TEXT("jingjia")) || Lower.Contains(TEXT("jm9")) || Lower.Contains(TEXT("jm11")) || Lower.Contains(TEXT("jm7")))
 		{
 			OutLabel = TEXT("Jingjia Micro (JM)");
+			OutProfile = EProfile::Conservative;
 			return true;
 		}
 		if (Lower.Contains(TEXT("glenfly")) || Lower.Contains(TEXT("arise")))
 		{
 			OutLabel = TEXT("Glenfly (Arise)");
+			OutProfile = EProfile::Conservative;
 			return true;
 		}
-		if (Lower.Contains(TEXT("zhaoxin")) || Lower.Contains(TEXT("c-1080")) || Lower.Contains(TEXT("kx-")))
+		if (Lower.Contains(TEXT("zhaoxin")) || Lower.Contains(TEXT("c-1080")) || Lower.Contains(TEXT("c-960")) || Lower.Contains(TEXT("kx-")) || Lower.Contains(TEXT("kh-")))
 		{
 			OutLabel = TEXT("Zhaoxin");
-			return true;
-		}
-		if (Lower.Contains(TEXT("innosilicon")) || Lower.Contains(TEXT("fenghua")))
-		{
-			OutLabel = TEXT("Innosilicon (Fenghua)");
+			OutProfile = EProfile::Conservative;
 			return true;
 		}
 		if (Lower.Contains(TEXT("maleoon")) || Lower.Contains(TEXT("huawei")))
 		{
 			OutLabel = TEXT("Huawei (Maleoon)");
+			OutProfile = EProfile::Conservative;
 			return true;
 		}
-		if (Lower.Contains(TEXT("loongson")))
+		if (Lower.Contains(TEXT("loongson")) || Lower.Contains(TEXT("7a2000")) || Lower.Contains(TEXT("9a1000")) || Lower.Contains(TEXT("lg100")) || Lower.Contains(TEXT("lg200")))
 		{
 			OutLabel = TEXT("Loongson");
+			OutProfile = EProfile::Conservative;
 			return true;
 		}
-		if (Lower.Contains(TEXT("biren")) || Lower.Contains(TEXT("metax")) || Lower.Contains(TEXT("lisuan")))
+		if (Lower.Contains(TEXT("phytium")))
 		{
-			OutLabel = TEXT("Domestic GPU");
+			OutLabel = TEXT("Phytium");
+			OutProfile = EProfile::Conservative;
 			return true;
 		}
+		OutProfile = EProfile::None;
 		return false;
+	}
+
+	/** WasmForge: Applies driver-safe performance CVars for detected Chinese domestic GPUs on the game thread,
+	 *  never overriding project ini / command-line / console settings (ECVF_SetByDeviceProfile ceiling). */
+	void ApplyDomesticGPUCVars()
+	{
+		if (GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::None || !IsInGameThread())
+		{
+			return;
+		}
+
+		auto SetIfNotUserLocked = [](const TCHAR* Name, int32 Value) -> bool
+		{
+			if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(Name))
+			{
+				if ((uint32(CVar->GetFlags()) & ECVF_SetByMask) <= uint32(ECVF_SetByDeviceProfile))
+				{
+					CVar->Set(Value, ECVF_SetByDeviceProfile);
+					return true;
+				}
+			}
+			return false;
+		};
+
+		FString Applied;
+		// Avoid SSR R11G11B10 NaN/black mosaic propagation and heavy full-screen raymarch on domestic drivers.
+		if (SetIfNotUserLocked(TEXT("r.SSR.Quality"), 0))
+		{
+			Applied += TEXT(" r.SSR.Quality=0");
+		}
+		// Avoid per-pass timestampWrites full-pipe stalls on domestic Vulkan/D3D12 drivers unless explicitly profiling.
+		if (!FParse::Param(FCommandLine::Get(), TEXT("WebGPUGPUTime")) && SetIfNotUserLocked(TEXT("r.WebGPU.GPUFrameTime"), 0))
+		{
+			Applied += TEXT(" r.WebGPU.GPUFrameTime=0");
+		}
+		// Conservative domestic drivers (Jingjia/Glenfly/Zhaoxin/Huawei/Loongson) can stall or split render passes on hardware occlusion queries.
+		if (GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::Conservative
+			&& !FParse::Param(FCommandLine::Get(), TEXT("WebGPUAllowOcclusionQueries"))
+			&& SetIfNotUserLocked(TEXT("r.AllowOcclusionQueries"), 0))
+		{
+			Applied += TEXT(" r.AllowOcclusionQueries=0");
+		}
+
+		if (!Applied.IsEmpty())
+		{
+			UE_LOGF(LogWebGPU, Display, "WebGPU: domestic GPU (%ls, %ls) applied driver-tuned CVars:%ls",
+				GWebGPU.DomesticLabel.IsEmpty() ? TEXT("Forced") : *GWebGPU.DomesticLabel,
+				GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::Performance ? TEXT("Performance") : TEXT("Conservative"),
+				*Applied);
+		}
 	}
 
 	// navigator.deviceMemory in GB (rounded down to a power of two by the browser); 0 where the browser does not report it
@@ -1157,7 +1251,21 @@ namespace
 		// mips nobody wants any more up to its size, so a large pool is memory that grows over a session. Lyra's L_Expanse on
 		// the mobile tier wants 60-95 MB in a match (237 MB once, while the next match loads); with the 512 MB pool its
 		// streamed textures grew from 182 to 334 MB over ten minutes, with 200 MB from 182 to 192 MB, never over budget
-		const int64 MobileCapMB = 192;
+		// WasmForge: Desktop Chinese domestic discrete GPUs running the Mobile Deferred tier (ES3_1_DEFERRED)
+		// have desktop-class VRAM and RAM; lifting the 192 MB phone-tab cap (still bounded by DeviceMB, HeapCapMB,
+		// and BufferCapMB) prevents continuous mip thrashing and blurry textures on MTT / Fenghua / JM9 / Arise cards.
+		int64 MobileCapMB = 192;
+		if (GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::Performance
+			&& GWebGPU.Limits.maxBufferSize >= (512ull * 1024 * 1024))
+		{
+			MobileCapMB = 768;
+		}
+		else if (GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::Conservative
+			&& GWebGPU.bMobileDeferred
+			&& GWebGPU.Limits.maxBufferSize >= (512ull * 1024 * 1024))
+		{
+			MobileCapMB = 384;
+		}
 		if (!bDesktopTier)
 		{
 			PoolMB = FMath::Min(PoolMB, MobileCapMB);
@@ -1171,9 +1279,10 @@ namespace
 		{
 			CVarPoolSize->Set(int32(PoolMB), ECVF_SetByDeviceProfile);
 		}
+		const FString MobileCapLabel = bDesktopTier ? FString() : FString::Printf(TEXT("; mobile tier cap %lld MB"), MobileCapMB);
 		UE_LOGF(LogWebGPU, Display, "WebGPU: texture streaming pool %lld MB (%ls tier; device memory %.2f GB: %lld MB; wasm heap cap %lld MB; adapter maxBufferSize %llu MB: cap %lld MB%ls)",
 			PoolMB, bDesktopTier ? TEXT("desktop") : GWebGPU.bMobileDeferred ? TEXT("deferred") : TEXT("forward"), DeviceGB, DeviceMB, HeapCapMB,
-			(unsigned long long)(GWebGPU.Limits.maxBufferSize / (1024 * 1024)), BufferCapMB, bDesktopTier ? TEXT("") : TEXT("; mobile tier cap 192 MB"));
+			(unsigned long long)(GWebGPU.Limits.maxBufferSize / (1024 * 1024)), BufferCapMB, *MobileCapLabel);
 	}
 
 	/**
@@ -1420,17 +1529,39 @@ void FWebGPUDynamicRHI::Init()
 			{
 				const FString CombinedAdapterText = FString::Printf(TEXT("%s %s %s %s"), *Vendor, *Architecture, *Device, *Description);
 				FString DomesticLabel;
-				const bool bDetectedDomestic = DetectDomesticGPUVendor(GWebGPU.VendorId, CombinedAdapterText, DomesticLabel);
-				const bool bForceDomestic = FParse::Param(FCommandLine::Get(), TEXT("WebGPUDomesticSafeMode"));
+				FWebGPUDeviceState::EDomesticGPUProfile DetectedProfile = FWebGPUDeviceState::EDomesticGPUProfile::None;
+				const bool bDetectedDomestic = DetectDomesticGPUProfile(GWebGPU.VendorId, CombinedAdapterText, DomesticLabel, DetectedProfile);
+				const bool bForcePerf = FParse::Param(FCommandLine::Get(), TEXT("WebGPUDomesticPerfMode"));
+				const bool bForceSafe = FParse::Param(FCommandLine::Get(), TEXT("WebGPUDomesticSafeMode"));
 				const bool bDisableDomestic = FParse::Param(FCommandLine::Get(), TEXT("NoWebGPUDomesticSafeMode"));
-				GWebGPU.bDomesticSafeMode = bForceDomestic || (bDetectedDomestic && !bDisableDomestic);
+				if (bForcePerf)
+				{
+					GWebGPU.DomesticProfile = FWebGPUDeviceState::EDomesticGPUProfile::Performance;
+				}
+				else if (bForceSafe)
+				{
+					GWebGPU.DomesticProfile = FWebGPUDeviceState::EDomesticGPUProfile::Conservative;
+				}
+				else if (bDetectedDomestic && !bDisableDomestic)
+				{
+					GWebGPU.DomesticProfile = DetectedProfile;
+				}
+				else
+				{
+					GWebGPU.DomesticProfile = FWebGPUDeviceState::EDomesticGPUProfile::None;
+				}
+				GWebGPU.DomesticLabel = DomesticLabel;
+				GWebGPU.bDomesticSafeMode = GWebGPU.DomesticProfile != FWebGPUDeviceState::EDomesticGPUProfile::None;
 				GWebGPU.bZeroBlackFrame = GWebGPU.bDomesticSafeMode
 					|| FParse::Param(FCommandLine::Get(), TEXT("WebGPUZeroBlackFrame"))
 					|| FParse::Param(FCommandLine::Get(), TEXT("WebGPUSyncPipelines"));
 				if (GWebGPU.bDomesticSafeMode)
 				{
-					UE_LOGF(LogWebGPU, Display, "WebGPU: domestic GPU safe mode active (adapter \"%ls\", vendor \"%ls\", profile \"%ls\"): subgroups disabled unless -WebGPUForceSubgroups, zero-black-frame sync pipelines enabled",
-						*GWebGPU.AdapterName, *Vendor, DomesticLabel.IsEmpty() ? TEXT("Forced") : *DomesticLabel);
+					const TCHAR* ProfileName = GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::Performance
+						? TEXT("Performance")
+						: TEXT("Conservative");
+					UE_LOGF(LogWebGPU, Display, "WebGPU: domestic GPU mode active (adapter \"%ls\", vendor \"%ls\", family \"%ls\", profile %ls): subgroups disabled unless -WebGPUForceSubgroups, zero-black-frame sync pipelines & RenderBundles enabled",
+						*GWebGPU.AdapterName, *Vendor, DomesticLabel.IsEmpty() ? TEXT("Forced") : *DomesticLabel, ProfileName);
 				}
 				else if (GWebGPU.bZeroBlackFrame)
 				{
@@ -1634,7 +1765,11 @@ void FWebGPUDynamicRHI::Init()
 			// says why). The per-stage count comes from this request, not from the device granted, so a page-made device that
 			// grants the adapter's whole count (TakePageDevice: it has at least this) gets this request's per-stage count too:
 			// 5, 4 where the adapter offers 8 or 9, the adapter's half under the argument
-			static const bool bAdapterDynamicUniforms = FParse::Param(FCommandLine::Get(), TEXT("WebGPUAdapterDynamicUniforms"));
+			// WasmForge: On domestic performance discrete GPUs, allow the adapter's dynamic uniform buffer limit
+			// (unless -WebGPUCapDynamicUniforms is passed) to minimize BindGroup creation churn under high-overhead drivers.
+			const bool bAdapterDynamicUniforms = FParse::Param(FCommandLine::Get(), TEXT("WebGPUAdapterDynamicUniforms"))
+				|| (GWebGPU.DomesticProfile == FWebGPUDeviceState::EDomesticGPUProfile::Performance
+					&& !FParse::Param(FCommandLine::Get(), TEXT("WebGPUCapDynamicUniforms")));
 			Required.maxDynamicUniformBuffersPerPipelineLayout = DynamicUniformBuffersToRequest(AdapterLimits.maxDynamicUniformBuffersPerPipelineLayout, bAdapterDynamicUniforms);
 			GWebGPU.DynamicUniformsPerStage = int32(Required.maxDynamicUniformBuffersPerPipelineLayout / 2);
 			{
@@ -2144,6 +2279,7 @@ void FWebGPUDynamicRHI::Init()
 		(unsigned long long)GWebGPU.Limits.maxStorageBufferBindingSize);
 	// After the tier and its [WebGPU.SM5] settings: a pool size set there wins too
 	WebGPUChooseTexturePool();
+	ApplyDomesticGPUCVars();
 
 #if PLATFORM_WASM
 	// WebKit 27's Metal translation of atomicCompareExchangeWeak does not compile ("field may not be qualified with an
