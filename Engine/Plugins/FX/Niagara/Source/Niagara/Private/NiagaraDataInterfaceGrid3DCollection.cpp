@@ -19,6 +19,8 @@
 
 #include "DataDrivenShaderPlatformInfo.h"
 #include "Engine/TextureRenderTargetVolume.h"
+#include "PixelFormat.h"
+#include "RHI.h"
 #include "RHIStaticStates.h"
 #include "RenderGraphUtils.h"
 #include "TextureResource.h"
@@ -66,6 +68,35 @@ static FAutoConsoleVariableRef CVarNiagaraGrid3DOverrideFormat(
 );
 
 static constexpr EPixelFormatCapabilities GNDIGrid3DFomatCaps = EPixelFormatCapabilities::TypedUAVLoad | EPixelFormatCapabilities::TypedUAVStore | EPixelFormatCapabilities::Texture3D;
+
+static TOptional<EPixelFormat> SanitizeWebGPUGrid3DPixelFormat(TOptional<EPixelFormat> Format, int32 NumChannels = 1)
+{
+	if (IsWebGPUShaderPlatform(GMaxRHIShaderPlatform))
+	{
+		if (!Format.IsSet())
+		{
+			const EPixelFormat FallbackFormat = (NumChannels > 1) ? PF_FloatRGBA : PF_R32_FLOAT;
+			if (UE::PixelFormat::HasCapabilities(FallbackFormat, EPixelFormatCapabilities::UAV))
+			{
+				return FallbackFormat;
+			}
+			return Format;
+		}
+
+		const EPixelFormat PixelFormat = Format.GetValue();
+		const bool bIsUnsupportedThreeChannel =
+			PixelFormat == PF_FloatR11G11B10 ||
+			PixelFormat == PF_FloatRGB ||
+			PixelFormat == PF_R9G9B9EXP5;
+		const bool bLacksUAVSupport = !UE::PixelFormat::HasCapabilities(PixelFormat, EPixelFormatCapabilities::UAV | EPixelFormatCapabilities::TypedUAVStore);
+
+		if (bIsUnsupportedThreeChannel || bLacksUAVSupport)
+		{
+			return PF_FloatRGBA;
+		}
+	}
+	return Format;
+}
 
 const FString UNiagaraDataInterfaceGrid3DCollection::NumTilesName(TEXT("_NumTiles"));
 const FString UNiagaraDataInterfaceGrid3DCollection::OneOverNumTilesName(TEXT("_OneOverNumTiles"));
@@ -3469,7 +3500,7 @@ bool UNiagaraDataInterfaceGrid3DCollection::InitPerInstanceData(void* PerInstanc
 		InstanceData->NumTiles.Y = 1;
 		InstanceData->NumTiles.Z = 1;
 		
-		InstanceData->PixelFormat = FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid3DFomatCaps, NumAttribChannelsFound, this);
+		InstanceData->PixelFormat = SanitizeWebGPUGrid3DPixelFormat(FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid3DFomatCaps, NumAttribChannelsFound, this), NumAttribChannelsFound);
 
 		InstanceData->UseRGBATexture = true;
 	}
@@ -3510,7 +3541,7 @@ bool UNiagaraDataInterfaceGrid3DCollection::InitPerInstanceData(void* PerInstanc
 		check(InstanceData->NumTiles.Z > 0);
 
 		InstanceData->UseRGBATexture = false;
-		InstanceData->PixelFormat = FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid3DFomatCaps, 1, this);
+		InstanceData->PixelFormat = SanitizeWebGPUGrid3DPixelFormat(FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid3DFomatCaps, 1, this), 1);
 	}
 
 	InstanceData->TargetTexture = nullptr;
@@ -4098,7 +4129,7 @@ bool FGrid3DCollectionRWInstanceData_GameThread::UpdateTargetTexture(ENiagaraGpu
 	if (TargetTexture != nullptr)
 	{
 		const FIntVector RTSize(NumCells.X * NumTiles.X, NumCells.Y * NumTiles.Y, NumCells.Z * NumTiles.Z);
-		const TOptional<EPixelFormat> RenderTargetFormat = FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid3DFomatCaps, 1, Owner);
+		const TOptional<EPixelFormat> RenderTargetFormat = SanitizeWebGPUGrid3DPixelFormat(FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid3DFomatCaps, 1, Owner), 1);
 		if (RenderTargetFormat.IsSet())
 		{
 			if (TargetTexture->SizeX != RTSize.X || TargetTexture->SizeY != RTSize.Y || TargetTexture->SizeZ != RTSize.Z || TargetTexture->OverrideFormat != RenderTargetFormat.GetValue())
@@ -4134,7 +4165,8 @@ void FGrid3DCollectionRWInstanceData_RenderThread::BeginSimulate(FRDGBuilder& Gr
 		Buffers.Emplace(DestinationData);
 
 		const FIntVector TextureSize(NumCells.X * NumTiles.X, NumCells.Y * NumTiles.Y, NumCells.Z * NumTiles.Z);
-		const FRDGTextureDesc TextureDesc = FRDGTextureDesc::Create3D(TextureSize, PixelFormat.GetValue(), FClearValueBinding::Black, ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
+		const EPixelFormat ResolvedFormat = SanitizeWebGPUGrid3DPixelFormat(PixelFormat, UseRGBATexture ? 4 : 1).GetValue();
+		const FRDGTextureDesc TextureDesc = FRDGTextureDesc::Create3D(TextureSize, ResolvedFormat, FClearValueBinding::Black, ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
 
 		DestinationData->Initialize(GraphBuilder, TEXT("Grid3D::GridTexture"), TextureDesc);
 

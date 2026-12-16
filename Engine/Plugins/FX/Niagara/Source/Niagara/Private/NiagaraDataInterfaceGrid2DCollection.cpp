@@ -22,6 +22,9 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/TextureRenderTarget2DArray.h"
 #include "CanvasItem.h"
+#include "DataDrivenShaderPlatformInfo.h"
+#include "PixelFormat.h"
+#include "RHI.h"
 #include "RHIStaticStates.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
@@ -57,6 +60,38 @@ static FAutoConsoleVariableRef CVarNiagaraGrid2DCubicInterpMethod(
 );
 
 static constexpr EPixelFormatCapabilities GNDIGrid2DFomatCaps = EPixelFormatCapabilities::TypedUAVLoad | EPixelFormatCapabilities::TypedUAVStore | EPixelFormatCapabilities::Texture2D;
+
+static TOptional<EPixelFormat> SanitizeWebGPUGrid2DPixelFormat(TOptional<EPixelFormat> Format)
+{
+	if (IsWebGPUShaderPlatform(GMaxRHIShaderPlatform))
+	{
+		if (!Format.IsSet())
+		{
+			if (UE::PixelFormat::HasCapabilities(PF_R32_FLOAT, EPixelFormatCapabilities::UAV))
+			{
+				return PF_R32_FLOAT;
+			}
+			if (UE::PixelFormat::HasCapabilities(PF_FloatRGBA, EPixelFormatCapabilities::UAV))
+			{
+				return PF_FloatRGBA;
+			}
+			return Format;
+		}
+
+		const EPixelFormat PixelFormat = Format.GetValue();
+		const bool bIsUnsupportedThreeChannel =
+			PixelFormat == PF_FloatR11G11B10 ||
+			PixelFormat == PF_FloatRGB ||
+			PixelFormat == PF_R9G9B9EXP5;
+		const bool bLacksUAVSupport = !UE::PixelFormat::HasCapabilities(PixelFormat, EPixelFormatCapabilities::UAV | EPixelFormatCapabilities::TypedUAVStore);
+
+		if (bIsUnsupportedThreeChannel || bLacksUAVSupport)
+		{
+			return PF_FloatRGBA;
+		}
+	}
+	return Format;
+}
 
 const FString UNiagaraDataInterfaceGrid2DCollection::GridName(TEXT("_Grid"));
 const FString UNiagaraDataInterfaceGrid2DCollection::OutputGridName(TEXT("_OutputGrid"));
@@ -1971,7 +2006,7 @@ bool UNiagaraDataInterfaceGrid2DCollection::InitPerInstanceData(void* PerInstanc
 		BufferFormat = ENiagaraGpuBufferFormat(GNiagaraGrid2DOverrideFormat);
 	}
 
-	InstanceData->PixelFormat = FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid2DFomatCaps, 1, this);
+	InstanceData->PixelFormat = SanitizeWebGPUGrid2DPixelFormat(FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid2DFomatCaps, 1, this));
 
 	if (!FMath::IsNearlyEqual(GNiagaraGrid2DResolutionMultiplier, 1.0f))
 	{
@@ -2634,7 +2669,7 @@ bool FGrid2DCollectionRWInstanceData_GameThread::UpdateTargetTexture(ENiagaraGpu
 	{
 		if ( UTextureRenderTarget2DArray* TargetTextureArray = Cast<UTextureRenderTarget2DArray>(TargetTexture) )
 		{
-			const TOptional<EPixelFormat> RenderTargetFormat = FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid2DFomatCaps, 1, Owner);
+			const TOptional<EPixelFormat> RenderTargetFormat = SanitizeWebGPUGrid2DPixelFormat(FNiagaraUtilities::BufferFormatToPixelFormat(BufferFormat, GNDIGrid2DFomatCaps, 1, Owner));
 			if (RenderTargetFormat.IsSet())
 			{
 				if (TargetTextureArray->SizeX != NumCells.X || TargetTextureArray->SizeY != NumCells.Y || TargetTextureArray->Slices != NumAttributes || TargetTextureArray->OverrideFormat != RenderTargetFormat.GetValue())
@@ -2661,7 +2696,16 @@ bool FGrid2DCollectionRWInstanceData_GameThread::UpdateTargetTexture(ENiagaraGpu
 			{
 				const FNiagaraGrid2DLegacyTiled2DInfo Tiled2DInfo(NumCells, NumAttributes);
 
-				const TOptional<ETextureRenderTargetFormat> RenderTargetFormat  = FNiagaraUtilities::BufferFormatToRenderTargetFormat(BufferFormat, GNDIGrid2DFomatCaps, Owner);
+				TOptional<ETextureRenderTargetFormat> RenderTargetFormat = FNiagaraUtilities::BufferFormatToRenderTargetFormat(BufferFormat, GNDIGrid2DFomatCaps, Owner);
+				if (IsWebGPUShaderPlatform(GMaxRHIShaderPlatform))
+				{
+					if (!RenderTargetFormat.IsSet()
+						|| RenderTargetFormat.GetValue() == ETextureRenderTargetFormat::RTF_RGB10A2
+						|| !UE::PixelFormat::HasCapabilities(GetPixelFormatFromRenderTargetFormat(RenderTargetFormat.GetValue()), EPixelFormatCapabilities::UAV | EPixelFormatCapabilities::TypedUAVStore))
+					{
+						RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
+					}
+				}
 				if ( RenderTargetFormat.IsSet() )
 				{
 					if (TargetTexture2D->SizeX != Tiled2DInfo.Size.X || TargetTexture2D->SizeY != Tiled2DInfo.Size.Y || TargetTexture2D->RenderTargetFormat != RenderTargetFormat.GetValue())
@@ -2698,7 +2742,8 @@ void FGrid2DCollectionRWInstanceData_RenderThread::BeginSimulate(FRDGBuilder& Gr
 		DestinationData = new FGrid2DBuffer();
 		Buffers.Emplace(DestinationData);
 
-		const FRDGTextureDesc TextureDesc = FRDGTextureDesc::Create2DArray(NumCells, PixelFormat.GetValue(), FClearValueBinding::Black, ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV, uint16(NumAttributes));
+		const EPixelFormat ResolvedFormat = SanitizeWebGPUGrid2DPixelFormat(PixelFormat).GetValue();
+		const FRDGTextureDesc TextureDesc = FRDGTextureDesc::Create2DArray(NumCells, ResolvedFormat, FClearValueBinding::Black, ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV, uint16(NumAttributes));
 
 		DestinationData->Initialize(GraphBuilder, TEXT("Grid2D::GridTexture"), TextureDesc);
 

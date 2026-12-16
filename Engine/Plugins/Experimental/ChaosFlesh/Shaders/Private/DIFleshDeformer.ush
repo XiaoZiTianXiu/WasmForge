@@ -23,9 +23,16 @@ Buffer<float> {DataInterfaceName}_TetVertexBuffer;
 
 Buffer<uint> {DataInterfaceName}_VertsToParentsBuffer;
 Buffer<uint> {DataInterfaceName}_ParentsBuffer;
+// On WebGPU (COMPILER_WGSL), PF_R16F half buffers are read as raw uint32 words and unpacked via f16tof32().
+#if COMPILER_WGSL
+StructuredBuffer<uint> {DataInterfaceName}_WeightsBuffer;
+StructuredBuffer<uint> {DataInterfaceName}_OffsetBuffer;
+StructuredBuffer<uint> {DataInterfaceName}_MaskBuffer;
+#else
 Buffer<half> {DataInterfaceName}_WeightsBuffer;
 Buffer<half> {DataInterfaceName}_OffsetBuffer;
 Buffer<half> {DataInterfaceName}_MaskBuffer;
+#endif
 
 uint ReadNumVertices_{DataInterfaceName}(uint Index)
 {
@@ -182,11 +189,21 @@ half4 ReadWeights_{DataInterfaceName}(uint VertexIndex)
 	if(VertexIndex < {DataInterfaceName}_NumWeightsBuffer)
 	{
 		uint BufferIndex = VertexIndex;
+#if COMPILER_WGSL
+		const uint Packed0 = {DataInterfaceName}_WeightsBuffer[BufferIndex * 2u + 0u];
+		const uint Packed1 = {DataInterfaceName}_WeightsBuffer[BufferIndex * 2u + 1u];
+		return half4(
+			half(f16tof32(Packed0 & 0xFFFFu)),
+			half(f16tof32(Packed0 >> 16u)),
+			half(f16tof32(Packed1 & 0xFFFFu)),
+			half(f16tof32(Packed1 >> 16u)));
+#else
 		return half4(
 			{DataInterfaceName}_WeightsBuffer[BufferIndex * 4], 
 			{DataInterfaceName}_WeightsBuffer[BufferIndex * 4 + 1], 
 			{DataInterfaceName}_WeightsBuffer[BufferIndex * 4 + 2],
 			{DataInterfaceName}_WeightsBuffer[BufferIndex * 4 + 3]);
+#endif
 	}
 #endif
 	return half4(0,0,0,0);
@@ -198,10 +215,23 @@ half3 ReadOffset_{DataInterfaceName}(uint VertexIndex)
 	if(VertexIndex < {DataInterfaceName}_NumOffsetBuffer)
 	{
 		uint BufferIndex = VertexIndex;
+#if COMPILER_WGSL
+		const uint HalfIndex0 = BufferIndex * 3u;
+		const uint HalfIndex1 = HalfIndex0 + 1u;
+		const uint HalfIndex2 = HalfIndex0 + 2u;
+		const uint Half0 = ({DataInterfaceName}_OffsetBuffer[HalfIndex0 >> 1u] >> ((HalfIndex0 & 1u) * 16u)) & 0xFFFFu;
+		const uint Half1 = ({DataInterfaceName}_OffsetBuffer[HalfIndex1 >> 1u] >> ((HalfIndex1 & 1u) * 16u)) & 0xFFFFu;
+		const uint Half2 = ({DataInterfaceName}_OffsetBuffer[HalfIndex2 >> 1u] >> ((HalfIndex2 & 1u) * 16u)) & 0xFFFFu;
+		return half3(
+			half(f16tof32(Half0)),
+			half(f16tof32(Half1)),
+			half(f16tof32(Half2)));
+#else
 		return half3(
 			{DataInterfaceName}_OffsetBuffer[BufferIndex * 3], 
 			{DataInterfaceName}_OffsetBuffer[BufferIndex * 3 + 1], 
 			{DataInterfaceName}_OffsetBuffer[BufferIndex * 3 + 2]);
+#endif
 	}
 #endif
 	return half3(0,0,0);
@@ -213,7 +243,12 @@ half ReadMask_{DataInterfaceName}(uint VertexIndex)
 	if(VertexIndex < {DataInterfaceName}_NumMaskBuffer)
 	{
 		uint BufferIndex = VertexIndex;
+#if COMPILER_WGSL
+		const uint HalfVal = ({DataInterfaceName}_MaskBuffer[BufferIndex >> 1u] >> ((BufferIndex & 1u) * 16u)) & 0xFFFFu;
+		return half(f16tof32(HalfVal));
+#else
 		return {DataInterfaceName}_MaskBuffer[BufferIndex];
+#endif
 	}
 #endif
 	return half(0);

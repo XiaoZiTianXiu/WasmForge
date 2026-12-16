@@ -7,22 +7,41 @@ int3			{ParameterName}_NumTriangles;		// x = Num Sections, y = Num Filtered, z =
 int				{ParameterName}_NumVertices;
 int				{ParameterName}_NumUVs;
 uint			{ParameterName}_HasColors;
+uint			{ParameterName}_MeshFormatFlags;	// bit 0: 32-bit index, bit 1: 16-bit SNORM tangents, bit 2: 32-bit float UVs
+// On WebGPU (COMPILER_WGSL), packed typed views are declared StructuredBuffer<uint>
+// and unpacked in-shader from raw 32-bit words according to MeshFormatFlags.
+#if COMPILER_WGSL
+StructuredBuffer<uint>	{ParameterName}_IndexBuffer;
+Buffer<float>			{ParameterName}_PositionBuffer;
+StructuredBuffer<uint>	{ParameterName}_TangentBuffer;
+StructuredBuffer<uint>	{ParameterName}_UVBuffer;
+StructuredBuffer<uint>	{ParameterName}_ColorBuffer;
+#else
 Buffer<uint>	{ParameterName}_IndexBuffer;
 Buffer<float>	{ParameterName}_PositionBuffer;
 Buffer<float4>	{ParameterName}_TangentBuffer;
 Buffer<float2>	{ParameterName}_UVBuffer;
 Buffer<float4>	{ParameterName}_ColorBuffer;
+#endif
 
 uint			{ParameterName}_HasUniformSampling;
 Buffer<uint2>	{ParameterName}_UniformSamplingTriangles;
 
 int3			{ParameterName}_SectionCounts;		// x = Num Sections, y = Num Filtered, z = Num Unfiltered
 Buffer<uint4>	{ParameterName}_SectionInfos;		// FirstTriangle, NumTriangles, Prob, Alias
+#if COMPILER_WGSL
+StructuredBuffer<uint>	{ParameterName}_FilteredAndUnfilteredSections;
+#else
 Buffer<uint>	{ParameterName}_FilteredAndUnfilteredSections;
+#endif
 
 int3			{ParameterName}_SocketCounts;		// x = Num Sockets, y = Num Filtered, z = Num Unfiltered
 Buffer<float4>	{ParameterName}_SocketTransforms;
+#if COMPILER_WGSL
+StructuredBuffer<uint>	{ParameterName}_FilteredAndUnfilteredSockets;
+#else
 Buffer<uint>	{ParameterName}_FilteredAndUnfilteredSockets;
+#endif
 
 float			{ParameterName}_InvDeltaSeconds;
 float4x4		{ParameterName}_InstanceTransform;
@@ -46,6 +65,91 @@ int				{ParameterName}_InstanceDistanceFieldIndex;
 Buffer<int>		{ParameterName}_UvMappingBuffer;
 uint			{ParameterName}_UvMappingBufferLength;
 uint			{ParameterName}_UvMappingSet;
+
+//////////////////////////////////////////////////////////////////////////
+// Packed typed-buffer unpack helpers (WebGPU / COMPILER_WGSL)
+#if COMPILER_WGSL
+#ifndef DISTATICMESH_UNPACK_HELPERS_DEFINED
+#define DISTATICMESH_UNPACK_HELPERS_DEFINED 1
+float4 DIStaticMesh_UnpackSnorm4x8(uint Packed)
+{
+	return max(float4(asint(uint4(Packed << 24, Packed << 16, Packed << 8, Packed)) >> 24) / 127.0f, -1.0f);
+}
+
+float4 DIStaticMesh_UnpackSnorm4x16(uint PackedA, uint PackedB)
+{
+	return max(float4(asint(uint4(PackedA << 16, PackedA, PackedB << 16, PackedB)) >> 16) / 32767.0f, -1.0f);
+}
+
+float4 DIStaticMesh_UnpackUnorm4x8(uint Packed)
+{
+	return float4(Packed & 0xffu, (Packed >> 8u) & 0xffu, (Packed >> 16u) & 0xffu, Packed >> 24u) / 255.0f;
+}
+#endif
+#endif
+
+uint GetMeshIndex_{ParameterName}(uint Index)
+{
+#if COMPILER_WGSL
+	if (({ParameterName}_MeshFormatFlags & 0x01u) == 0u)
+	{
+		return ({ParameterName}_IndexBuffer[Index >> 1u] >> ((Index & 1u) * 16u)) & 0xffffu;
+	}
+#endif
+	return {ParameterName}_IndexBuffer[Index];
+}
+
+float4 GetMeshTangent_{ParameterName}(uint Index)
+{
+#if COMPILER_WGSL
+	return (({ParameterName}_MeshFormatFlags & 0x02u) != 0u) ?
+		DIStaticMesh_UnpackSnorm4x16({ParameterName}_TangentBuffer[Index * 2u], {ParameterName}_TangentBuffer[Index * 2u + 1u]) :
+		DIStaticMesh_UnpackSnorm4x8({ParameterName}_TangentBuffer[Index]);
+#else
+	return {ParameterName}_TangentBuffer[Index];
+#endif
+}
+
+float2 GetMeshUV_{ParameterName}(uint Index)
+{
+#if COMPILER_WGSL
+	if (({ParameterName}_MeshFormatFlags & 0x04u) != 0u)
+	{
+		return asfloat(uint2({ParameterName}_UVBuffer[Index * 2u], {ParameterName}_UVBuffer[Index * 2u + 1u]));
+	}
+	const uint Packed = {ParameterName}_UVBuffer[Index];
+	return f16tof32(uint2(Packed, Packed >> 16u));
+#else
+	return {ParameterName}_UVBuffer[Index];
+#endif
+}
+
+float4 GetMeshColor_{ParameterName}(uint Index)
+{
+#if COMPILER_WGSL
+	return DIStaticMesh_UnpackUnorm4x8({ParameterName}_ColorBuffer[Index]);
+#else
+	return {ParameterName}_ColorBuffer[Index];
+#endif
+}
+
+uint GetFilteredAndUnfilteredSection_{ParameterName}(uint Index)
+{
+#if COMPILER_WGSL
+	return ({ParameterName}_FilteredAndUnfilteredSections[Index >> 1u] >> ((Index & 1u) * 16u)) & 0xffffu;
+#else
+	return {ParameterName}_FilteredAndUnfilteredSections[Index];
+#endif
+}
+
+uint GetFilteredAndUnfilteredSocket_{ParameterName}(uint Index)
+{
+#if COMPILER_WGSL
+	return ({ParameterName}_FilteredAndUnfilteredSockets[Index >> 1u] >> ((Index & 1u) * 16u)) & 0xffffu;
+#else
+	return {ParameterName}_FilteredAndUnfilteredSockets[Index];
+#endif
+}
 
 //////////////////////////////////////////////////////////////////////////
 // Fwd declarations
@@ -101,8 +205,8 @@ void GetVertex_{ParameterName}(int Vertex, out float3 Position, out float3 Veloc
 		Position.y = {ParameterName}_PositionBuffer[Vertex * 3 + 1];
 		Position.z = {ParameterName}_PositionBuffer[Vertex * 3 + 2];
 
-		float4 TangentX = TangentBias({ParameterName}_TangentBuffer[Vertex * 2 + 0]);
-		float4 TangentZ = TangentBias({ParameterName}_TangentBuffer[Vertex * 2 + 1]);
+		float4 TangentX = TangentBias(GetMeshTangent_{ParameterName}(Vertex * 2 + 0));
+		float4 TangentZ = TangentBias(GetMeshTangent_{ParameterName}(Vertex * 2 + 1));
 		float3 TangentY = cross(TangentZ.xyz, TangentX.xyz) * TangentZ.w;
 
 		Velocity	= float3(0, 0, 0);
@@ -169,14 +273,14 @@ void GetVertexWSInterpolated_{ParameterName}(int Vertex, float Interp, out float
 void GetVertexColor_{ParameterName}(int Vertex, out float4 Color)
 {
 	Vertex = clamp(Vertex, 0, {ParameterName}_NumVertices - 1);
-	Color = {ParameterName}_HasColors ? {ParameterName}_ColorBuffer[Vertex] FMANUALFETCH_COLOR_COMPONENT_SWIZZLE : float4(1, 1, 1, 1);
+	Color = {ParameterName}_HasColors ? GetMeshColor_{ParameterName}(Vertex) FMANUALFETCH_COLOR_COMPONENT_SWIZZLE : float4(1, 1, 1, 1);
 }
 
 void GetVertexUV_{ParameterName}(int Vertex, int UVSet, out float2 UV)
 {
 	Vertex = clamp(Vertex, 0, {ParameterName}_NumVertices - 1);
 	UVSet = clamp(UVSet, 0, {ParameterName}_NumUVs - 1);
-	UV = UVSet >= 0 && UVSet < {ParameterName}_NumUVs ? {ParameterName}_UVBuffer[Vertex * {ParameterName}_NumUVs + UVSet] : float2(0, 0);
+	UV = UVSet >= 0 && UVSet < {ParameterName}_NumUVs ? GetMeshUV_{ParameterName}(Vertex * {ParameterName}_NumUVs + UVSet) : float2(0, 0);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -290,9 +394,9 @@ void GetTriangleIndices_{ParameterName}(int Tri, out int Index0, out int Index1,
 	if ( {ParameterName}_NumTriangles.x > 0 )
 	{
 		Tri = clamp(Tri, 0, {ParameterName}_NumTriangles.x - 1);
-		Index0 = {ParameterName}_IndexBuffer[Tri * 3 + 0];
-		Index1 = {ParameterName}_IndexBuffer[Tri * 3 + 1];
-		Index2 = {ParameterName}_IndexBuffer[Tri * 3 + 2];
+		Index0 = GetMeshIndex_{ParameterName}(Tri * 3 + 0);
+		Index1 = GetMeshIndex_{ParameterName}(Tri * 3 + 1);
+		Index2 = GetMeshIndex_{ParameterName}(Tri * 3 + 2);
 	}
 	else
 	{
@@ -403,7 +507,7 @@ void GetFilteredSocket_{ParameterName}(int Index, out int SocketIndex)
 	if ( {ParameterName}_SocketCounts.y > 0 )
 	{
 		Index = clamp(Index, 0, {ParameterName}_SocketCounts.y - 1);
-		SocketIndex = {ParameterName}_FilteredAndUnfilteredSockets[Index];
+		SocketIndex = GetFilteredAndUnfilteredSocket_{ParameterName}(Index);
 	}
 }
 
@@ -413,7 +517,7 @@ void GetUnfilteredSocket_{ParameterName}(int Index, out int SocketIndex)
 	if ( {ParameterName}_SocketCounts.z > 0 )
 	{
 		Index = {ParameterName}_SocketCounts.y + clamp(Index, 0, {ParameterName}_SocketCounts.z - 1);
-		SocketIndex = {ParameterName}_FilteredAndUnfilteredSockets[Index];
+		SocketIndex = GetFilteredAndUnfilteredSocket_{ParameterName}(Index);
 	}
 }
 
@@ -432,7 +536,7 @@ void RandomFilteredSocket_{ParameterName}(NiagaraRandInfo RandInfo, out int Inde
 	if ( {ParameterName}_SocketCounts.y > 0 )
 	{
 		Index = NiagaraRandomInt(RandInfo, {ParameterName}_SocketCounts.y);
-		Index = {ParameterName}_FilteredAndUnfilteredSockets[Index];
+		Index = GetFilteredAndUnfilteredSocket_{ParameterName}(Index);
 	}
 }
 
@@ -442,7 +546,7 @@ void RandomUnfilteredSocket_{ParameterName}(NiagaraRandInfo RandInfo, out int In
 	if ( {ParameterName}_SocketCounts.z > 0 )
 	{
 		Index = {ParameterName}_SocketCounts.y + NiagaraRandomInt(RandInfo, {ParameterName}_SocketCounts.z);
-		Index = {ParameterName}_FilteredAndUnfilteredSockets[Index];
+		Index = GetFilteredAndUnfilteredSocket_{ParameterName}(Index);
 	}
 }
 
@@ -503,7 +607,7 @@ void GetFilteredSocketTransform_{ParameterName}(int SocketIndex, out float3 Posi
 	if ( {ParameterName}_SocketCounts.y > 0 )
 	{
 		SocketIndex = clamp(SocketIndex, 0, {ParameterName}_SocketCounts.y - 1);
-		int Socket = {ParameterName}_FilteredAndUnfilteredSockets[SocketIndex];
+		int Socket = GetFilteredAndUnfilteredSocket_{ParameterName}(SocketIndex);
 		GetSocketTransform_{ParameterName}(Socket, Position, Rotation, Scale, Velocity);
 		Velocity = float3(0, 0, 0);
 	}
@@ -541,7 +645,7 @@ void GetUnfilteredSocketTransform_{ParameterName}(int SocketIndex, out float3 Po
 	if ( {ParameterName}_SocketCounts.z > 0 )
 	{
 		SocketIndex = {ParameterName}_SocketCounts.y + clamp(SocketIndex, 0, {ParameterName}_SocketCounts.z - 1);
-		int Socket = {ParameterName}_FilteredAndUnfilteredSockets[SocketIndex];
+		int Socket = GetFilteredAndUnfilteredSocket_{ParameterName}(SocketIndex);
 		GetSocketTransform_{ParameterName}(Socket, Position, Rotation, Scale, Velocity);
 		Velocity = float3(0, 0, 0);
 	}
@@ -628,7 +732,7 @@ void GetFilteredSectionAt_{ParameterName}(int SectionIndex, out int Section)
 	if ( FilteredSectionCount > 0 )
 	{
 		SectionIndex = clamp(SectionIndex, 0, FilteredSectionCount - 1);
-		Section = {ParameterName}_FilteredAndUnfilteredSections[SectionIndex];
+		Section = GetFilteredAndUnfilteredSection_{ParameterName}(SectionIndex);
 	}
 	else
 	{
@@ -643,7 +747,7 @@ void GetUnfilteredSectionAt_{ParameterName}(int SectionIndex, out int Section)
 	if ( UnfilteredSectionCount > 0 )
 	{
 		SectionIndex = clamp(SectionIndex, 0, UnfilteredSectionCount - 1);
-		Section = {ParameterName}_FilteredAndUnfilteredSections[SectionIndex + FilteredSectionCount];
+		Section = GetFilteredAndUnfilteredSection_{ParameterName}(SectionIndex + FilteredSectionCount);
 	}
 	else
 	{
@@ -693,7 +797,7 @@ void RandomFilteredSection_{ParameterName}(NiagaraRandInfo RandInfo, out int Sec
 		float Prob = asfloat({ParameterName}_SectionInfos[SectionInfoIndex].z);
 		int Alias = {ParameterName}_SectionInfos[SectionInfoIndex].w;
 		SectionIndex = NiagaraRandomFloat(RandInfo) < Prob ? SectionIndex : Alias;
-		Section = {ParameterName}_FilteredAndUnfilteredSections[SectionIndex];
+		Section = GetFilteredAndUnfilteredSection_{ParameterName}(SectionIndex);
 	}
 	else
 	{
@@ -713,7 +817,7 @@ void RandomUnfilteredSection_{ParameterName}(NiagaraRandInfo RandInfo, out int S
 		float Prob = asfloat({ParameterName}_SectionInfos[SectionInfoIndex].z);
 		int Alias = {ParameterName}_SectionInfos[SectionInfoIndex].w;
 		SectionIndex = NiagaraRandomFloat(RandInfo) < Prob ? SectionIndex : Alias;
-		Section = {ParameterName}_FilteredAndUnfilteredSections[SectionIndex + FilteredSectionCount];
+		Section = GetFilteredAndUnfilteredSection_{ParameterName}(SectionIndex + FilteredSectionCount);
 	}
 	else
 	{
@@ -793,6 +897,11 @@ void QueryDistanceField_{ParameterName}(bool bExecute, float3 WorldPosition, boo
 // Uv Mapping
 void GetTriangleCoordAtUV_{ParameterName}(bool Enabled, float2 InUv, float InTolerance, out int OutTriangle, out float3 OutBaryCoord, out bool OutIsValid)
 {
+#if COMPILER_WGSL
+	OutTriangle = -1;
+	OutBaryCoord = float3(0.0f, 0.0f, 0.0f);
+	OutIsValid = false;
+#else
 	UvMappingParameters MappingParam;
 	MappingParam.NumUVs = {ParameterName}_NumUVs;
 	MappingParam.IndexBuffer = {ParameterName}_IndexBuffer;
@@ -802,10 +911,16 @@ void GetTriangleCoordAtUV_{ParameterName}(bool Enabled, float2 InUv, float InTol
 	MappingParam.UvMappingSet = {ParameterName}_UvMappingSet;
 
 	UvMapping_GetTriangleCoordAtUV(MappingParam, Enabled, InUv, InTolerance, OutTriangle, OutBaryCoord, OutIsValid);
+#endif
 }
 
 void GetTriangleCoordInAabb_{ParameterName}(bool Enabled, float2 InUvMin, float2 InUvMax, out int OutTriangle, out float3 OutBaryCoord, out bool OutIsValid)
 {
+#if COMPILER_WGSL
+	OutTriangle = -1;
+	OutBaryCoord = float3(0.0f, 0.0f, 0.0f);
+	OutIsValid = false;
+#else
 	UvMappingParameters MappingParam;
 	MappingParam.NumUVs = {ParameterName}_NumUVs;
 	MappingParam.IndexBuffer = {ParameterName}_IndexBuffer;
@@ -815,4 +930,5 @@ void GetTriangleCoordInAabb_{ParameterName}(bool Enabled, float2 InUvMin, float2
 	MappingParam.UvMappingSet = {ParameterName}_UvMappingSet;
 
 	UvMapping_GetTriangleCoordInAabb(MappingParam, Enabled, InUvMin, InUvMax, OutTriangle, OutBaryCoord, OutIsValid);
+#endif
 }

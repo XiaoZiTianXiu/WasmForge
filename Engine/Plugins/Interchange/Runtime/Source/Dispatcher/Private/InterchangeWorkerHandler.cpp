@@ -42,6 +42,12 @@ namespace UE
 
 		void FInterchangeWorkerHandler::StartWorkerProcess()
 		{
+#if PLATFORM_WASM
+			// Browser/WebAssembly runtimes cannot spawn child worker processes; keep Interchange in-process.
+			UE_LOGF(LogInterchangeDispatcher, Display, "Interchange out-of-process worker is not supported on Wasm; remaining in-process.");
+			ErrorState = EWorkerErrorState::WorkerProcess_CantCreate;
+			return;
+#else
 			uint32 WorkerProcessId = 0;
 
 			ensure(ErrorState == EWorkerErrorState::Ok);
@@ -75,6 +81,7 @@ namespace UE
 				ErrorState = EWorkerErrorState::WorkerProcess_CantCreate;
 				return;
 			}
+#endif
 		}
 
 		void FInterchangeWorkerHandler::ValidateConnection()

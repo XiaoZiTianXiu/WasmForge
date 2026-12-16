@@ -13,12 +13,84 @@ int {DataInterfaceName}_NumVertices;
 int {DataInterfaceName}_NumTriangles;
 int {DataInterfaceName}_NumUVs;
 uint {DataInterfaceName}_HasColors;
+uint {DataInterfaceName}_MeshFormatFlags; // bit 0: 32-bit index, bit 1: 16-bit SNORM tangents, bit 2: 32-bit float UVs
 
+#if COMPILER_WGSL
+StructuredBuffer<uint> {DataInterfaceName}_IndexBuffer;
+Buffer<float> {DataInterfaceName}_PositionBuffer;
+StructuredBuffer<uint> {DataInterfaceName}_TangentBuffer;
+StructuredBuffer<uint> {DataInterfaceName}_UVBuffer;
+StructuredBuffer<uint> {DataInterfaceName}_ColorBuffer;
+
+#ifndef PCG_STATICMESH_UNPACK_HELPERS_DEFINED
+#define PCG_STATICMESH_UNPACK_HELPERS_DEFINED 1
+float4 PCGStaticMesh_UnpackSnorm4x8(uint Packed)
+{
+	return max(float4(asint(uint4(Packed << 24, Packed << 16, Packed << 8, Packed)) >> 24) / 127.0f, -1.0f);
+}
+
+float4 PCGStaticMesh_UnpackSnorm4x16(uint PackedA, uint PackedB)
+{
+	return max(float4(asint(uint4(PackedA << 16, PackedA, PackedB << 16, PackedB)) >> 16) / 32767.0f, -1.0f);
+}
+
+float4 PCGStaticMesh_UnpackUnorm4x8(uint Packed)
+{
+	return float4(Packed & 0xffu, (Packed >> 8u) & 0xffu, (Packed >> 16u) & 0xffu, Packed >> 24u) / 255.0f;
+}
+#endif
+#else
 Buffer<uint> {DataInterfaceName}_IndexBuffer;
 Buffer<float> {DataInterfaceName}_PositionBuffer;
 Buffer<float4> {DataInterfaceName}_TangentBuffer;
 Buffer<float2> {DataInterfaceName}_UVBuffer;
 Buffer<float4> {DataInterfaceName}_ColorBuffer;
+#endif
+
+uint GetMeshIndex_{DataInterfaceName}(uint Index)
+{
+#if COMPILER_WGSL
+	if (({DataInterfaceName}_MeshFormatFlags & 0x01u) == 0u)
+	{
+		return ({DataInterfaceName}_IndexBuffer[Index >> 1u] >> ((Index & 1u) * 16u)) & 0xffffu;
+	}
+#endif
+	return {DataInterfaceName}_IndexBuffer[Index];
+}
+
+float4 GetMeshTangent_{DataInterfaceName}(uint Index)
+{
+#if COMPILER_WGSL
+	return (({DataInterfaceName}_MeshFormatFlags & 0x02u) != 0u) ?
+		PCGStaticMesh_UnpackSnorm4x16({DataInterfaceName}_TangentBuffer[Index * 2u], {DataInterfaceName}_TangentBuffer[Index * 2u + 1u]) :
+		PCGStaticMesh_UnpackSnorm4x8({DataInterfaceName}_TangentBuffer[Index]);
+#else
+	return {DataInterfaceName}_TangentBuffer[Index];
+#endif
+}
+
+float2 GetMeshUV_{DataInterfaceName}(uint Index)
+{
+#if COMPILER_WGSL
+	if (({DataInterfaceName}_MeshFormatFlags & 0x04u) != 0u)
+	{
+		return asfloat(uint2({DataInterfaceName}_UVBuffer[Index * 2u], {DataInterfaceName}_UVBuffer[Index * 2u + 1u]));
+	}
+	const uint Packed = {DataInterfaceName}_UVBuffer[Index];
+	return f16tof32(uint2(Packed, Packed >> 16u));
+#else
+	return {DataInterfaceName}_UVBuffer[Index];
+#endif
+}
+
+float4 GetMeshColor_{DataInterfaceName}(uint Index)
+{
+#if COMPILER_WGSL
+	return PCGStaticMesh_UnpackUnorm4x8({DataInterfaceName}_ColorBuffer[Index]);
+#else
+	return {DataInterfaceName}_ColorBuffer[Index];
+#endif
+}
 
 float3 {DataInterfaceName}_BoundsExtents;
 
@@ -39,8 +111,8 @@ void GetVertex_{DataInterfaceName}(int DataIndex, int VertexIndex, out float3 Ou
 		OutPosition.y = {DataInterfaceName}_PositionBuffer[VertexIndex * 3 + 1];
 		OutPosition.z = {DataInterfaceName}_PositionBuffer[VertexIndex * 3 + 2];
 
-		float4 TangentX = TangentBias({DataInterfaceName}_TangentBuffer[VertexIndex * 2 + 0]);
-		float4 TangentZ = TangentBias({DataInterfaceName}_TangentBuffer[VertexIndex * 2 + 1]);
+		float4 TangentX = TangentBias(GetMeshTangent_{DataInterfaceName}(VertexIndex * 2 + 0));
+		float4 TangentZ = TangentBias(GetMeshTangent_{DataInterfaceName}(VertexIndex * 2 + 1));
 		float3 TangentY = cross(TangentZ.xyz, TangentX.xyz) * TangentZ.w;
 
 		// Sometimes we have bogus tangent data in the buffer, i.e. X==Z so ensure we handle this and don't end up with NaNs in the buffer
@@ -72,7 +144,7 @@ float4 GetVertexColor_{DataInterfaceName}(int DataIndex, int VertexIndex)
 
 	if ({DataInterfaceName}_HasColors > 0)
 	{
-		return {DataInterfaceName}_ColorBuffer[VertexIndex] FMANUALFETCH_COLOR_COMPONENT_SWIZZLE;
+		return GetMeshColor_{DataInterfaceName}(VertexIndex) FMANUALFETCH_COLOR_COMPONENT_SWIZZLE;
 	}
 	else
 	{
@@ -82,10 +154,15 @@ float4 GetVertexColor_{DataInterfaceName}(int DataIndex, int VertexIndex)
 
 float2 GetVertexUV_{DataInterfaceName}(int DataIndex, int VertexIndex, int UVSet)
 {
+	if ({DataInterfaceName}_NumVertices <= 0 || {DataInterfaceName}_NumUVs <= 0)
+	{
+		return float2(0.0f, 0.0f);
+	}
+
 	VertexIndex = clamp(VertexIndex, 0, {DataInterfaceName}_NumVertices - 1);
 	UVSet = clamp(UVSet, 0, {DataInterfaceName}_NumUVs - 1);
 
-	return {DataInterfaceName}_UVBuffer[VertexIndex * {DataInterfaceName}_NumUVs + UVSet];
+	return GetMeshUV_{DataInterfaceName}(VertexIndex * {DataInterfaceName}_NumUVs + UVSet);
 }
 
 // #################### TRIANGLE BASED SAMPLING ##########################
@@ -100,9 +177,9 @@ void GetTriangleIndices_{DataInterfaceName}(int DataIndex, int TriangleIndex, ou
 	if ({DataInterfaceName}_NumTriangles > 0)
 	{
 		TriangleIndex = clamp(TriangleIndex, 0, {DataInterfaceName}_NumTriangles - 1);
-		OutIndex0 = {DataInterfaceName}_IndexBuffer[TriangleIndex * 3 + 0];
-		OutIndex1 = {DataInterfaceName}_IndexBuffer[TriangleIndex * 3 + 1];
-		OutIndex2 = {DataInterfaceName}_IndexBuffer[TriangleIndex * 3 + 2];
+		OutIndex0 = GetMeshIndex_{DataInterfaceName}(TriangleIndex * 3 + 0);
+		OutIndex1 = GetMeshIndex_{DataInterfaceName}(TriangleIndex * 3 + 1);
+		OutIndex2 = GetMeshIndex_{DataInterfaceName}(TriangleIndex * 3 + 2);
 	}
 	else
 	{

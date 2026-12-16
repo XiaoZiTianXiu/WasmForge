@@ -8,6 +8,7 @@
 #include "RenderUtils.h"
 #include "RenderGraphUtils.h"
 #include "RHI.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "RHIStaticStates.h"
 #include "RHIFeatureLevel.h"
 #include "PipelineStateCache.h"
@@ -117,6 +118,17 @@ public:
 		SHADER_PARAMETER(float, ZBoundsPadding)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		if (IsWebGPUShaderPlatform(Parameters.Platform))
+		{
+			FPermutationDomain PermutationVector(Parameters.PermutationId);
+			const int32 NumMSAASamples = PermutationVector.Get<FNumMSAASamples>();
+			return NumMSAASamples == 1 || NumMSAASamples == 4;
+		}
+		return true;
+	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
@@ -322,6 +334,19 @@ public:
 		SHADER_PARAMETER(uint32, OutputOffset)
 		SHADER_PARAMETER(uint32, bWriteTotalSumAtBufferEnd)
 	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		if (IsWebGPUShaderPlatform(Parameters.Platform))
+		{
+			FPermutationDomain PermutationVector(Parameters.PermutationId);
+			if (PermutationVector.Get<FParallelPrefixSum>())
+			{
+				return false;
+			}
+		}
+		return true;
+	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
@@ -578,7 +603,13 @@ void FWaterQuadTreeGPU::Init(FRDGBuilder& GraphBuilder, const FInitParams& Param
 	// Padding this texture is not required as we will not need to create a mip chain for it; but rather use it to initialize mip0 of our quadtree texture.
 	const FIntPoint RasterResolution = Params.RequestedQuadTreeResolution * Params.SuperSamplingFactor;
 	const int32 NumMipLevels = QuadTreeTextureRDG->Desc.NumMips;
-	const uint8 NumMSAASamples = FMath::Min(GetNumMSAASamples(Params.NumMSAASamples), 8);
+	const EShaderPlatform ShaderPlatform = GetFeatureLevelShaderPlatform(GMaxRHIFeatureLevel);
+	uint8 NumMSAASamples = FMath::Min(GetNumMSAASamples(Params.NumMSAASamples), 8);
+	if (IsWebGPUShaderPlatform(ShaderPlatform))
+	{
+		// WebGPU only supports 1x or 4x multisampled textures/render targets (never 2x or 8x).
+		NumMSAASamples = (NumMSAASamples > 1) ? 4 : 1;
+	}
 	const int32 NumJitterSamples = Params.bUseMSAAJitterPattern ? GetNumMSAASamples(Params.NumJitterSamples) : FMath::Clamp(Params.NumJitterSamples, 1, 16);
 
 	FRDGTextureDesc WaterBodyRasterTextureDesc = FRDGTextureDesc::Create2D(RasterResolution, PF_A2B10G10R10, FClearValueBinding::Black, TexCreate_RenderTargetable | TexCreate_ShaderResource, 1, NumMSAASamples);
@@ -920,6 +951,18 @@ void FWaterQuadTreeGPU::Traverse(FRDGBuilder& GraphBuilder, const FTraverseParam
 			PassParameters->VS.OcclusionQueryBoxes = OcclusionQueryBoxesSRV;
 			PassParameters->PS.Visibility = OcclusionQueryResultsUAV;
 			PassParameters->PS.RenderTargets.DepthStencil = FDepthStencilBinding(DepthTexture, ERenderTargetLoadAction::ELoad, ERenderTargetLoadAction::ENoAction, FExclusiveDepthStencil::DepthRead_StencilNop);
+			if (FDataDrivenShaderPlatformInfo::GetRequiresRenderTargetDuringRaster(ShaderPlatform) || IsWebGPUShaderPlatform(ShaderPlatform))
+			{
+				const FRDGTextureDesc DummyColorDesc = FRDGTextureDesc::Create2D(
+					DepthTexture->Desc.Extent,
+					PF_R8,
+					FClearValueBinding::Black,
+					TexCreate_RenderTargetable,
+					1,
+					DepthTexture->Desc.NumSamples);
+				FRDGTextureRef DummyColorTarget = GraphBuilder.CreateTexture(DummyColorDesc, TEXT("WaterQuadTree.OcclusionDummyColor"));
+				PassParameters->PS.RenderTargets[0] = FRenderTargetBinding(DummyColorTarget, ERenderTargetLoadAction::ENoAction);
+			}
 
 			const FIntVector4 ViewRect = FIntVector4(ViewInfo->ViewRect.Min.X, ViewInfo->ViewRect.Min.Y, ViewInfo->ViewRect.Max.X, ViewInfo->ViewRect.Max.Y);
 
@@ -975,8 +1018,9 @@ void FWaterQuadTreeGPU::Traverse(FRDGBuilder& GraphBuilder, const FTraverseParam
 
 		// Compute bucket prefix sums
 		{
+			const bool bUseParallelPrefixSum = (GWaterQuadTreeParallelPrefixSum != 0) && !IsWebGPUShaderPlatform(ShaderPlatform);
 			FWaterQuadTreeBucketPrefixSumCS::FPermutationDomain PermutationVector;
-			PermutationVector.Set<FWaterQuadTreeBucketPrefixSumCS::FParallelPrefixSum>(GWaterQuadTreeParallelPrefixSum != 0);
+			PermutationVector.Set<FWaterQuadTreeBucketPrefixSumCS::FParallelPrefixSum>(bUseParallelPrefixSum);
 			TShaderMapRef<FWaterQuadTreeBucketPrefixSumCS> ComputeShader(ShaderMap, PermutationVector);
 
 			FWaterQuadTreeBucketPrefixSumCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FWaterQuadTreeBucketPrefixSumCS::FParameters>();

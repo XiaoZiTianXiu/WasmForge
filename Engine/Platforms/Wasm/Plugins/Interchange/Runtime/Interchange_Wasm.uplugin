@@ -1,0 +1,7 @@
+{
+	"FileVersion": 3,
+	"bIsPluginExtension": true,
+	"SupportedTargetPlatforms": [
+		"Wasm"
+	]
+}

@@ -87,7 +87,16 @@ namespace UnrealBuildTool.Rules
 
 			PrivateDefinitions.Add("CHAOS_INCLUDE_LEVEL_1=1");
 
-			bool bIsUsdSdkEnabled = UnrealUSDWrapper.CheckAndSetupUsdSdk(Target, this);
+			bool bIsUsdSdkEnabled = false;
+			if (Target.Platform != UnrealTargetPlatform.Wasm)
+			{
+				bIsUsdSdkEnabled = UnrealUSDWrapper.CheckAndSetupUsdSdk(Target, this);
+			}
+			else
+			{
+				PublicDefinitions.Add("ENABLE_USD_MEMORY_OVERLOADS=0");
+				PublicDefinitions.Add("USD_MERGED_MODULES=" + (Target.bMergeModules ? "1" : "0"));
+			}
 
 			// Build flavor selection copied from UnrealUSDWrapper, then modified.
 			// Currently only Win64 is supported.

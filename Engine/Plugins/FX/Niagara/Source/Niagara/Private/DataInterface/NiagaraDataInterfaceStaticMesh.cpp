@@ -62,6 +62,7 @@ namespace NDIStaticMeshLocal
 		SHADER_PARAMETER(int,					NumVertices)
 		SHADER_PARAMETER(int,					NumUVs)
 		SHADER_PARAMETER(uint32,				HasColors)
+		SHADER_PARAMETER(uint32,				MeshFormatFlags)	// bit 0: 32-bit index, bit 1: 16-bit SNORM tangents, bit 2: 32-bit float UVs
 		SHADER_PARAMETER_SRV(Buffer<uint>,		IndexBuffer)
 		SHADER_PARAMETER_SRV(Buffer<float>,		PositionBuffer)
 		SHADER_PARAMETER_SRV(Buffer<float4>,	TangentBuffer)
@@ -404,6 +405,7 @@ namespace NDIStaticMeshLocal
 		FIntVector NumTriangles = FIntVector::ZeroValue;
 		int32 NumVertices = 0;
 		int32 NumUVs = 0;
+		uint32 MeshFormatFlags = 0;
 		FShaderResourceViewRHIRef MeshIndexBufferSRV;
 		FShaderResourceViewRHIRef MeshPositionBufferSRV;
 		FShaderResourceViewRHIRef MeshTangentBufferSRV;
@@ -491,6 +493,11 @@ namespace NDIStaticMeshLocal
 				NumVertices = GpuInitializeData.LODResource->VertexBuffers.PositionVertexBuffer.GetNumVertices();
 				NumUVs = MeshUVBufferSRV.IsValid() ? GpuInitializeData.LODResource->VertexBuffers.StaticMeshVertexBuffer.GetNumTexCoords() : 0;
 
+				MeshFormatFlags = 0;
+				MeshFormatFlags |= GpuInitializeData.LODResource->IndexBuffer.Is32Bit() ? 0x01u : 0u;
+				MeshFormatFlags |= GpuInitializeData.LODResource->VertexBuffers.StaticMeshVertexBuffer.GetUseHighPrecisionTangentBasis() ? 0x02u : 0u;
+				MeshFormatFlags |= GpuInitializeData.LODResource->VertexBuffers.StaticMeshVertexBuffer.GetUseFullPrecisionUVs() ? 0x04u : 0u;
+
 				bIsValid = MeshIndexBufferSRV.IsValid() && MeshPositionBufferSRV.IsValid() && MeshTangentBufferSRV.IsValid();
 
 				// Build uniform sampling buffer
@@ -515,6 +522,7 @@ namespace NDIStaticMeshLocal
 				NumTriangles = FIntVector::ZeroValue;
 				NumVertices = 0;
 				NumUVs = 0;
+				MeshFormatFlags = 0;
 
 				bIsValid = false;
 
@@ -3178,6 +3186,7 @@ void UNiagaraDataInterfaceStaticMesh::SetShaderParameters(const FNiagaraDataInte
 		ShaderParameters->NumVertices		= InstanceData.NumVertices;
 		ShaderParameters->NumUVs			= InstanceData.NumUVs;
 		ShaderParameters->HasColors			= bHasColors ? 1 : 0;
+		ShaderParameters->MeshFormatFlags	= InstanceData.MeshFormatFlags;
 		ShaderParameters->IndexBuffer		= InstanceData.MeshIndexBufferSRV;
 		ShaderParameters->PositionBuffer	= InstanceData.MeshPositionBufferSRV;
 		ShaderParameters->TangentBuffer		= InstanceData.MeshTangentBufferSRV;
@@ -3192,6 +3201,7 @@ void UNiagaraDataInterfaceStaticMesh::SetShaderParameters(const FNiagaraDataInte
 		ShaderParameters->NumVertices		= 0;
 		ShaderParameters->NumUVs			= 0;
 		ShaderParameters->HasColors			= 0;
+		ShaderParameters->MeshFormatFlags	= 0;
 		ShaderParameters->IndexBuffer		= FNiagaraRenderer::GetDummyUIntBuffer();
 		ShaderParameters->PositionBuffer	= FNiagaraRenderer::GetDummyFloatBuffer();
 		ShaderParameters->TangentBuffer		= FNiagaraRenderer::GetDummyFloat4Buffer();

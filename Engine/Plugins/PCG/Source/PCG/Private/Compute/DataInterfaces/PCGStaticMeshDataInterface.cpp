@@ -109,6 +109,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FPCGStaticMeshDataInterfaceParameters,)
 	SHADER_PARAMETER(int, NumTriangles)
 	SHADER_PARAMETER(int, NumUVs)
 	SHADER_PARAMETER(uint32, HasColors)
+	SHADER_PARAMETER(uint32, MeshFormatFlags)
 	SHADER_PARAMETER_SRV(Buffer<uint>, IndexBuffer)
 	SHADER_PARAMETER_SRV(Buffer<float>, PositionBuffer)
 	SHADER_PARAMETER_SRV(Buffer<float4>, TangentBuffer)
@@ -237,6 +238,11 @@ void FPCGStaticMeshDataProviderProxy::GatherDispatchData(FDispatchData const& In
 	FShaderResourceViewRHIRef UVBufferSRV = VertexBuffers.StaticMeshVertexBuffer.GetTexCoordsSRV();
 	FShaderResourceViewRHIRef ColorBufferSRV = VertexBuffers.ColorVertexBuffer.GetColorComponentsSRV();
 
+	uint32 MeshFormatFlags = 0;
+	MeshFormatFlags |= LODResources->IndexBuffer.Is32Bit() ? 0x01u : 0u;
+	MeshFormatFlags |= VertexBuffers.StaticMeshVertexBuffer.GetUseHighPrecisionTangentBasis() ? 0x02u : 0u;
+	MeshFormatFlags |= VertexBuffers.StaticMeshVertexBuffer.GetUseFullPrecisionUVs() ? 0x04u : 0u;
+
 	const TStridedView<FParameters> ParameterArray = MakeStridedParameterView<FParameters>(InDispatchData);
 	for (int32 InvocationIndex = 0; InvocationIndex < ParameterArray.Num(); ++InvocationIndex)
 	{
@@ -245,6 +251,7 @@ void FPCGStaticMeshDataProviderProxy::GatherDispatchData(FDispatchData const& In
 		Parameters.NumVertices = PositionBufferSRV.IsValid() ? VertexBuffers.PositionVertexBuffer.GetNumVertices() : 0;
 		Parameters.NumUVs = UVBufferSRV.IsValid() ? VertexBuffers.StaticMeshVertexBuffer.GetNumTexCoords() : 0;
 		Parameters.HasColors = ColorBufferSRV.IsValid();
+		Parameters.MeshFormatFlags = MeshFormatFlags;
 		Parameters.IndexBuffer = IndexBufferSRV;
 		Parameters.PositionBuffer = PositionBufferSRV;
 		Parameters.TangentBuffer = TangentBufferSRV.IsValid() ? TangentBufferSRV : static_cast<FShaderResourceViewRHIRef>(PCGComputeDummies::GetDummyFloat4Buffer());
