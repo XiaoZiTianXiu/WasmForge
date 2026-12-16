@@ -75,6 +75,13 @@ window.ueCompat = (() => {
     if (vendor === 'arm' || /\b(mali|immortalis)/.test(text)) return 'mali';
     if (vendor === 'img-tec' || vendor === 'imagination' || /powervr|imagination/.test(text)) return 'powervr';
     if (vendor === 'samsung' || /xclipse/.test(text)) return 'xclipse';
+    if (/moore|mthreads|\bmtt\b/.test(vendor + ' ' + text)) return 'moore-threads';
+    if (/jingjia|\bjm9|\bjm11/.test(vendor + ' ' + text)) return 'jingjia';
+    if (/glenfly|\barise\b/.test(vendor + ' ' + text)) return 'glenfly';
+    if (/zhaoxin|c-1080/.test(vendor + ' ' + text)) return 'zhaoxin';
+    if (/innosilicon|fenghua/.test(vendor + ' ' + text)) return 'innosilicon';
+    if (/huawei|maleoon/.test(vendor + ' ' + text)) return 'maleoon';
+    if (/loongson/.test(vendor + ' ' + text)) return 'loongson';
     return 'other';
   }
   // Android without a WebGPU adapter: Chrome turns WebGPU on from version 121 on Android 12 or newer for some GPU families only
@@ -158,10 +165,10 @@ window.ueCompat = (() => {
   // not reach a GPU failure on Windows or a Mac whose user agent or hint names that system
   const onLinux = () => browser().os === 'Linux'
     && !(navigator.userAgentData && navigator.userAgentData.platform && navigator.userAgentData.platform !== 'Linux');
-  const linuxAdvice = 'Chrome on Linux keeps WebGPU off. To play here, open chrome://flags, set "Vulkan" (#enable-vulkan) to '
-    + 'Enabled and "Choose ANGLE graphics backend" (#use-angle) to Vulkan, restart the browser and reload this page (on a Steam Deck, '
-    + 'in Desktop Mode). On Linux and the Steam Deck the native Windows build runs better, through Proton (the Steam compatibility '
-    + 'layer)' + (nativeBuild ? ': ' + nativeBuild : '') + '.';
+  const linuxAdvice = 'Chrome/Chromium on Linux (including UOS / Kylin / domestic GPU drivers) often keeps WebGPU off by default. '
+    + 'Open chrome://flags, set "Unsafe WebGPU Support" (#enable-unsafe-webgpu) and "Vulkan" (#enable-vulkan) to Enabled, '
+    + 'set "Choose ANGLE graphics backend" (#use-angle) to Vulkan (or launch with --enable-unsafe-webgpu --enable-features=Vulkan), '
+    + 'restart the browser and reload this page.' + (nativeBuild ? ' Native build: ' + nativeBuild + '.' : '');
 
   // A page that is not cross-origin isolated: the fix is the host's, and the message names one that works on any host. Only
   // Cloudflare Pages-style hosts read _headers; a game portal often has no header control and an option instead (itch.io:

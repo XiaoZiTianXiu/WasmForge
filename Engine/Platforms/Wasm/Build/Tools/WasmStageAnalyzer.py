@@ -279,8 +279,27 @@ def analyze_stage(stage_dir: Path) -> StageReport:
 
 
 def generate_preset_files(profile: str) -> Dict[str, str]:
-    if profile not in ("lossless", "balanced"):
-        raise ValueError(f"Unsupported profile: {profile!r} (expected 'lossless' or 'balanced')")
+    if profile not in ("lossless", "balanced", "domestic-safe"):
+        raise ValueError(f"Unsupported profile: {profile!r} (expected 'lossless', 'balanced', or 'domestic-safe')")
+
+    domestic_extra_engine = ""
+    if profile == "domestic-safe":
+        domestic_extra_engine = """
+; WasmForge Domestic GPU & Zero-Black-Frame Profile:
+; - Keep Mobile Deferred (ES3_1_DEFERRED) enabled as the golden PBR tier for Moore Threads / Jingjia / Glenfly / Zhaoxin / Huawei GPUs.
+; - Keep r.WebGPU.ZeroBlackFrame=1 so loading-cover prewarm stays fast & async while live draws NEVER skip (0 transient black blocks).
+; - Disable SSR temporal history and experimental Nanite to avoid driver-sensitive FP16/R11G11B10 NaN blocks and 8-storage-texture limits.
+bTargetMobileDeferredTier=True
+
+[ConsoleVariables]
+r.WebGPU.ZeroBlackFrame=1
+r.SSR.Quality=0
+
+[WebGPU.SM5]
+r.Lumen.Reflections.Allow=0
+r.SSR.Quality=0
+r.AntiAliasingMethod=2
+"""
 
     wasm_engine = """; WasmForge Lightweighting Preset ({profile})
 ; Place at <Project>/Platforms/Wasm/Config/WasmEngine.ini
@@ -293,7 +312,7 @@ BrotliQualityRelease=11
 bStageOnlyNativeCultureWithoutICU=True
 ; Desktop showcase projects that do not target mobile deferred can set this to False to trim shader libraries
 ; bTargetMobileDeferredTier=False
-
+{domestic_extra_engine}
 [/Script/Engine.RendererSettings]
 ; Keep Nanite disabled on standard web cooks so only compact fallback meshes are staged (opt in explicitly if needed)
 r.Nanite.ProjectEnabled=False
@@ -303,7 +322,7 @@ r.Nanite.ProjectEnabled=False
 FallbackFormat=RADA
 PlatformFormat=RADA
 PlatformStreamingFormat=RADA
-""".format(profile=profile)
+""".format(profile=profile, domestic_extra_engine=domestic_extra_engine)
 
     default_game = """; WasmForge Lossless IoStore Compression Preset ({profile})
 ; Merge into <Project>/Config/DefaultGame.ini
@@ -443,15 +462,18 @@ def _run_self_test() -> int:
         assert "MULTI_TIER_SHADERS" not in opt_codes
         print("PASS: optimized Shipping + Brotli + spatially-chunked stage separates first-paint vs streamed payload")
 
-        # Test preset generation (both profiles)
-        for profile in ("lossless", "balanced"):
+        # Test preset generation (all 3 profiles)
+        for profile in ("lossless", "balanced", "domestic-safe"):
             files = generate_preset_files(profile)
             assert "Platforms/Wasm/Config/WasmEngine.ini" in files
             assert "Platforms/Wasm/Config/WasmDeviceProfiles.ini" in files
             assert "PackageCompressionMethod=Leviathan" in files["Config/WasmForgeLightweight.DefaultGame.snippet.ini"]
-            if profile == "balanced":
+            if profile in ("balanced", "domestic-safe"):
                 assert "TEXTUREGROUP_WorldNormalMap" in files["Platforms/Wasm/Config/WasmDeviceProfiles.ini"]
-        print("PASS: lossless and balanced preset emitters generate valid UE 5.9 Wasm config blocks")
+            if profile == "domestic-safe":
+                assert "r.WebGPU.ZeroBlackFrame=1" in files["Platforms/Wasm/Config/WasmEngine.ini"]
+                assert "r.SSR.Quality=0" in files["Platforms/Wasm/Config/WasmEngine.ini"]
+        print("PASS: lossless, balanced, and domestic-safe preset emitters generate valid UE 5.9 Wasm config blocks")
 
         # Test JSON serialization round-trip
         encoded = json.dumps(asdict(opt_report))
@@ -467,7 +489,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Analyze WasmForge staged build size and emit lightweighting presets.")
     parser.add_argument("stage_dir", nargs="?", help="Path to staged Wasm folder (e.g. Saved/StagedBuilds/Wasm)")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON report")
-    parser.add_argument("--emit-preset", choices=("lossless", "balanced"), help="Emit WasmForge lightweighting config preset")
+    parser.add_argument("--emit-preset", choices=("lossless", "balanced", "domestic-safe"), help="Emit WasmForge lightweighting / domestic-GPU preset")
     parser.add_argument("--out-dir", help="Target project directory to write preset files into (omit to print to stdout)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in deterministic self-tests")
     args = parser.parse_args(argv)

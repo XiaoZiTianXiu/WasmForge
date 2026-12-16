@@ -1045,6 +1045,66 @@ namespace
 		return EGpuVendorId::Unknown;
 	}
 
+	/** WasmForge: Recognizes Chinese domestic GPU vendors by PCI vendor ID or browser adapter strings so
+	 *  conservative driver guards (disabling risky subgroups and enforcing zero-black-frame sync pipelines)
+	 *  engage automatically without blocking rendering. */
+	bool DetectDomesticGPUVendor(uint32 VendorId, const FString& AdapterText, FString& OutLabel)
+	{
+		switch (VendorId)
+		{
+		case 0x1ED5u: OutLabel = TEXT("Moore Threads (MTT)"); return true;
+		case 0x0731u: OutLabel = TEXT("Jingjia Micro (JM)"); return true;
+		case 0x6766u: OutLabel = TEXT("Glenfly (Arise)"); return true;
+		case 0x1D17u: OutLabel = TEXT("Zhaoxin"); return true;
+		case 0x1FDEu: OutLabel = TEXT("Innosilicon (Fenghua)"); return true;
+		case 0x19E5u: OutLabel = TEXT("Huawei (Maleoon)"); return true;
+		case 0x0014u: OutLabel = TEXT("Loongson"); return true;
+		default: break;
+		}
+		const FString Lower = AdapterText.ToLower();
+		if (Lower.Contains(TEXT("moore threads")) || Lower.Contains(TEXT("mthreads")) || Lower.Contains(TEXT("mtt s")) || Lower.Contains(TEXT("mtt x")))
+		{
+			OutLabel = TEXT("Moore Threads (MTT)");
+			return true;
+		}
+		if (Lower.Contains(TEXT("jingjia")) || Lower.Contains(TEXT("jm9")) || Lower.Contains(TEXT("jm11")))
+		{
+			OutLabel = TEXT("Jingjia Micro (JM)");
+			return true;
+		}
+		if (Lower.Contains(TEXT("glenfly")) || Lower.Contains(TEXT("arise")))
+		{
+			OutLabel = TEXT("Glenfly (Arise)");
+			return true;
+		}
+		if (Lower.Contains(TEXT("zhaoxin")) || Lower.Contains(TEXT("c-1080")) || Lower.Contains(TEXT("kx-")))
+		{
+			OutLabel = TEXT("Zhaoxin");
+			return true;
+		}
+		if (Lower.Contains(TEXT("innosilicon")) || Lower.Contains(TEXT("fenghua")))
+		{
+			OutLabel = TEXT("Innosilicon (Fenghua)");
+			return true;
+		}
+		if (Lower.Contains(TEXT("maleoon")) || Lower.Contains(TEXT("huawei")))
+		{
+			OutLabel = TEXT("Huawei (Maleoon)");
+			return true;
+		}
+		if (Lower.Contains(TEXT("loongson")))
+		{
+			OutLabel = TEXT("Loongson");
+			return true;
+		}
+		if (Lower.Contains(TEXT("biren")) || Lower.Contains(TEXT("metax")) || Lower.Contains(TEXT("lisuan")))
+		{
+			OutLabel = TEXT("Domestic GPU");
+			return true;
+		}
+		return false;
+	}
+
 	// navigator.deviceMemory in GB (rounded down to a power of two by the browser); 0 where the browser does not report it
 	double GWebGPUDeviceMemoryGB = 0.0;
 
@@ -1357,6 +1417,26 @@ void FWebGPUDynamicRHI::Init()
 			const FString VendorArchitecture = FString::Printf(TEXT("%s %s"), *Vendor, *Architecture).TrimStartAndEnd();
 			GWebGPU.AdapterName = !Device.IsEmpty() ? Device : (!Description.IsEmpty() ? Description : (!VendorArchitecture.IsEmpty() ? VendorArchitecture : FString(TEXT("Unknown"))));
 			GWebGPU.VendorId = Info.vendorID != 0 ? Info.vendorID : uint32(VendorIdFromString(Vendor));
+			{
+				const FString CombinedAdapterText = FString::Printf(TEXT("%s %s %s %s"), *Vendor, *Architecture, *Device, *Description);
+				FString DomesticLabel;
+				const bool bDetectedDomestic = DetectDomesticGPUVendor(GWebGPU.VendorId, CombinedAdapterText, DomesticLabel);
+				const bool bForceDomestic = FParse::Param(FCommandLine::Get(), TEXT("WebGPUDomesticSafeMode"));
+				const bool bDisableDomestic = FParse::Param(FCommandLine::Get(), TEXT("NoWebGPUDomesticSafeMode"));
+				GWebGPU.bDomesticSafeMode = bForceDomestic || (bDetectedDomestic && !bDisableDomestic);
+				GWebGPU.bZeroBlackFrame = GWebGPU.bDomesticSafeMode
+					|| FParse::Param(FCommandLine::Get(), TEXT("WebGPUZeroBlackFrame"))
+					|| FParse::Param(FCommandLine::Get(), TEXT("WebGPUSyncPipelines"));
+				if (GWebGPU.bDomesticSafeMode)
+				{
+					UE_LOGF(LogWebGPU, Display, "WebGPU: domestic GPU safe mode active (adapter \"%ls\", vendor \"%ls\", profile \"%ls\"): subgroups disabled unless -WebGPUForceSubgroups, zero-black-frame sync pipelines enabled",
+						*GWebGPU.AdapterName, *Vendor, DomesticLabel.IsEmpty() ? TEXT("Forced") : *DomesticLabel);
+				}
+				else if (GWebGPU.bZeroBlackFrame)
+				{
+					UE_LOGF(LogWebGPU, Display, "WebGPU: zero-black-frame mode active (live render pipelines will compile synchronously without skipping draws)");
+				}
+			}
 			if (GWebGPU.VendorId == uint32(EGpuVendorId::Unknown))
 			{
 				static bool bLoggedUnknownVendor = false;
@@ -1483,7 +1563,14 @@ void FWebGPUDynamicRHI::Init()
 				wgpuSupportedFeaturesFreeMembers(Supported);
 				FPlatformMisc::LocalPrint(*FString::Printf(TEXT("WEBGPU adapter features (%d):%s\n"), int32(Supported.featureCount), *List));
 				UE_LOGF(LogWebGPU, Display, "-WebGPUSM5: adapter features%ls; subgroup sizes %u-%u", *List, GWebGPU.SubgroupMinSize, GWebGPU.SubgroupMaxSize);
-				GWebGPU.bSubgroups = Want(WGPUFeatureName_Subgroups);
+				const bool bDisableSubgroups = FParse::Param(FCommandLine::Get(), TEXT("WebGPUNoSubgroups"))
+					|| (GWebGPU.bDomesticSafeMode && !FParse::Param(FCommandLine::Get(), TEXT("WebGPUForceSubgroups")));
+				GWebGPU.bSubgroups = !bDisableSubgroups && Want(WGPUFeatureName_Subgroups);
+				if (bDisableSubgroups)
+				{
+					UE_LOGF(LogWebGPU, Display, "-WebGPUSM5: subgroups disabled (%ls); using conservative non-wave shader permutations",
+						GWebGPU.bDomesticSafeMode ? TEXT("domestic GPU safe mode") : TEXT("-WebGPUNoSubgroups"));
+				}
 				GWebGPU.bClipDistances = Want(WGPUFeatureName_ClipDistances);
 				// read_write storage textures in the formats the deferred renderer's compute passes write (rgba16float, r32uint...)
 				GWebGPU.bTier2Formats = Want(WGPUFeatureName_TextureFormatsTier2);

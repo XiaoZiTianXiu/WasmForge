@@ -261,6 +261,14 @@ namespace
 		TEXT(" cut the cold load's worst frame from 4.7-5.3 s to 1.2-1.3 s"),
 		ECVF_Default);
 
+	/** WasmForge: Zero-black-frame policy. Unlike disabling r.WebGPU.AsyncPipelines globally, this keeps loading-cover
+	 *  prewarm asynchronous (fast cold start) while guaranteeing live frame draws never skip for an in-flight compile,
+	 *  eliminating transient black silhouettes / black mosaic blocks on first view. */
+	TAutoConsoleVariable<int32> CVarZeroBlackFrame(
+		TEXT("r.WebGPU.ZeroBlackFrame"), 0,
+		TEXT("1: keep prewarm async during the loading cover, but never skip live draws while a render pipeline compiles (eliminates transient black blocks). Automatically active under -WebGPUZeroBlackFrame or -WebGPUDomesticSafeMode."),
+		ECVF_Default);
+
 	/** Compute pipelines a prewarm is still compiling (read only; the loading cover counts them). A dispatch that
 	 *  comes first makes its pipeline synchronously */
 	int32 GPendingComputePipelines = 0;
@@ -1379,7 +1387,8 @@ namespace UE::WebGPU
 		// A frame that is kept (an automation screenshot, a sky or reflection capture, a scene capture rendered once) must not
 		// lose a draw to a pipeline still compiling: such draws make their pipeline synchronously, replacing a pending
 		// asynchronous one (whose late result the callback releases)
-		const bool bMustDraw = (GPassMustDraw || GKeptWorkDepth > 0 || GIsAutomationTesting) && !GInRenderPrewarm;
+		const bool bZeroBlackLiveDraw = !GInRenderPrewarm && (GWebGPU.bZeroBlackFrame || CVarZeroBlackFrame.GetValueOnAnyThread() != 0);
+		const bool bMustDraw = (GPassMustDraw || GKeptWorkDepth > 0 || GIsAutomationTesting || bZeroBlackLiveDraw) && !GInRenderPrewarm;
 		// -WebGPUPipelineRecord's "sync": on a player's machine with the defaults this use could not wait for the pipeline (it
 		// writes depth or stencil, r.WebGPU.SyncDepthWrites 1, or a kept frame needs it: a sky or reflection capture, a scene
 		// capture, Lumen's surface cache); not automation, a timed pass, -WebGPUSyncPipelines or this machine's cvars. Only

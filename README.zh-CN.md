@@ -28,7 +28,7 @@ Epic Games 在 `UE 5.9.0-release` 中正式引入了官方 `Engine/Platforms/Was
 | **浏览器原生 `<video>` 视频材质** | 仅支持商业 Bink Media | Clean-Room **`WasmBrowserMedia`** 插件：原生硬件解码 MP4 / WebM / HLS / DASH 直出 `UMediaPlayer` 与 `UMediaTexture` |
 | **UE5 插件大生态兼容** | 核心插件 + GeoReferencing / CommonUI / Bink | 扩展 **`Water`** GPU QuadTree、**`PCG`** StaticMesh DI、**`Niagara`** StaticMesh 与 2D/3D 流体网格、**`ChaosFlesh`**、**`Interchange`** 运行时导入、**`GLTFExporter`**、**`MikkTSpace`**、**`ACLPlugin`**、**`RigLogic`** |
 | **World Partition 空间分块与轻量化** | 需手工维护 `DefaultPakFileRules.ini` | **`WasmSpatialChunks.py`**（2D Morton 空间分块）+ **`WasmStageAnalyzer.py`**（构建包体分析与无损/近无损轻量化预设生成） |
-| **Windows 构建与大内存增强** | 标准 UBT / 4 GiB 默认上限 | Windows 中文/非 ASCII 路径 UTF-8 构建脚本（`chcp 65001`）、可选原生 **Wasm EH**（`-WasmExceptions`）、低内存去 DWARF 链接（`-WasmStripLinkDebugInfo`）、原生 Memory64 最高 **16 GiB** 校验 |
+| **Windows 构建、零黑块与国产显卡** | 标准 UBT / 4 GiB 默认上限 / 仅识别海外主流卡 | UTF-8 构建（`chcp 65001`）、`-WasmExceptions` 线程异常保护、`-WasmStripLinkDebugInfo`、**16 GiB** Memory64、**`r.WebGPU.ZeroBlackFrame=1` 零黑块渲染**，以及摩尔线程/景嘉微/格兰菲/兆芯/华为等**国产显卡自动安全模式** |
 
 ---
 
@@ -107,6 +107,7 @@ flowchart LR
 - [多人联机网关 (`WasmNetGateway`)](Engine/Platforms/Wasm/Docs/MultiplayerGateway.md)
 - [实验性 WebGPU Nanite 指南](Engine/Platforms/Wasm/Docs/ExperimentalNanite.md)
 - [网页包体无损/近无损轻量化指南](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
+- [零黑块与国产显卡适配指南](Engine/Platforms/Wasm/Docs/DomesticGPUCompatibility.md)
 - [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 
 ---

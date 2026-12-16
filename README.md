@@ -28,7 +28,7 @@ Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` pla
 | **Browser Native `<video>` Media** | Commercial Bink Media only | Clean-room **`WasmBrowserMedia`** plugin (MP4, WebM, HLS, DASH into `UMediaPlayer` / `UMediaTexture`) |
 | **UE5 Plugin Ecosystem Parity** | Core + GeoReferencing / CommonUI / Bink | **`Water`** GPU QuadTree, **`PCG`** StaticMesh DI, **`Niagara`** StaticMesh & Fluid Grid2D/3D, **`ChaosFlesh`**, **`Interchange`** runtime import, **`GLTFExporter`**, **`MikkTSpace`**, **`ACLPlugin`**, **`RigLogic`** |
 | **World Partition Spatial Chunking** | Manual `DefaultPakFileRules.ini` | Deterministic 2D Morton Z-order chunk planner (**`WasmSpatialChunks.py`**) + near-lossless stage size analyzer & preset emitter (**`WasmStageAnalyzer.py`**) |
-| **Windows Build & Memory Tooling** | Standard UBT / 4 GiB default | Windows UTF-8 (`chcp 65001`) build steps, opt-in native **Wasm EH** (`-WasmExceptions`), low-memory **`-WasmStripLinkDebugInfo`**, and validated native Memory64 up to **16 GiB** |
+| **Windows Build & Memory Tooling** | Standard UBT / 4 GiB default | Windows UTF-8 (`chcp 65001`) build steps, opt-in native **Wasm EH** (`-WasmExceptions` + thread guards), low-memory **`-WasmStripLinkDebugInfo`**, validated Memory64 up to **16 GiB**, **`r.WebGPU.ZeroBlackFrame=1`**, and automatic **Domestic GPU Safe Mode** |
 
 ---
 
@@ -108,6 +108,7 @@ flowchart LR
 - [Multiplayer WebTransport + WebSocket Gateway (`WasmNetGateway`)](Engine/Platforms/Wasm/Docs/MultiplayerGateway.md)
 - [Experimental WebGPU Nanite (Opt-In)](Engine/Platforms/Wasm/Docs/ExperimentalNanite.md)
 - [Web Package Lightweighting Guide](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
+- [Zero-Black-Frame & Domestic GPU Compatibility](Engine/Platforms/Wasm/Docs/DomesticGPUCompatibility.md)
 - [Contributing Guide](CONTRIBUTING.md) & [Security Policy](SECURITY.md)
 
 ---
