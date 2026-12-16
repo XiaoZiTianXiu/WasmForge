@@ -32,6 +32,8 @@ public:
 	}
 
 	SIZE_T GetAllocatedSize() const { return (BoneMapData != nullptr) ? BoneMapData->GetResourceSize() : 0; }
+	uint32 GetNumVertices() const { return NumVertices; }
+	bool HasCPUData() const { return Data != nullptr && BoneMapData != nullptr; }
 
 protected:
 	void CleanUp();

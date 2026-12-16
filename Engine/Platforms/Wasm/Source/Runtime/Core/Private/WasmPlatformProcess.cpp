@@ -5,6 +5,7 @@
 // directory is /<Project>/Binaries/Wasm/ and RootDir resolves to "/". Saved data lives in /<Project>/Saved (OPFS).
 
 #include "WasmPlatformProcess.h"
+#include "WasmExceptionGuard.h"
 #include "Async/Fundamental/Oversubscription.h"
 #include "Containers/StringConv.h"
 #include "CoreGlobals.h"
@@ -16,6 +17,9 @@
 #include <emscripten/emscripten.h>
 #include <emscripten/threading.h>
 #include <stdio.h>
+#if !PLATFORM_EXCEPTIONS_DISABLED && defined(__cpp_exceptions)
+	#include <exception>
+#endif
 
 #ifndef UE_WASM_PROJECT_NAME
 	#define UE_WASM_PROJECT_NAME UnrealGame
@@ -443,4 +447,31 @@ FEvent* FWasmPlatformProcess::CreateSynchEvent(bool bIsManualReset)
 		Event = nullptr;
 	}
 	return Event;
+}
+
+bool WasmForgeInvokeGuarded(const TCHAR* Context, void (*Callback)(void*), void* UserData)
+{
+	const TCHAR* SafeContext = Context ? Context : TEXT("Unknown");
+#if !PLATFORM_EXCEPTIONS_DISABLED && defined(__cpp_exceptions)
+	try
+	{
+		Callback(UserData);
+		return true;
+	}
+	catch (const std::exception& Ex)
+	{
+		const char* What = Ex.what() ? Ex.what() : "(empty)";
+		UE_LOG(LogCore, Error, TEXT("[WasmExceptionGuard] Caught std::exception in %s: %s"), SafeContext, UTF8_TO_TCHAR(What));
+		return false;
+	}
+	catch (...)
+	{
+		UE_LOG(LogCore, Error, TEXT("[WasmExceptionGuard] Caught unknown C++ exception in %s"), SafeContext);
+		return false;
+	}
+#else
+	(void)SafeContext;
+	Callback(UserData);
+	return true;
+#endif
 }

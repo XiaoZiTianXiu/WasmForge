@@ -13,5 +13,9 @@ public class Core_Wasm : Core
 		PublicDefinitions.Add("PLATFORM_SUPPORTS_LLM=0");
 		// The memory Init line names the link's allocator (the Malloc target rule); private, so an allocator A/B rebuilds Core only
 		PrivateDefinitions.Add("WASM_MALLOC_NAME=\"" + Target.WasmPlatform.Malloc + "\"");
+		if (Target.WasmPlatform.bUseWasmExceptions)
+		{
+			bEnableExceptions = true;
+		}
 	}
 }

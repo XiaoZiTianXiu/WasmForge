@@ -30,10 +30,24 @@ addToLibrary({
           var frames = found < 0 ? -1 : found + skip;
           stack = frames > 4096 ? stack.slice(0, 4096) + stack.slice(frames, frames + 28672) : stack.slice(0, 32768);
         }
-        // trap: a WebAssembly.RuntimeError (a wasm trap, or Emscripten's abort), which the page stops on; any other exception
-        // (a callback's JavaScript error) is not
+        // trap: a WebAssembly.RuntimeError (a wasm trap, or Emscripten's abort), or an uncaught WebAssembly.Exception
+        // when -WasmExceptions is enabled; decode C++ exception type/what() when getExceptionMessage is exported.
         var trap = !!(error && typeof WebAssembly == 'object' && WebAssembly.RuntimeError && error instanceof WebAssembly.RuntimeError);
-        err('UE_CRASH_STACK ' + JSON.stringify({ message: String(event.message || error || '').slice(0, 16384), stack: stack, trap: trap }));
+        var message = String(event.message || error || '');
+        if (error && typeof WebAssembly == 'object' && typeof WebAssembly.Exception == 'function' && error instanceof WebAssembly.Exception) {
+          trap = true;
+          if (typeof Module == 'object' && typeof Module.getExceptionMessage == 'function') {
+            try {
+              var decoded = Module.getExceptionMessage(error);
+              if (Array.isArray(decoded)) {
+                message = 'Uncaught C++ exception [' + String(decoded[0] || 'unknown') + ']: ' + String(decoded[1] || '');
+              }
+            } catch (decodeErr) {
+              // keep default message if decoding fails
+            }
+          }
+        }
+        err('UE_CRASH_STACK ' + JSON.stringify({ message: message.slice(0, 16384), stack: stack, trap: trap }));
       } catch (e) {
         // the report goes without this stack
       }

@@ -3584,6 +3584,7 @@ int32 UMaterialExpressionRuntimeVirtualTextureSample::Compile(class FMaterialCom
 
 	int32 TextureCodeIndex[RuntimeVirtualTexture::MaxTextureLayers] = { INDEX_NONE };
 	int32 TextureReferenceIndex[RuntimeVirtualTexture::MaxTextureLayers] = { INDEX_NONE };
+	bool bAnyVirtualTextureLayerUnavailable = false;
 	for (int32 TexureLayerIndex = 0; TexureLayerIndex < TextureLayerCount; TexureLayerIndex++)
 	{
 		const int32 PageTableLayerIndex = bSinglePhysicalSpace ? 0 : TexureLayerIndex;
@@ -3596,6 +3597,34 @@ int32 UMaterialExpressionRuntimeVirtualTextureSample::Compile(class FMaterialCom
 		{
 			TextureCodeIndex[TexureLayerIndex] = Compiler->VirtualTexture(VirtualTexture, TexureLayerIndex, PageTableLayerIndex, TextureReferenceIndex[TexureLayerIndex], SAMPLERTYPE_VirtualMasks);
 		}
+
+		if (TextureCodeIndex[TexureLayerIndex] == INDEX_NONE || TextureReferenceIndex[TexureLayerIndex] == INDEX_NONE)
+		{
+			bAnyVirtualTextureLayerUnavailable = true;
+		}
+	}
+
+	// When virtual texturing is disabled on the target shader platform (e.g. WebGPU tiers without VT),
+	// VirtualTexture()/VirtualTextureParameter() returns INDEX_NONE. Emit the neutral fallback constant
+	// for this output pin instead of propagating INDEX_NONE into uniform/sample compilation errors.
+	if (bAnyVirtualTextureLayerUnavailable)
+	{
+		FRuntimeVirtualTextureUnpackProperties FallbackProperties;
+		if (GetRVTUnpackProperties(OutputIndex, /*bIsVirtualTextureValid=*/false, FallbackProperties) && !FallbackProperties.ConstantVector.IsEmpty())
+		{
+			switch (FallbackProperties.ConstantVector.Num())
+			{
+			case 1:
+				return Compiler->Constant(FallbackProperties.ConstantVector[0]);
+			case 3:
+				return Compiler->Constant3(FallbackProperties.ConstantVector[0], FallbackProperties.ConstantVector[1], FallbackProperties.ConstantVector[2]);
+			case 4:
+				return Compiler->Constant4(FallbackProperties.ConstantVector[0], FallbackProperties.ConstantVector[1], FallbackProperties.ConstantVector[2], FallbackProperties.ConstantVector[3]);
+			default:
+				break;
+			}
+		}
+		return Compiler->Constant(0.0f);
 	}
 
 	// Compile the runtime virtual texture uniforms

@@ -3,6 +3,7 @@
 
 #include "GeometryCollection/GeometryCollectionRenderData.h"
 
+#include "DataDrivenShaderPlatformInfo.h"
 #include "GeometryCollection/GeometryCollection.h"
 #include "GeometryCollection/GeometryCollectionAlgo.h"
 #include "GeometryCollection/GeometryCollectionObject.h"
@@ -113,8 +114,10 @@ void FGeometryCollectionMeshResources::ReleaseResources()
 void FGeometryCollectionMeshResources::Serialize(FArchive& Ar)
 {
 	// If platform doesn't have manual vertex fetch then we will need position and 
-	// bone map CPU access so that we can skin positions on CPU.
-	const bool bCPUAccessForBoneTransform = Ar.IsLoading() && GMaxRHIFeatureLevel <= ERHIFeatureLevel::ES3_1;
+	// bone map CPU access so that we can skin positions on CPU (including WebGPU SM5,
+	// where GMaxRHIFeatureLevel is SM5 but bSupportsManualVertexFetch is false).
+	const bool bCPUAccessForBoneTransform = Ar.IsLoading()
+		&& (GMaxRHIFeatureLevel <= ERHIFeatureLevel::ES3_1 || !RHISupportsManualVertexFetch(GMaxRHIShaderPlatform));
 	// Otherwise we don't need CPU access.
 	const bool bNeedsCPUAccess = false;
 

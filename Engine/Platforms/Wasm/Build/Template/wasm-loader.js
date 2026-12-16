@@ -941,19 +941,42 @@ async function deleteDataCache() {
       siteStarted(/firefox/i.test(navigator.userAgent) ? 12 : 4);
     },
   };
+  function decodeWasmException(errObj) {
+    if (!errObj || typeof WebAssembly !== 'object' || typeof WebAssembly.Exception !== 'function' || !(errObj instanceof WebAssembly.Exception)) {
+      return '';
+    }
+    try {
+      const mod = window.Module;
+      if (mod && typeof mod.getExceptionMessage === 'function') {
+        const decoded = mod.getExceptionMessage(errObj);
+        if (Array.isArray(decoded)) {
+          return 'Uncaught C++ exception [' + String(decoded[0] || 'unknown') + ']: ' + String(decoded[1] || '');
+        }
+      }
+    } catch (e) { /* fall through */ }
+    return 'Uncaught WebAssembly.Exception';
+  }
   window.addEventListener('error', (event) => {
-    if (!event.message || !/Aborted|RuntimeError/.test(event.message)) return;
-    crashNote('error', event.error && event.error.stack ? event.error.stack : event.message);
-    fail(event.message);
+    const decodedCpp = decodeWasmException(event.error);
+    const msg = decodedCpp || event.message;
+    if (!msg || (!decodedCpp && !/Aborted|RuntimeError|WebAssembly\.Exception/.test(msg))) return;
+    crashNote('error', event.error && event.error.stack ? msg + '\n' + event.error.stack : msg);
+    fail(msg);
   });
-  // a trap in a promise callback on this thread (a WebGPU callback, the module's start): the game's own, an abort or a
-  // WebAssembly.RuntimeError (a trap, or Emscripten's abort; a JavaScript error is not the game's crash). Only with error reports
-  // on (crashUrl), as a pthread's stop above
+  // a trap in a promise callback on this thread (a WebGPU callback, the module's start): the game's own, an abort,
+  // WebAssembly.RuntimeError, or an uncaught WebAssembly.Exception (when -WasmExceptions is enabled).
   window.addEventListener('unhandledrejection', (event) => {
     const reason = event.reason;
+    if (!reason || !crashUrl()) return;
+    const decodedCpp = decodeWasmException(reason);
+    if (decodedCpp) {
+      crashNote('error', reason.stack ? decodedCpp + '\n' + reason.stack : decodedCpp);
+      fail(decodedCpp);
+      return;
+    }
     // (WebAssembly.RuntimeError, else by its name where the constructor is not there)
     const runtimeError = typeof WebAssembly === 'object' && typeof WebAssembly.RuntimeError === 'function' ? WebAssembly.RuntimeError : null;
-    if (!reason || !crashUrl() || !(runtimeError ? reason instanceof runtimeError : reason.name === 'RuntimeError')) return;
+    if (!(runtimeError ? reason instanceof runtimeError : reason.name === 'RuntimeError')) return;
     if (!(/Aborted\(/.test(String(reason)) || /wasm-function\[/.test(String(reason.stack || '')))) return;
     crashNote('error', reason.stack ? String(reason) + '\n' + reason.stack : String(reason));
     fail(String(reason));

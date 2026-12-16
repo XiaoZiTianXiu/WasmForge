@@ -27,6 +27,10 @@
 #include "Mac/CocoaThread.h"
 #endif
 
+#if PLATFORM_WASM
+#include "WasmExceptionGuard.h"
+#endif
+
 #include <atomic>
 
 #ifndef IS_RUNNING_GAMETHREAD_ON_EXTERNAL_THREAD
@@ -1525,7 +1529,11 @@ FQueuedThread::Run()
 		while (LocalQueuedWork)
 		{
 			// Tell the object to do the work
+#if PLATFORM_WASM
+			WasmForgeRunGuarded(TEXT("FQueuedThread::DoThreadedWork"), [&]() { LocalQueuedWork->DoThreadedWork(); });
+#else
 			LocalQueuedWork->DoThreadedWork();
+#endif
 			// Let the object cleanup before we remove our ref to it
 			LocalQueuedWork = OwningThreadPool->ReturnToPoolOrGetNextJob(this);
 		}

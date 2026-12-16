@@ -23,6 +23,9 @@
 #if PLATFORM_WINDOWS
 	#include "Windows/WindowsHWrapper.h"
 #endif
+#if PLATFORM_WASM
+	#include "WasmExceptionGuard.h"
+#endif
 
 IMPLEMENT_MODULE(FDefaultModuleImpl, Launch);
 
@@ -207,7 +210,11 @@ AUTORTFM_DISABLE int32 GuardedMain( const TCHAR* CmdLine )
 	{
 		while( !IsEngineExitRequested() )
 		{
+#if PLATFORM_WASM
+			WasmForgeRunGuarded(TEXT("Launch::EngineTick"), []() { EngineTick(); });
+#else
 			EngineTick();
+#endif
 		}
 	}
 

@@ -15,6 +15,9 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Fork.h"
 #include "CoreGlobals.h"
+#if PLATFORM_WASM
+#include "WasmExceptionGuard.h"
+#endif
 
 extern CORE_API bool GTaskGraphUseDynamicPrioritization;
 extern CORE_API float GTaskGraphOversubscriptionRatio;
@@ -417,7 +420,11 @@ namespace LowLevelTasks
 
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE(ExecuteForegroundTask);
+#if PLATFORM_WASM
+				WasmForgeRunGuarded(TEXT("LowLevelTasks::ExecuteForegroundTask"), [&]() { OutTask = InTask->ExecuteTask(); });
+#else
 				OutTask = InTask->ExecuteTask();
+#endif
 			}
 
 			if (bRaisePriorityForGTBoost)
@@ -446,7 +453,11 @@ namespace LowLevelTasks
 
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE(ExecuteBackgroundTask);
+#if PLATFORM_WASM
+				WasmForgeRunGuarded(TEXT("LowLevelTasks::ExecuteBackgroundTask"), [&]() { OutTask = InTask->ExecuteTask(); });
+#else
 				OutTask = InTask->ExecuteTask();
+#endif
 			}
 
 			if (!bSkipPriorityChange)

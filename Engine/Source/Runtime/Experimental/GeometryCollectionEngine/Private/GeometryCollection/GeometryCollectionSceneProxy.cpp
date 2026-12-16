@@ -392,6 +392,25 @@ void FGeometryCollectionSceneProxyBase::UpdateSkinnedPositions(FRHICommandListBa
 	FPositionVertexBuffer const& SourcePositionVertexBuffer = MeshResource.PositionVertexBuffer;
 	FBoneMapVertexBuffer const& SourceBoneMapVertexBuffer = MeshResource.BoneMapVertexBuffer;
 
+	const uint32 TransformCount = static_cast<uint32>(Transforms.Num());
+	const bool bHasValidSourceBuffers =
+		VertexCount > 0
+		&& TransformCount > 0
+		&& SourcePositionVertexBuffer.GetVertexData() != nullptr
+		&& SourcePositionVertexBuffer.GetNumVertices() >= static_cast<uint32>(VertexCount)
+		&& SourceBoneMapVertexBuffer.HasCPUData()
+		&& SourceBoneMapVertexBuffer.GetNumVertices() >= static_cast<uint32>(VertexCount);
+
+	if (!bHasValidSourceBuffers)
+	{
+		if (VertexCount > 0 && VertexStride > 0)
+		{
+			FMemory::Memzero(VertexBufferData, static_cast<SIZE_T>(VertexCount) * static_cast<SIZE_T>(VertexStride));
+		}
+		RHICmdList.UnlockBuffer(SkinnedPositionVertexBuffer.VertexBufferRHI);
+		return;
+	}
+
 	bool bParallelGeometryCollection = true;
 	int32 ParallelGeometryCollectionBatchSize = CVarParallelGeometryCollectionBatchSize.GetValueOnRenderThread();
 
@@ -441,7 +460,11 @@ void FGeometryCollectionSceneProxyBase::UpdateSkinnedPositions(FRHICommandListBa
 				{
 					for (uint32 i = IndexOffset; i < IndexOffset + ThisBatchSize; i++)
 					{
-						FVector3f Transformed = BoneTransformsPtr[SourceBoneMapVertexBuffer.BoneIndex(i)].TransformPosition(SourcePositionVertexBuffer.VertexPosition(i));
+						const uint32 BoneIdx = SourceBoneMapVertexBuffer.BoneIndex(i);
+						const FVector3f& SourcePos = SourcePositionVertexBuffer.VertexPosition(i);
+						const FVector3f Transformed = (BoneIdx < TransformCount)
+							? FVector3f(BoneTransformsPtr[BoneIdx].TransformPosition(SourcePos))
+							: SourcePos;
 						FMemory::Memcpy((uint8*)VertexBufferData + (i * VertexStride), &Transformed, sizeof(FVector3f));
 					}
 				}

@@ -990,7 +990,9 @@ namespace UnrealBuildTool
 				$"-sMALLOC={Rules.Malloc}",
 				"-sWASMFS=1",
 				"-sFORCE_FILESYSTEM=1",
-				"-sEXPORTED_RUNTIME_METHODS=['callMain','FS','UTF8ToString','stringToUTF8']",
+				Rules.bUseWasmExceptions
+					? "-sEXPORTED_RUNTIME_METHODS=['callMain','FS','UTF8ToString','stringToUTF8','getExceptionMessage']"
+					: "-sEXPORTED_RUNTIME_METHODS=['callMain','FS','UTF8ToString','stringToUTF8']",
 				// 1: the WebGPU executor runs on the main thread and logs through UE's output devices, whose locks it may find held by
 				// another thread; with 0 Emscripten aborted those short waits
 				"-sALLOW_BLOCKING_ON_MAIN_THREAD=1",

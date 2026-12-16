@@ -12,6 +12,7 @@
 #include "SceneUniformBuffer.h"
 #include "RHIGlobals.h"
 #include "RHIStaticStates.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "RenderCaptureInterface.h"
 
 static TAutoConsoleVariable<int32> CVarSplineMeshSceneTextures(
@@ -415,10 +416,16 @@ void FSplineMeshSceneUpdater::PostGPUSceneUpdate(FRDGBuilder& GraphBuilder)
 			),
 			TEXT("SplineMesh.SplinePosTexture")
 		);
+		// WebGPU's RGBA16Snorm does not support storage UAV writes; fall back to core UAV-capable PF_FloatRGBA
+		// whenever PF_R16G16B16A16_SNORM lacks TypedUAVStore or when running on WebGPU.
+		const EPixelFormat RotTextureFormat = (!IsWebGPUShaderPlatform(GMaxRHIShaderPlatform)
+			&& UE::PixelFormat::HasCapabilities(PF_R16G16B16A16_SNORM, EPixelFormatCapabilities::TypedUAVStore))
+			? PF_R16G16B16A16_SNORM
+			: PF_FloatRGBA;
 		RotTexture = GraphBuilder.CreateTexture(
 			FRDGTextureDesc::Create2D(
 				FIntPoint(NeededSize, NeededSize),
-				PF_R16G16B16A16_SNORM, // Optimal format for normalized quaternions
+				RotTextureFormat, // Optimal format for normalized quaternions when UAV-capable
 				EClearBinding::ENoneBound,
 				TexCreate_UAV | TexCreate_ShaderResource
 			),

@@ -15,5 +15,9 @@ public class Launch_Wasm : Launch
 			// The page bridge (Engine/Platforms/Wasm/Source/Runtime/WasmPage)
 			PrivateDependencyModuleNames.Add("WasmPage");
 		}
+		if (Target.WasmPlatform.bUseWasmExceptions)
+		{
+			bEnableExceptions = true;
+		}
 	}
 }
