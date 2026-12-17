@@ -447,28 +447,48 @@ bool FWebGPUExecutor::PumpEvents()
 	return false;
 }
 
+#if PLATFORM_WASM
+extern CORE_API void WasmSetPageHidden(bool bHidden);
+
+extern "C" EMSCRIPTEN_KEEPALIVE void WebGPUExecutorOnPageHiddenChanged(int Hidden)
+{
+	GWebGPUExecutor.SetPageHidden(Hidden != 0);
+}
+#endif
+
 void FWebGPUExecutor::Start()
 {
 	WorkEvent = FPlatformProcess::GetSynchEventFromPool(false);
 #if PLATFORM_WASM
 	// The browser main thread is the executor: work reaches it through Emscripten's proxying queue
 	ExecutorThreadId = 0;
-	// The page's visibility, followed on the main thread (registered there, so the callback runs there): a page hidden from
-	// load is hidden already
+	// The page's visibility and lifecycle state (hidden, frozen, pagehide), followed on the main thread
+	// so hidden/frozen tabs switch from rAF pacing to timer fallback and suspend render-fence hang checks.
 	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 		[](void*)
 		{
-			emscripten_set_visibilitychange_callback(nullptr, false,
-				[](int, const EmscriptenVisibilityChangeEvent* Event, void*) -> bool
-				{
-					GWebGPUExecutor.SetPageHidden(Event->hidden);
-					return false;
-				});
-			EmscriptenVisibilityChangeEvent Status;
-			if (emscripten_get_visibility_status(&Status) == EMSCRIPTEN_RESULT_SUCCESS)
-			{
-				GWebGPUExecutor.SetPageHidden(Status.hidden);
-			}
+			EM_ASM({
+				try {
+					if (typeof document === "undefined") return;
+					var bFrozen = false;
+					var bPageHide = false;
+					var Publish = function() {
+						var bHidden = (document.hidden || bFrozen || bPageHide) ? 1 : 0;
+						_WebGPUExecutorOnPageHiddenChanged(bHidden);
+					};
+					Publish();
+					if (!globalThis["ueWebGPUVisibilityListenersInstalled"]) {
+						globalThis["ueWebGPUVisibilityListenersInstalled"] = true;
+						document.addEventListener("visibilitychange", Publish);
+						document.addEventListener("freeze", function() { bFrozen = true; Publish(); });
+						document.addEventListener("resume", function() { bFrozen = false; Publish(); });
+						if (typeof window !== "undefined") {
+							window.addEventListener("pagehide", function() { bPageHide = true; Publish(); });
+							window.addEventListener("pageshow", function() { bPageHide = false; Publish(); });
+						}
+					}
+				} catch (Failure) {}
+			});
 		}, nullptr);
 #else
 	Runnable = new FWebGPUExecutorRunnable();
@@ -908,9 +928,11 @@ void FWebGPUExecutor::SetPageHidden(bool bHidden)
 	static uint32 ResumeSerial = 0;
 	if (bHidden == bPageHidden)
 	{
+		WasmSetPageHidden(bHidden);
 		return;
 	}
 	bPageHidden = bHidden;
+	WasmSetPageHidden(bHidden);
 	++ResumeSerial;
 	if (bHidden)
 	{

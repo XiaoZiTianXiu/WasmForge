@@ -14,6 +14,10 @@
 #include "RenderThreadTimeoutControl.h"
 #include "RHIUtilities.h"
 
+#if PLATFORM_WASM
+extern CORE_API bool WasmIsPageHidden();
+#endif
+
 bool GRenderCommandFenceBundling = true;
 FAutoConsoleVariableRef CVarRenderCommandFenceBundling(
 	TEXT("r.RenderCommandFenceBundling"),
@@ -176,6 +180,10 @@ static void GameThreadWaitForTask(const UE::Tasks::FTask& Task, bool bEmptyGameT
 				UE::Tasks::ETaskFlags::None
 			);
 
+#if PLATFORM_WASM
+			uint32 WasmWaitIterations = 0;
+			double WasmLastWarnTime = StartTime;
+#endif
 			do
 			{
 				CheckRenderingThreadHealth();
@@ -184,9 +192,25 @@ static void GameThreadWaitForTask(const UE::Tasks::FTask& Task, bool bEmptyGameT
 					// process gamethread tasks if there are any
 					FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
 				}
+#if PLATFORM_WASM
+				// Back off pthread futex polling when the browser tab is hidden/frozen/throttled so GameThread
+				// does not spin 1000x/s while Chromium/Electron suspends RHI timers or WebGPU work.
+				const bool bWasmPageHidden = WasmIsPageHidden();
+				const uint32 EffectiveWaitTime = (bWasmPageHidden || WasmWaitIterations > 500u) ? FMath::Max<uint32>(WaitTime, 25u) : WaitTime;
+				++WasmWaitIterations;
+				bDone = CompletionEvent->Wait(FTimespan::FromMilliseconds(EffectiveWaitTime));
+#else
 				bDone = CompletionEvent->Wait(FTimespan::FromMilliseconds(WaitTime));
+#endif
 
+#if PLATFORM_WASM
+				if (!bWasmPageHidden)
+				{
+					RenderThreadTimeoutClock.Tick();
+				}
+#else
 				RenderThreadTimeoutClock.Tick();
+#endif
 
 				const bool bOverdue = RenderThreadTimeoutClock.Seconds() >= EndTime && FThreadHeartBeat::Get().IsBeating();
 
@@ -194,7 +218,7 @@ static void GameThreadWaitForTask(const UE::Tasks::FTask& Task, bool bEmptyGameT
 				bRenderThreadEnsured |= FDebug::IsEnsuring();
 
 #if !WITH_EDITOR
-#if !PLATFORM_IOS && !PLATFORM_MAC // @todo Metal: Timeout isn't long enough...
+#if !PLATFORM_IOS && !PLATFORM_MAC && !PLATFORM_WASM // @todo Metal: Timeout isn't long enough...
 				// editor threads can block for quite a while... 
 				if (!bDone && !bRenderThreadEnsured)
 				{
@@ -206,6 +230,19 @@ static void GameThreadWaitForTask(const UE::Tasks::FTask& Task, bool bEmptyGameT
 							uint32 ThreadThatHung = GRenderThreadId;
 						PRAGMA_ENABLE_DEPRECATION_WARNINGS
 							HandleRenderTaskHang(ThreadThatHung, HangDuration);
+					}
+				}
+#elif PLATFORM_WASM
+				// Browsers and embedded WebViews can throttle or suspend rAF, timers, and WebGPU queues for
+				// backgrounded/occluded/frozen tabs while Emscripten pthreads keep running. Never fatally crash
+				// the page on a false-positive wait; emit a throttled warning instead and recover when foregrounded.
+				if (!bDone && !bRenderThreadEnsured && !bDisabled && !IsRenderThreadTimeoutSuspended() && !bWasmPageHidden)
+				{
+					const double NowSec = RenderThreadTimeoutClock.Seconds();
+					if (bOverdue && (NowSec - WasmLastWarnTime) >= 60.0)
+					{
+						WasmLastWarnTime = NowSec;
+						UE_LOGF(LogRendererCore, Warning, "GameThread waiting for RenderThread (%.02f secs; browser tab or WebGPU queue may be throttled)", NowSec - StartTime);
 					}
 				}
 #endif

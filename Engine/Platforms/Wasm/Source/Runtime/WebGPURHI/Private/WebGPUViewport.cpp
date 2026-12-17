@@ -10,6 +10,7 @@
 #include "Misc/ScopeExit.h"
 #if PLATFORM_WASM
 #include <emscripten/em_asm.h>
+extern CORE_API bool WasmIsPageHidden();
 #endif
 #if PLATFORM_WINDOWS
 // GetModuleHandleW (the surface's HINSTANCE); the adaptive unity build no longer brings it from WebGPUCommands.cpp
@@ -434,7 +435,11 @@ void FWebGPUDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 			// Each sleep is charged to the bound that holds it: GPU-complete when it is the lower one, else presented
 			const double Start = FPlatformTime::Seconds();
 			const bool bGpuBound = !bNoGpuPacing && Viewport->FramesCompleted->load() + GpuSlack < Viewport->FramesPresented.load();
+#if PLATFORM_WASM
+			FPlatformProcess::SleepNoStats(WasmIsPageHidden() ? 0.025f : 0.0005f);
+#else
 			FPlatformProcess::SleepNoStats(0.0005f);
+#endif
 			const EWebGPUWait Kind = bGpuBound ? EWebGPUWait::InFlightGpu : EWebGPUWait::InFlightPresent;
 			GWebGPUWaitStats.Micros[uint8(Kind)].fetch_add(uint64((FPlatformTime::Seconds() - Start) * 1.0e6));
 		}

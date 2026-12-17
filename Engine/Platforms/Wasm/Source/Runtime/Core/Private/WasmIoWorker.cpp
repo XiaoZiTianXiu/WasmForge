@@ -835,13 +835,32 @@ namespace UE::WasmIoWorker
 				Tell();
 				if (Container) Container.addEventListener("controllerchange", Tell);
 			}, Channel);
-			// From the page: whether it is hidden, for the heartbeat watch (WasmIoWorker_WorkerSilent)
+			// From the page: whether it is hidden/frozen/pagehidden, for the heartbeat watch (WasmIoWorker_WorkerSilent)
+			// and lock-free RenderCore / WebGPU background-tab backoff (WasmIsPageHidden).
 			MAIN_THREAD_ASYNC_EM_ASM({
 				if (typeof document === "undefined" || typeof wasmMemory === "undefined") return;
 				var Hidden = $0;
-				var Tell = function() { Atomics.store(new Int32Array(wasmMemory.buffer, Hidden, 1), 0, document.hidden ? 1 : 0); };
+				var bFrozen = false;
+				var bPageHide = false;
+				var Tell = function() {
+					var View = new Int32Array(wasmMemory.buffer, Hidden, 1);
+					var bIsHidden = (document.hidden || bFrozen || bPageHide) ? 1 : 0;
+					Atomics.store(View, 0, bIsHidden);
+					if (!bIsHidden) {
+						try { Atomics.notify(View, 0); } catch (Failure) {}
+					}
+				};
 				Tell();
-				document.addEventListener("visibilitychange", Tell);
+				if (!globalThis["ueWasmIoVisibilityInstalled"]) {
+					globalThis["ueWasmIoVisibilityInstalled"] = true;
+					document.addEventListener("visibilitychange", Tell);
+					document.addEventListener("freeze", function() { bFrozen = true; Tell(); });
+					document.addEventListener("resume", function() { bFrozen = false; Tell(); });
+					if (typeof window !== "undefined") {
+						window.addEventListener("pagehide", function() { bPageHide = true; Tell(); });
+						window.addEventListener("pageshow", function() { bPageHide = false; Tell(); });
+					}
+				}
 			}, double(UPTRINT(&GPageHidden)));
 			return true;
 		}();
@@ -937,4 +956,25 @@ namespace UE::WasmIoWorker
 		const double Result = RequestFile(false, Url, ChunkSize, 0, 0, nullptr);
 		return Result == -1.0 ? -ENOENT : Result < 0.0 ? -EIO : int64(Result);
 	}
+
+	bool IsPageHiddenInternal()
+	{
+		return GPageHidden.load(std::memory_order_acquire) != 0;
+	}
+
+	void SetPageHiddenInternal(bool bHidden)
+	{
+		GPageHidden.store(bHidden ? 1 : 0, std::memory_order_release);
+	}
+}
+
+// Lock-free page visibility check used by RenderCore hang detection and WebGPU frame pacing without Core header churn.
+CORE_API bool WasmIsPageHidden()
+{
+	return UE::WasmIoWorker::IsPageHiddenInternal();
+}
+
+CORE_API void WasmSetPageHidden(bool bHidden)
+{
+	UE::WasmIoWorker::SetPageHiddenInternal(bHidden);
 }
