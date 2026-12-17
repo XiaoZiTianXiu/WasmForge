@@ -24,13 +24,13 @@ Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` pla
 |---|---|---|
 | **Base WebAssembly + WebGPU Platform** | `Engine/Platforms/Wasm`, ES3.1 Forward/Deferred, SM5 Desktop, HTTP (`fetch`), WebSockets, Launch On, Oodle, VolumetricFog | **100% preserved from official `5.9.0-release`** |
 | **Lumen Reflections (SM5 Desktop)** | Disabled (`r.Lumen.Reflections.Allow=0`) | **Enabled** via uniform WGSL wave-prefix tile classification & `PF_FloatRGBA` UAV promotion |
-| **Large-World Lumen & GlobalSDF** | 1D compose overflow (>8,191 pages), `R11G11B10` radiosity non-accumulating, stepped `R16Unorm` heightfields | **2D/chunked GlobalSDF compose** (`<=65,535` workgroups/dim), **`PF_FloatRGBA` Radiosity temporal accumulation**, manual 2×2 **Heightfield depth gather**, and zero-copy 16-storage-buffer directional offscreen shadows |
+| **Large-World Lumen, GlobalSDF & SM5 Parity** | 1D compose overflow (>8,191 pages), `R11G11B10` radiosity non-accumulating, stepped `R16Unorm` heightfields, SM5 `UB_UNIFORM_BLOCK_DECL` depth-SRV collision on `bDirectTables` | **2D/chunked GlobalSDF compose** (`<=65,535` workgroups/dim), **`PF_FloatRGBA` Radiosity temporal accumulation**, manual 2×2 **Heightfield depth gather**, zero-copy 16-storage-buffer directional shadows, and **SM5 `SRT.UniformBlockMap` + type-safe `StageResource` binding parity** (fixes SM5 below-horizon fog blackout) |
 | **Experimental WebGPU Nanite** | Disabled (`bSupportsNanite=false`) | **Opt-in** (`r.Nanite.ProjectEnabled=True`) via wait-free, tear-free 2-word 32-bit storage-buffer atomic VisBuffer emulation (`COMPILER_WGSL`) |
 | **Browser Multiplayer Transport** | Dev-only Python WebSocket (`ws_relay.py`) | **HTTP/3 WebTransport unreliable datagrams + automatic WS/WSS fallback** (`SocketSubsystemWasm`) + standalone Rust **`WasmNetGateway`** (MIT/Apache-2.0, zero fork deps) |
 | **Browser Native `<video>` Media** | Commercial Bink Media only | Clean-room **`WasmBrowserMedia`** plugin (MP4, WebM, HLS, DASH into `UMediaPlayer` / `UMediaTexture`) |
 | **UE5 Plugin Ecosystem Parity** | Core + GeoReferencing / CommonUI / Bink | **`Water`** GPU QuadTree, **`PCG`** StaticMesh DI, **`Niagara`** StaticMesh & Fluid Grid2D/3D, **`ChaosFlesh`**, **`Interchange`** runtime import, **`GLTFExporter`**, **`MikkTSpace`**, **`ACLPlugin`**, **`RigLogic`** |
 | **World Partition Spatial Chunking** | Manual `DefaultPakFileRules.ini` | Deterministic 2D Morton Z-order chunk planner (**`WasmSpatialChunks.py`**) + near-lossless stage size analyzer & preset emitter (**`WasmStageAnalyzer.py`**) |
-| **Windows Build, Zero-Black-Frame & Domestic GPUs** | Standard UBT / 4 GiB default | Windows UTF-8 (`chcp 65001`), opt-in **Wasm EH** (`-WasmExceptions` + thread/PNG SJLJ guards), **`-WasmStripLinkDebugInfo`**, **16 GiB** Memory64, **`r.WebGPU.ZeroBlackFrame=1`**, and tiered **Domestic GPU Performance Unlock** (`Performance` + `Conservative` profiles, RenderBundles, 768 MB pool unlock, IPC-aware bench, Windows/UOS/Kylin launchers & `?compat=1` JSON diagnostic export) |
+| **Windows Build, Zero-Black-Frame & Domestic GPUs** | Standard UBT / 4 GiB default / 120s render-fence kill on hidden tabs | Windows UTF-8 (`chcp 65001`), opt-in **Wasm EH** (`-WasmExceptions` + thread/PNG SJLJ guards), **`-WasmStripLinkDebugInfo`**, **16 GiB** Memory64, **`r.WebGPU.ZeroBlackFrame=1`**, **hidden/frozen-tab render-fence protection**, and tiered **Domestic GPU Performance Unlock** (`Performance` + `Conservative` profiles, RenderBundles, 768 MB pool unlock, IPC-aware bench, Windows/UOS/Kylin launchers & `?compat=1` JSON diagnostic export) |
 
 ---
 
@@ -94,18 +94,62 @@ flowchart LR
 
 ---
 
-## Verification Status & Roadmap
+## Real-World Showcase & Verification Status
 
-- **Verified**: All WasmForge C++ engine & plugin changes compile cleanly under Wasm Clang 24 and Win64 MSVC; UBT/UAT builds, `WasmSpatialChunks.py` & `WasmStageAnalyzer.py` self-tests, `WasmNetGateway` live WebSocket/WebTransport-to-UDP integration tests, live Chromium WebGPU `?compat=1` diagnostics, and `WasmForgeAudit.py` clean-room hygiene checks pass.
+### Live Chromium WebGPU — Official Epic Lyra Starter Game (`desktop SM5`)
+
+End-to-end verified from Unreal Editor build/cook/package through live Chromium WebGPU execution (Desktop `SP_WEBGPU_SM5`, Lumen GI + Lumen Reflections + Shadows + Exponential Height Fog + TAA, **0 console errors**, default submission levers enabled):
+
+| Metric (Lyra `L_LyraFrontEnd` + `L_Expanse`, Development) | Measured Value |
+|---|---|
+| `LyraGame.wasm` binary size (raw → Brotli `.br`) | **`214.78 MiB` → `43.13 MiB`** (`-79.9%` wire) |
+| Full 3-tier staged package (`4,044` cooked packages, raw → `.br`) | **`550.68 MiB` → `370.45 MiB`** (`239.28 MiB` first-paint wire) |
+| Cold load to interactive 3D lobby (`L_LyraFrontEnd`) | **`4.7 s`** (`1.0 s` engine boot) |
+| Live gameplay (`L_Expanse` Elimination + AI bots) | **Full-screen SM5 Lumen GI, Reflections, Fog, HUD — `0` errors** |
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-lyra-webgpu-expanse.png" alt="Lyra Starter Game L_Expanse running live in Chrome WebGPU Desktop SM5" />
+      <br />
+      <sub><b>Live Chrome WebGPU (Desktop SM5)</b> — Lyra <code>L_Expanse</code> Elimination match with Lumen GI, floor reflections, shadows, height fog, AI bots &amp; full HUD.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-lyra-webgpu-lobby.png" alt="Lyra Starter Game FrontEnd Lobby running live in Chrome WebGPU Desktop SM5" />
+      <br />
+      <sub><b>Live Chrome WebGPU (Desktop SM5)</b> — Lyra FrontEnd 3D lobby (<code>4.7 s</code> to interactive 3D, zero console errors).</sub>
+    </td>
+  </tr>
+</table>
+
+### Unreal Editor One-Click Wasm Packaging & WasmForge Settings
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-editor-package.png" alt="WasmForge Editor Platforms -> Package Project -> Wasm menu" />
+      <br />
+      <sub><b>One-Click Editor Packaging</b> — <code>Platforms → Package Project → Wasm</code> directly beside <code>Windows</code>.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-editor-settings.png" alt="WasmForge Project Settings -> Platforms -> Wasm (Web) -> WasmForge" />
+      <br />
+      <sub><b>Project Settings → Platforms → Wasm (Web) → WasmForge</b> — visual controls for Zero-Black-Frame, Domestic GPU Mode, SizeOpt, ThinLTO, Stage Analyzer &amp; Launchers.</sub>
+    </td>
+  </tr>
+</table>
+
+- **Verified**: All WasmForge C++ engine & plugin changes compile cleanly under Wasm Clang 24 and Win64 MSVC; end-to-end Lyra Starter Game Wasm WebGPU build/cook/package/live Chromium SM5 gameplay, `WasmSpatialChunks.py` & `WasmStageAnalyzer.py` self-tests, `WasmNetGateway` live WebSocket/WebTransport-to-UDP integration tests, live Chromium WebGPU `?compat=1` diagnostics, and `WasmForgeAudit.py` clean-room hygiene checks pass.
 
 <p align="center">
   <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-compat-report.png" alt="WasmForge Live WebGPU Compatibility & Domestic GPU Diagnostic Report (?compat=1)" width="510" />
   <br />
   <sub>Real Chromium WebGPU <code>?compat=1</code> live probe &amp; diagnostic export (<code>gpu_bench</code>, shader compiler detection, and one-click JSON export).</sub>
 </p>
+
 - **Experimental / In Progress**:
   - Opt-in WebGPU Nanite (`r.Nanite.ProjectEnabled=True`) requires browser WebGPU `subgroups` and is intended for desktop Chrome/Edge testing.
-  - End-to-end visual regression benchmarks in Chrome/Edge across Large World Landscape + Lumen Reflections + `WasmBrowserMedia` + `WasmNetGateway` multiplayer are welcome via Issues & PRs.
+  - Community performance & compatibility reports across domestic GPUs (Moore Threads, Jingjia, Glenfly, Zhaoxin, Innosilicon, Huawei Maleoon, Loongson), `WasmBrowserMedia`, and `WasmNetGateway` multiplayer are welcome via Issues & PRs.
 
 ---
 

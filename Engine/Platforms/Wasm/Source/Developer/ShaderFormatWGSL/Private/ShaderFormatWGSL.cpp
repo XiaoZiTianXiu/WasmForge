@@ -4271,9 +4271,14 @@ static int32 CompileWGSLShaderFrom(const FShaderCompilerInput& Input, FString So
 		return 0;
 	}
 
-	// The resource table: resources inside uniform buffers move from the parameter map into it
+	// The resource table: resources inside uniform buffers move from the parameter map into it.
+	// Desktop SM5 sets bSupportsUniformBufferObjects=true (DataDrivenPlatformInfo.ini) so UB_UNIFORM_BLOCK_DECL
+	// declarations (e.g. UBO_View_DistantSkyLightLutBufferSRV) emit into SRT.UniformBlockMap with their cbuffer
+	// slot rather than falling back to ShaderResourceViewMap at BindIndex=0 and colliding with SceneDepthTexture.
+	bool bSupportsUniformBufferObjects = false;
+	Input.Environment.GetCompileArgument(TEXT("PLATFORM_SUPPORTS_UNIFORM_BUFFER_OBJECTS"), bSupportsUniformBufferObjects);
 	FShaderCompilerResourceTable CompilerSRT;
-	if (!BuildResourceTableMapping(Input.Environment.ResourceTableMap, Input.Environment.UniformBufferMap, UsedUniformBufferSlots, Output.ParameterMap, CompilerSRT))
+	if (!BuildResourceTableMapping(Input.Environment.ResourceTableMap, Input.Environment.UniformBufferMap, UsedUniformBufferSlots, Output.ParameterMap, CompilerSRT, bSupportsUniformBufferObjects))
 	{
 		Output.Errors.Add(FShaderCompilerError(TEXT("WGSL: internal error in BuildResourceTableMapping")));
 		return 0;

@@ -553,7 +553,7 @@ namespace
 	 * resource table (ApplyResourceTables decoded the token streams and copied every resource into the stage's maps on every
 	 * draw, 14 % of the executor's time). A slot packs kind (4 bits), bind index, buffer index and resource index (16 each).
 	 */
-	enum class ESlotKind : uint64 { Texture = 0, Sampler = 1, UAV = 2 };
+	enum class ESlotKind : uint64 { Texture = 0, Sampler = 1, UAV = 2, UniformBlock = 3 };
 
 	void BuildResourceSlots(FWebGPUShaderData* Shader)
 	{
@@ -586,6 +586,7 @@ namespace
 			Add(SRT.ShaderResourceViewMap, ESlotKind::Texture);
 			Add(SRT.SamplerMap, ESlotKind::Sampler);
 			Add(SRT.UnorderedAccessViewMap, ESlotKind::UAV);
+			Add(SRT.UniformBlockMap, ESlotKind::UniformBlock);
 		}
 	}
 
@@ -609,14 +610,78 @@ namespace
 		return Found ? Found->GetReference() : nullptr;
 	}
 
-	/** The resource a binding takes from a uniform buffer's table (as ApplyResourceTables put it), else what the stage has bound */
-	template <typename T>
-	T* StageResource(FWebGPUShaderData* Shader, FStageBindings& Bindings, ESlotKind Kind, uint16 BindIndex, TMap<uint16, TRefCountPtr<T>>& Map)
+	/** A uniform block (UBO_* backed by a buffer SRV inside a parent uniform buffer's resource table, SRT.UniformBlockMap) */
+	FRHIShaderResourceView* StageUniformBlock(FWebGPUShaderData* Shader, FStageBindings& Bindings, uint16 BindIndex)
 	{
 		if (SubmitLevers().bDirectTables)
 		{
 			for (const uint64 SlotWord : Shader->ResourceSlots)
 			{
+				if (ESlotKind(SlotWord >> 60) != ESlotKind::UniformBlock || uint16(SlotWord >> 32) != BindIndex)
+				{
+					continue;
+				}
+				if (FRHIUniformBuffer* UB = StageUniformBuffer(Shader, Bindings, uint16(SlotWord >> 16)))
+				{
+					const TArray<TRefCountPtr<FRHIResource>>& Table = UB->GetResourceTable();
+					const int32 ResourceIndex = int32(SlotWord & 0xFFFF);
+					if (Table.IsValidIndex(ResourceIndex) && Table[ResourceIndex] && Table[ResourceIndex]->GetType() == RRT_ShaderResourceView)
+					{
+						return static_cast<FRHIShaderResourceView*>(Table[ResourceIndex].GetReference());
+					}
+				}
+			}
+			return nullptr;
+		}
+		const FRHIShader* RHIShader = Shader->RHIShader;
+		if (!RHIShader)
+		{
+			return nullptr;
+		}
+		const FShaderResourceTable& SRT = RHIShader->GetShaderResourceTable();
+		uint32 Bits = SRT.ResourceTableBits;
+		while (Bits)
+		{
+			const int32 BufferIndex = FMath::CountTrailingZeros(Bits);
+			Bits &= Bits - 1;
+			if (!SRT.UniformBlockMap.IsValidIndex(BufferIndex) || SRT.UniformBlockMap[BufferIndex] == 0)
+			{
+				continue;
+			}
+			const TRefCountPtr<FRHIUniformBuffer>* Found = Bindings.UniformBuffers.Find(uint16(BufferIndex));
+			if (!Found || !Found->IsValid())
+			{
+				continue;
+			}
+			const TArray<TRefCountPtr<FRHIResource>>& Table = (*Found)->GetResourceTable();
+			for (int32 Offset = SRT.UniformBlockMap[BufferIndex]; SRT.UniformBlockMap.IsValidIndex(Offset) && int32(FRHIResourceTableEntry::GetUniformBufferIndex(SRT.UniformBlockMap[Offset])) == BufferIndex; ++Offset)
+			{
+				if (uint16(FRHIResourceTableEntry::GetBindIndex(SRT.UniformBlockMap[Offset])) != BindIndex)
+				{
+					continue;
+				}
+				const int32 ResourceIndex = int32(FRHIResourceTableEntry::GetResourceIndex(SRT.UniformBlockMap[Offset]));
+				if (Table.IsValidIndex(ResourceIndex) && Table[ResourceIndex] && Table[ResourceIndex]->GetType() == RRT_ShaderResourceView)
+				{
+					return static_cast<FRHIShaderResourceView*>(Table[ResourceIndex].GetReference());
+				}
+			}
+		}
+		return nullptr;
+	}
+
+	/** The resource a binding takes from a uniform buffer's table (as ApplyResourceTables put it), else what the stage has bound.
+	 *  ExpectedResourceKind: 0 = any, 1 = texture (skip buffer SRV/UAV), 2 = buffer (skip texture SRV/UAV).
+	 *  Iterates ResourceSlots in reverse so later uniform buffers win (matching ApplyResourceTables) and prevents
+	 *  colliding buffer SRVs (such as legacy cooked UBO_* entries at BindIndex 0) from shadowing SampledTexture slots. */
+	template <typename T>
+	T* StageResource(FWebGPUShaderData* Shader, FStageBindings& Bindings, ESlotKind Kind, uint16 BindIndex, TMap<uint16, TRefCountPtr<T>>& Map, int32 ExpectedResourceKind = 0)
+	{
+		if (SubmitLevers().bDirectTables)
+		{
+			for (int32 SlotIdx = Shader->ResourceSlots.Num() - 1; SlotIdx >= 0; --SlotIdx)
+			{
+				const uint64 SlotWord = Shader->ResourceSlots[SlotIdx];
 				if (ESlotKind(SlotWord >> 60) != Kind || uint16(SlotWord >> 32) != BindIndex)
 				{
 					continue;
@@ -627,7 +692,17 @@ namespace
 					const int32 ResourceIndex = int32(SlotWord & 0xFFFF);
 					if (Table.IsValidIndex(ResourceIndex) && Table[ResourceIndex])
 					{
-						return static_cast<T*>(Table[ResourceIndex].GetReference());
+						FRHIResource* Res = Table[ResourceIndex].GetReference();
+						if (ExpectedResourceKind != 0)
+						{
+							const bool bIsBuffer = (Res->GetType() == RRT_ShaderResourceView && static_cast<FRHIShaderResourceView*>(Res)->IsBuffer())
+								|| (Res->GetType() == RRT_UnorderedAccessView && static_cast<FRHIUnorderedAccessView*>(Res)->IsBuffer());
+							if ((ExpectedResourceKind == 1 && bIsBuffer) || (ExpectedResourceKind == 2 && !bIsBuffer))
+							{
+								continue;
+							}
+						}
+						return static_cast<T*>(Res);
 					}
 				}
 			}
@@ -1269,7 +1344,8 @@ namespace UE::WebGPU
 			if (Binding.Kind == EWebGPUBindingKind::SampledTexture || Binding.Kind == EWebGPUBindingKind::StorageBufferRead || Binding.Kind == EWebGPUBindingKind::StorageBufferGathered)
 			{
 				FResolved& R = Resolved[Index];
-				FRHIResource* Bound = StageResource(Shader, Bindings, ESlotKind::Texture, Binding.UEIndex, Bindings.Textures);
+				const int32 ExpectedKind = Binding.Kind == EWebGPUBindingKind::SampledTexture ? 1 : 2;
+				FRHIResource* Bound = StageResource(Shader, Bindings, ESlotKind::Texture, Binding.UEIndex, Bindings.Textures, ExpectedKind);
 				FWebGPUTexture* Texture = AsTexture(Bound);
 				if (!Texture && Bound && Bound->GetType() == RRT_ShaderResourceView && static_cast<FRHIShaderResourceView*>(Bound)->IsTexture())
 				{
@@ -1454,6 +1530,30 @@ namespace UE::WebGPU
 				}
 				else
 				{
+					if (FRHIShaderResourceView* BlockSRV = StageUniformBlock(Shader, Bindings, Binding.UEIndex))
+					{
+						FWebGPUBuffer* BlockBuffer = BlockSRV->IsBuffer() ? static_cast<FWebGPUBuffer*>(BlockSRV->GetBuffer()) : nullptr;
+						if (BlockBuffer && BlockBuffer->Buffer)
+						{
+							const FRHIViewDesc::FBufferSRV::FViewInfo Info = BlockSRV->GetDesc().Buffer.SRV.GetViewInfo(BlockBuffer);
+							const uint64 Offset = Info.OffsetInBytes;
+							const uint64 BufferSize = BlockBuffer->AllocatedSize ? BlockBuffer->AllocatedSize : uint64(BlockBuffer->GetSize());
+							if (BufferSize >= Offset + uint64(Size))
+							{
+								Bind(BlockBuffer->Buffer, Offset, Size, false);
+							}
+							else
+							{
+								BindZero();
+							}
+						}
+						else
+						{
+							BindZero();
+						}
+						if (GRecording) { GRecording->bEligible = false; }
+						break;
+					}
 					UB = SubmitLevers().bDirectTables ? StageUniformBuffer(Shader, Bindings, Binding.UEIndex) : nullptr;
 					if (!SubmitLevers().bDirectTables)
 					{
@@ -1693,7 +1793,7 @@ namespace UE::WebGPU
 					FResolved& R = Resolved[Index];
 					Entry.buffer = R.Buffer; Entry.offset = R.Offset; Entry.size = R.Size ? R.Size : WGPU_WHOLE_SIZE;
 				}
-				else if (FRHIUnorderedAccessView* UAV = StageResource(Shader, Bindings, ESlotKind::UAV, Binding.UEIndex, Bindings.UAVs))
+				else if (FRHIUnorderedAccessView* UAV = StageResource(Shader, Bindings, ESlotKind::UAV, Binding.UEIndex, Bindings.UAVs, 2))
 				{
 					if (UAV->IsBuffer())
 					{
@@ -1726,7 +1826,7 @@ namespace UE::WebGPU
 				Layout.storageTexture.access = Binding.bMultisampled == 2 ? WGPUStorageTextureAccess_ReadWrite : (Binding.bMultisampled == 1 ? WGPUStorageTextureAccess_ReadOnly : WGPUStorageTextureAccess_WriteOnly);
 				Word |= uint32(Binding.bMultisampled) << 24;
 				Layout.storageTexture.viewDimension = ViewDimension(Binding.Dimension);
-				if (FRHIUnorderedAccessView* UAV = StageResource(Shader, Bindings, ESlotKind::UAV, Binding.UEIndex, Bindings.UAVs))
+				if (FRHIUnorderedAccessView* UAV = StageResource(Shader, Bindings, ESlotKind::UAV, Binding.UEIndex, Bindings.UAVs, 1))
 				{
 					if (UAV->IsTexture())
 					{

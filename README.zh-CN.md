@@ -24,13 +24,13 @@ Epic Games 在 `UE 5.9.0-release` 中正式引入了官方 `Engine/Platforms/Was
 |---|---|---|
 | **官方 Wasm 底座** | `Engine/Platforms/Wasm`、ES3.1 Forward/Deferred、SM5 Desktop、HTTP (`fetch`)、WebSockets、Launch On、Oodle、VolumetricFog | **100% 完整保留官方 5.9.0 底座** |
 | **Lumen Reflections（SM5 桌面档）** | 默认关闭（`r.Lumen.Reflections.Allow=0`） | **默认开启**：修复 WGSL Subgroup 发散前缀偏移并提升反射 UAV 格式至 `PF_FloatRGBA` |
-| **大世界 Lumen 与 GlobalSDF** | 大图 GlobalSDF 1D 派发超 `65535`、Radiosity 无跨帧累积、`R16Unorm` 地形深度阶梯伪影 | **2D/自动分片 GlobalSDF 合成**、**`PF_FloatRGBA` Radiosity 跨帧累积**、**Heightfield 2×2 Gather 手工双线性插值**，以及定向离屏阴影 16-Storage-Buffer 零拷贝精简 |
+| **大世界 Lumen、GlobalSDF 与 SM5 修复** | 大图 GlobalSDF 1D 派发超 `65535`、Radiosity 无跨帧累积、`R16Unorm` 地形阶梯伪影、SM5 `UB_UNIFORM_BLOCK_DECL` 深度槽位冲突导致地平线以下黑幕 | **2D/自动分片 GlobalSDF 合成**、**`PF_FloatRGBA` Radiosity 跨帧累积**、**Heightfield 2×2 Gather 手工双线性插值**、定向离屏阴影 16-Storage-Buffer 精简，以及 **SM5 `SRT.UniformBlockMap` 与按资源类型过滤的 `StageResource` 修复**（根治 SM5 桌面档雾效地平线以下黑屏） |
 | **实验性 WebGPU Nanite** | 不支持（`bSupportsNanite=false`） | **项目按需开启**（`r.Nanite.ProjectEnabled=True`）：基于 `COMPILER_WGSL` 的无锁防撕裂 2-Word 32 位存储缓冲原子 VisBuffer 模拟路径 |
 | **浏览器多人联机传输** | 仅含开发用 Python WebSocket 脚本（`ws_relay.py`） | **`SocketSubsystemWasm` 升级为 HTTP/3 WebTransport 不可靠数据报优先 + WS/WSS 自动回退**，配套纯标准 Rust 独立中继网关 **`WasmNetGateway`**（MIT/Apache-2.0，零第三方 Fork 依赖） |
 | **浏览器原生 `<video>` 视频材质** | 仅支持商业 Bink Media | Clean-Room **`WasmBrowserMedia`** 插件：原生硬件解码 MP4 / WebM / HLS / DASH 直出 `UMediaPlayer` 与 `UMediaTexture` |
 | **UE5 插件大生态兼容** | 核心插件 + GeoReferencing / CommonUI / Bink | 扩展 **`Water`** GPU QuadTree、**`PCG`** StaticMesh DI、**`Niagara`** StaticMesh 与 2D/3D 流体网格、**`ChaosFlesh`**、**`Interchange`** 运行时导入、**`GLTFExporter`**、**`MikkTSpace`**、**`ACLPlugin`**、**`RigLogic`** |
 | **World Partition 空间分块与轻量化** | 需手工维护 `DefaultPakFileRules.ini` | **`WasmSpatialChunks.py`**（2D Morton 空间分块）+ **`WasmStageAnalyzer.py`**（构建包体分析与无损/近无损轻量化预设生成） |
-| **Windows 构建、零黑块与国产显卡全适配** | 标准 UBT / 4 GiB 默认上限 / 仅识别海外主流卡 | UTF-8 构建（`chcp 65001`）、`-WasmExceptions` 线程与 PNG SJLJ 异常保护、`-WasmStripLinkDebugInfo`、**16 GiB** Memory64、**`r.WebGPU.ZeroBlackFrame=1` 零黑块**，以及摩尔线程/景嘉微/格兰菲/兆芯/芯动风华/华为马良/龙芯/壁仞/沐曦/砺算**国产显卡分级性能释放**（RenderBundles、768 MB 纹理池解锁、64-bit 带宽保护、抗 IPC 误降级测速、Windows/统信 UOS/银河麒麟启动脚本与 `?compat=1` 诊断包导出） |
+| **Windows 构建、零黑块、后台保活与国产显卡全适配** | 标准 UBT / 4 GiB 默认上限 / 后台切页 120s 渲染栅栏崩溃 / 仅识别海外主流卡 | UTF-8 构建（`chcp 65001`）、`-WasmExceptions` 线程与 PNG SJLJ 保护、`-WasmStripLinkDebugInfo`、**16 GiB** Memory64、**`r.WebGPU.ZeroBlackFrame=1` 零黑块**、**后台/冻结标签页渲染栅栏保活**，以及摩尔线程/景嘉微/格兰菲/兆芯/芯动风华/华为马良/龙芯/壁仞/沐曦/砺算**国产显卡分级性能释放**（RenderBundles、768 MB 纹理池解锁、64-bit 带宽保护、抗 IPC 误降级测速、Windows/统信 UOS/银河麒麟启动脚本与 `?compat=1` 诊断包导出） |
 
 ---
 
@@ -94,18 +94,62 @@ flowchart LR
 
 ---
 
-## 当前验证状态与路线图
+## 实机运行效果与当前验证状态
 
-- **已验证**：全部引擎、Editor 设置与插件 C++ 改动均已在 Wasm Clang 24 与 Win64 MSVC 下通过编译；UBT / UAT 编译、`WasmSpatialChunks.py` 与 `WasmStageAnalyzer.py` 自测、`WasmNetGateway` 真实 WebSocket/WebTransport→UDP 联调测试、Chromium 真机 WebGPU `?compat=1` 诊断页及 `WasmForgeAudit.py` 洁净室审计全部通过。
+### Chromium WebGPU 真机实跑 —— 官方 Epic Lyra Starter Game（`desktop SM5`）
+
+已基于 Epic 官方 **Lyra Starter Game** 完整走通「编辑器配置 → Wasm 编链 → 三档着色器 Cook → IoStore/Brotli 打包 → Chromium WebGPU 桌面 SM5 实机对战」全链路（开启默认全部 16 项 WebGPU 提交优化、Lumen GI、Lumen Reflections、阴影、指数高度雾与 TAA，**0 控制台错误**）：
+
+| 实测指标（Lyra `L_LyraFrontEnd` + `L_Expanse`，Development 配置） | 实测数据 |
+|---|---|
+| `LyraGame.wasm` 体积（原始 → Brotli `.br` 传输） | **`214.78 MiB` → `43.13 MiB`**（传输体积缩减 **`79.9%`**） |
+| 全量三档打包产物（`4,044` 个 Cook 资源包，原始 → `.br`） | **`550.68 MiB` → `370.45 MiB`**（首屏传输 **`239.28 MiB`**） |
+| 浏览器首次加载至 3D 大厅可交互（`L_LyraFrontEnd`） | **`4.7 s`**（引擎启动 **`1.0 s`**） |
+| 实机对战地图（`L_Expanse` Elimination + AI Bot） | **全屏 SM5 Lumen GI / 镜面反射 / 高度雾 / 完整 HUD，0 报错** |
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-lyra-webgpu-expanse.png" alt="Lyra Starter Game L_Expanse 在 Chrome WebGPU Desktop SM5 中实机运行截图" />
+      <br />
+      <sub><b>Chrome WebGPU 实机（Desktop SM5）</b> —— Lyra <code>L_Expanse</code> 实机对战画面（Lumen GI、地面镜面反射、阴影、高度雾、AI Bot 与完整 HUD）。</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-lyra-webgpu-lobby.png" alt="Lyra Starter Game 3D 大厅在 Chrome WebGPU Desktop SM5 中实机运行截图" />
+      <br />
+      <sub><b>Chrome WebGPU 实机（Desktop SM5）</b> —— Lyra 3D 启动大厅（<code>4.7 s</code> 进入可交互画面，零控制台报错）。</sub>
+    </td>
+  </tr>
+</table>
+
+### Unreal 编辑器一键打包与 WasmForge 可视化设置面板
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-editor-package.png" alt="WasmForge 编辑器 Platforms -> Package Project -> Wasm 打包入口" />
+      <br />
+      <sub><b>编辑器一键出包入口</b> —— 顶部菜单 <code>Platforms → Package Project → Wasm</code> 与 <code>Windows</code> 并列。</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-editor-settings.png" alt="WasmForge Project Settings -> Platforms -> Wasm (Web) -> WasmForge 设置面板" />
+      <br />
+      <sub><b>Project Settings → Platforms → Wasm (Web) → WasmForge</b> —— 一键开关零黑块、国产显卡模式、SizeOpt、ThinLTO、体积报告与多平台启动脚本。</sub>
+    </td>
+  </tr>
+</table>
+
+- **已验证**：全部引擎、Editor 设置与插件 C++ 改动均已在 Wasm Clang 24 与 Win64 MSVC 下通过编译；官方 Lyra Starter Game 全链路 Wasm WebGPU 编译/Cook/打包/Chromium SM5 实机对战、`WasmSpatialChunks.py` 与 `WasmStageAnalyzer.py` 自测、`WasmNetGateway` 真实 WebSocket/WebTransport→UDP 联调测试、Chromium 真机 WebGPU `?compat=1` 诊断页及 `WasmForgeAudit.py` 洁净室审计全部通过。
 
 <p align="center">
   <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-compat-report.png" alt="WasmForge 真机 Chromium WebGPU 诊断页截图（?compat=1）" width="510" />
   <br />
   <sub>真机 Chromium WebGPU <code>?compat=1</code> 实时探测与诊断导出界面（实时 <code>gpu_bench</code> 吞吐、DXC/FXC 检测、11 项运行环境校验与一键导出 JSON）。</sub>
 </p>
+
 - **实验性与后续计划**：
   - 实验性 WebGPU Nanite（`r.Nanite.ProjectEnabled=True`）需浏览器支持 WebGPU `subgroups`，推荐桌面端 Chrome / Edge 测试。
-  - 欢迎提交大地形 Lumen / Reflections / `WasmBrowserMedia` / `WasmNetGateway` 的浏览器端实机性能报告与 PR。
+  - 欢迎在 Issues 与 QQ 群提交国产显卡（摩尔线程、景嘉微、格兰菲、兆芯、芯动风华、华为马良、龙芯等）、`WasmBrowserMedia` 与 `WasmNetGateway` 实机测试报告与 PR。
 
 ---
 
