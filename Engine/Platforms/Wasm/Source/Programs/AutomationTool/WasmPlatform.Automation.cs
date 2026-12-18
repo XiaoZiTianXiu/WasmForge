@@ -2325,37 +2325,63 @@ public class WasmPlatform : Platform
 		}
 	}
 
-	/// <summary>WasmForge: Runs WasmStageAnalyzer.py after packaging so Editor "Platforms -> Wasm -> Package Project"
-	/// immediately prints wire-size breakdown, first-paint time estimates, and lightweighting advice in the Output Log.</summary>
+	/// <summary>WasmForge: Locates the optional standalone Rust `wasmforge-cli` binary if built locally.
+	/// Returns null when not built so UAT always falls back seamlessly to the bundled Python tools.</summary>
+	static FileReference FindWasmForgeCli()
+	{
+		string ExeName = OperatingSystem.IsWindows() ? "wasmforge-cli.exe" : "wasmforge-cli";
+		string HostSubdir = OperatingSystem.IsWindows() ? "Win64" : (OperatingSystem.IsMacOS() ? "Mac" : "Linux");
+		FileReference[] Candidates = new[]
+		{
+			FileReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Platforms", "Wasm", "Programs", "wasmforge-cli", "target", "release", ExeName),
+			FileReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Platforms", "Wasm", "Binaries", HostSubdir, ExeName),
+		};
+		return Candidates.FirstOrDefault(FileReference.Exists);
+	}
+
+	/// <summary>WasmForge: Runs `wasmforge-cli analyze` (when built) or `WasmStageAnalyzer.py` after packaging so Editor
+	/// "Platforms -> Wasm -> Package Project" immediately prints wire-size breakdown, first-paint time estimates, and lightweighting advice.</summary>
 	static void RunStageSizeAnalyzer(DirectoryReference StageDirectory)
 	{
+		FileReference RustCli = FindWasmForgeCli();
 		FileReference Analyzer = FileReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Platforms", "Wasm", "Build", "Tools", "WasmStageAnalyzer.py");
-		if (!FileReference.Exists(Analyzer))
+		if (RustCli == null && !FileReference.Exists(Analyzer))
 		{
 			return;
 		}
-		string PythonExe = null;
-		DirectoryReference PyRoot = DirectoryReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Binaries", "ThirdParty", "Python3");
-		if (DirectoryReference.Exists(PyRoot))
+		string ExeFile;
+		string ExeArgs;
+		if (RustCli != null)
 		{
-			string RelExe = OperatingSystem.IsWindows() ? Path.Combine("Win64", "python.exe") : Path.Combine(OperatingSystem.IsMacOS() ? "Mac" : "Linux", "bin", "python3");
-			foreach (DirectoryReference VerDir in DirectoryReference.EnumerateDirectories(PyRoot))
+			ExeFile = RustCli.FullName;
+			ExeArgs = $"analyze \"{StageDirectory.FullName}\"";
+		}
+		else
+		{
+			string PythonExe = null;
+			DirectoryReference PyRoot = DirectoryReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Binaries", "ThirdParty", "Python3");
+			if (DirectoryReference.Exists(PyRoot))
 			{
-				FileReference Candidate = FileReference.Combine(VerDir, RelExe);
-				if (FileReference.Exists(Candidate))
+				string RelExe = OperatingSystem.IsWindows() ? Path.Combine("Win64", "python.exe") : Path.Combine(OperatingSystem.IsMacOS() ? "Mac" : "Linux", "bin", "python3");
+				foreach (DirectoryReference VerDir in DirectoryReference.EnumerateDirectories(PyRoot))
 				{
-					PythonExe = Candidate.FullName;
-					break;
+					FileReference Candidate = FileReference.Combine(VerDir, RelExe);
+					if (FileReference.Exists(Candidate))
+					{
+						PythonExe = Candidate.FullName;
+						break;
+					}
 				}
 			}
+			ExeFile = PythonExe ?? (OperatingSystem.IsWindows() ? "python" : "python3");
+			ExeArgs = $"-I -B \"{Analyzer.FullName}\" \"{StageDirectory.FullName}\"";
 		}
-		PythonExe ??= OperatingSystem.IsWindows() ? "python" : "python3";
 		try
 		{
 			System.Diagnostics.ProcessStartInfo Psi = new System.Diagnostics.ProcessStartInfo
 			{
-				FileName = PythonExe,
-				Arguments = $"-I -B \"{Analyzer.FullName}\" \"{StageDirectory.FullName}\"",
+				FileName = ExeFile,
+				Arguments = ExeArgs,
 				UseShellExecute = false,
 				RedirectStandardOutput = true,
 				RedirectStandardError = true,
@@ -2435,6 +2461,19 @@ public class WasmPlatform : Platform
 		}
 		FileReference.Copy(Serve, ServeCopy, true);
 		FileReference.MakeWriteable(ServeCopy);
+		// WasmForge: Bundle the zero-Python Rust `wasmforge-cli` binary beside serve.py when built locally
+		FileReference RustCli = FindWasmForgeCli();
+		if (RustCli != null)
+		{
+			FileReference CliCopy = FileReference.Combine(ArchiveRoot, RustCli.GetFileName());
+			if (FileReference.Exists(CliCopy))
+			{
+				FileReference.MakeWriteable(CliCopy);
+			}
+			FileReference.Copy(RustCli, CliCopy, true);
+			FileReference.MakeWriteable(CliCopy);
+			Logger.LogInformation("WasmForge: bundled zero-Python Rust server {Cli} into {Archive}", CliCopy.GetFileName(), ArchiveRoot);
+		}
 		// The launchers' names carry the page folder when it isn't the platform's own (sibling archives such as Wasm/Release and
 		// Wasm/Shipping share a parent and would otherwise overwrite each other's launchers)
 		string LauncherSuffix = String.Equals(PageFolder, SC.FinalCookPlatform, StringComparison.OrdinalIgnoreCase) ? "" : "_" + PageFolder;
@@ -2467,6 +2506,12 @@ public class WasmPlatform : Platform
 			"set \"ERRORLEVEL=\"",
 			"rem pushd, not cd: it can enter a folder on a network share (a UNC path) by mapping a drive letter until popd",
 			"pushd \"%~dp0\" || (pause & exit /b 1)",
+			"if exist wasmforge-cli.exe (",
+			$"  wasmforge-cli.exe serve {ServeArgs}",
+			"  set \"RC=%errorlevel%\"",
+			"  if not \"%RC%\"==\"0\" pause",
+			"  popd & exit /b %RC%",
+			")",
 			"if not exist serve.py (echo serve.py is missing next to %~nx0 & pause & popd & exit /b 1)",
 			"rem each candidate must actually run: without Python installed, Windows' python.exe is a store stub that does not run Python",
 			"set \"PY=py -3\"", PyCheck, "if not errorlevel 1 goto run",
@@ -2506,6 +2551,7 @@ public class WasmPlatform : Platform
 			$"# of an Unreal Engine installed on this computer). Run it with 'sh play-{Game.ToLowerInvariant()}{LauncherSuffix}.sh' (an archive",
 			"# made on Windows cannot mark it executable).",
 			"case \"$0\" in */*) cd \"${0%/*}\" || exit 1;; esac",
+			$"if [ -x ./wasmforge-cli ]; then exec ./wasmforge-cli serve {ServeArgs}; fi",
 			"# each candidate must actually run Python 3.8 or newer, like the .bat launcher's check",
 			"ok() { \"$1\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; }",
 			"PY=",
@@ -2544,26 +2590,28 @@ public class WasmPlatform : Platform
 				"setlocal EnableExtensions",
 				"set \"ERRORLEVEL=\"",
 				"pushd \"%~dp0\" || (pause & exit /b 1)",
+				"set \"SRVCMD=\"",
+				"if exist wasmforge-cli.exe set \"SRVCMD=wasmforge-cli.exe serve\" & goto findbrowser",
 				"if not exist serve.py (echo serve.py is missing next to %~nx0 & pause & popd & exit /b 1)",
-				"set \"PY=py -3\"", PyCheck, "if not errorlevel 1 goto findbrowser",
-				"set \"PY=python\"", PyCheck, "if not errorlevel 1 goto findbrowser",
-				"set \"PY=python3\"", PyCheck, "if not errorlevel 1 goto findbrowser",
+				"set \"PY=py -3\"", PyCheck, "if not errorlevel 1 (set \"SRVCMD=%PY% -I -B serve.py\" & goto findbrowser)",
+				"set \"PY=python\"", PyCheck, "if not errorlevel 1 (set \"SRVCMD=%PY% -I -B serve.py\" & goto findbrowser)",
+				"set \"PY=python3\"", PyCheck, "if not errorlevel 1 (set \"SRVCMD=%PY% -I -B serve.py\" & goto findbrowser)",
 				"set \"ENGPY=\"",
 				"for /f \"tokens=2,*\" %%a in ('reg query \"HKCU\\SOFTWARE\\Epic Games\\Unreal Engine\\Builds\" 2^>nul ^| findstr /c:\"REG_SZ\"') do call :engine \"%%b\"",
 				"for /f \"tokens=2,*\" %%a in ('reg query \"HKLM\\SOFTWARE\\EpicGames\\Unreal Engine\" /s /v InstalledDirectory 2^>nul ^| findstr /c:\"REG_SZ\"') do call :engine \"%%b\"",
 				"if not defined ENGPY goto nopython",
-				"set PY=%ENGPY%", PyCheck, "if not errorlevel 1 goto findbrowser",
+				"set PY=%ENGPY%", PyCheck, "if not errorlevel 1 (set \"SRVCMD=%PY% -I -B serve.py\" & goto findbrowser)",
 				":nopython",
-				"echo Python 3.8 or newer is needed to serve the game on this computer: https://www.python.org/downloads/",
+				"echo Python 3.8 or newer (or wasmforge-cli.exe) is needed to serve the game on this computer: https://www.python.org/downloads/",
 				"pause & popd & exit /b 1",
 				":findbrowser",
 				"set \"BROWSER=\"",
 				"for %%P in (\"%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe\" \"%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe\" \"%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe\" \"%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe\" \"%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe\") do if exist %%~P if not defined BROWSER set \"BROWSER=%%~P\"",
 				"if defined BROWSER (",
 				$"  start \"\" \"%BROWSER%\" --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan --enable-gpu-rasterization --enable-zero-copy \"{LocalUrl}\"",
-				$"  %PY% -I -B serve.py {ServeNoOpenArgs}",
+				$"  %SRVCMD% {ServeNoOpenArgs}",
 				") else (",
-				$"  %PY% -I -B serve.py {ServeArgs}",
+				$"  %SRVCMD% {ServeArgs}",
 				")",
 				"set \"RC=%errorlevel%\"",
 				"if not \"%RC%\"==\"0\" pause",
@@ -2584,20 +2632,24 @@ public class WasmPlatform : Platform
 				"# Pass --prime on dual-GPU laptops/desktops to export DRI_PRIME=1.",
 				"case \"$0\" in */*) cd \"${0%/*}\" || exit 1;; esac",
 				"for A in \"$@\"; do [ \"$A\" = \"--prime\" ] && export DRI_PRIME=1; done",
-				"ok() { \"$1\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; }",
-				"PY=",
-				"for N in python3 python; do P=$(command -v \"$N\") && ok \"$P\" && { PY=$P; break; }; done",
-				"if [ -z \"$PY\" ]; then echo \"Python 3.8 or newer is needed to serve the game.\"; exit 1; fi",
+				"SRVCMD=",
+				"if [ -x ./wasmforge-cli ]; then SRVCMD=\"./wasmforge-cli serve\"; else",
+				"  ok() { \"$1\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; }",
+				"  PY=",
+				"  for N in python3 python; do P=$(command -v \"$N\") && ok \"$P\" && { PY=$P; break; }; done",
+				"  if [ -z \"$PY\" ]; then echo \"Python 3.8 or newer (or ./wasmforge-cli) is needed to serve the game.\"; exit 1; fi",
+				"  SRVCMD=\"$PY -I -B serve.py\"",
+				"fi",
 				"BROWSER=",
 				"for B in chromium chromium-browser google-chrome google-chrome-stable browser qaxbrowser-safe microsoft-edge; do P=$(command -v \"$B\" 2>/dev/null) && { BROWSER=$P; break; }; done",
 				"if [ -n \"$BROWSER\" ]; then",
-				$"  \"$PY\" -I -B serve.py {ServeNoOpenArgs} &",
+				$"  $SRVCMD {ServeNoOpenArgs} &",
 				"  SRV_PID=$!",
 				"  sleep 1",
 				$"  \"$BROWSER\" --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist \"{LocalUrl}\" >/dev/null 2>&1 &",
 				"  wait \"$SRV_PID\"",
 				"else",
-				$"  exec \"$PY\" -I -B serve.py {ServeArgs}",
+				$"  exec $SRVCMD {ServeArgs}",
 				"fi",
 				"",
 			});
@@ -2643,6 +2695,12 @@ public class WasmPlatform : Platform
 					"setlocal EnableExtensions",
 					"set \"ERRORLEVEL=\"",
 					"pushd \"%~dp0\" || (pause & exit /b 1)",
+					"if exist wasmforge-cli.exe (",
+					$"  wasmforge-cli.exe prewarm capture {CaptureArgs} %*",
+					"  set \"RC=%errorlevel%\"",
+					"  if not \"%RC%\"==\"0\" pause",
+					"  popd & exit /b %RC%",
+					")",
 					"if not exist WasmPrewarmCapture.py (echo WasmPrewarmCapture.py is missing next to %~nx0 & pause & popd & exit /b 1)",
 					"set \"PY=py -3\"", PyCheck, "if not errorlevel 1 goto runcap",
 					"set \"PY=python\"", PyCheck, "if not errorlevel 1 goto runcap",
@@ -2675,6 +2733,7 @@ public class WasmPlatform : Platform
 					$"# WasmForge: One-click WebGPU PSO prewarm capture for {Game}.",
 					"# Pass --project-dir /path/to/Project to write WebGPUPrewarm-<ShaderFormat>.json straight into Build/Wasm/PipelinePrewarm/.",
 					"case \"$0\" in */*) cd \"${0%/*}\" || exit 1;; esac",
+					$"if [ -x ./wasmforge-cli ]; then exec ./wasmforge-cli prewarm capture {CaptureArgs} \"$@\"; fi",
 					"ok() { \"$1\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; }",
 					"PY=",
 					"for N in python3 python; do P=$(command -v \"$N\") && ok \"$P\" && { PY=$P; break; }; done",

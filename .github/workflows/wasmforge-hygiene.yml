@@ -22,6 +22,8 @@ jobs:
         run: python3 Engine/Platforms/Wasm/Build/Tools/WasmSpatialChunks.py --self-test
       - name: Run WasmStageAnalyzer self-test
         run: python3 Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --self-test
+      - name: Run WasmPrewarmCapture self-test
+        run: python3 Engine/Platforms/Wasm/Build/Tools/web/WasmPrewarmCapture.py --self-test
 
   wasm-net-gateway:
     runs-on: ubuntu-latest
@@ -30,4 +32,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test standalone WasmNetGateway (WebTransport + WebSocket)
         working-directory: Engine/Platforms/Wasm/Programs/WasmNetGateway
+        run: cargo test --locked || cargo test
+
+  wasmforge-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test standalone wasmforge-cli (serve, prewarm, compress, check, analyze, wgsl-lint)
+        working-directory: Engine/Platforms/Wasm/Programs/wasmforge-cli
         run: cargo test --locked || cargo test

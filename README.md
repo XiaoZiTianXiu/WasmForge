@@ -29,7 +29,7 @@ Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` pla
 | **Browser Multiplayer Transport** | Dev-only Python WebSocket (`ws_relay.py`) | **HTTP/3 WebTransport unreliable datagrams + automatic WS/WSS fallback** (`SocketSubsystemWasm`) + standalone Rust **`WasmNetGateway`** (MIT/Apache-2.0, zero fork deps) |
 | **Browser Native `<video>` Media** | Commercial Bink Media only | Clean-room **`WasmBrowserMedia`** plugin (MP4, WebM, HLS, DASH into `UMediaPlayer` / `UMediaTexture`) |
 | **UE5 Plugin Ecosystem Parity** | Core + GeoReferencing / CommonUI / Bink | **`Water`** GPU QuadTree, **`PCG`** StaticMesh DI, **`Niagara`** StaticMesh & Fluid Grid2D/3D, **`ChaosFlesh`**, **`Interchange`** runtime import, **`GLTFExporter`**, **`MikkTSpace`**, **`ACLPlugin`**, **`RigLogic`** |
-| **World Partition Spatial Chunking & Instant-Play** | Manual `DefaultPakFileRules.ini`; Cache Storage only; manual prewarm CLI | One-click **`InstantPlayPreset`** (`Balanced`/`Lossless`), **OPFS content-addressed differential cache** (`wasm-opfs-cache.js`), **one-click PSO prewarm capture & auto-writeback** (`WasmPrewarmCapture.py` + `Capture_Prewarm_<Game>.bat`), **2D Morton spatial chunking** (`WasmSpatialChunks.py`), and **stage size analyzer** (`WasmStageAnalyzer.py`) |
+| **World Partition Spatial Chunking & Instant-Play** | Manual `DefaultPakFileRules.ini`; Cache Storage only; Python-only tools | One-click **`InstantPlayPreset`** (`Balanced`/`Lossless`), **OPFS content-addressed differential cache** (`wasm-opfs-cache.js`), **one-click PSO prewarm capture & auto-writeback** (`WasmPrewarmCapture.py`), standalone zero-Python Rust **`wasmforge-cli`** (MIT/Apache-2.0: COOP/COEP server, parallel Brotli-11, `0.21s` 550 MB stage verifier, `naga` WGSL linter), **`WasmSpatialChunks.py`**, and **`WasmStageAnalyzer.py`** |
 | **Web Frontend Bridge & VRAM Watermark Guard** | No built-in JS/TS bridge; fixed pool size until tab OOM | Clean-room **`WasmWebBridge`** plugin (`UWasmWebBridgeSubsystem`) + **`window.wasmforge` JS/TS SDK** (pre-ready queue, JSON & binary `Float32Array`, transparent canvas), plus **`WebGPUMemoryGuard`** (3-tier hysteresis scaling `r.Streaming.PoolSize` & `r.ScreenPercentage` + `window.ueMemoryGuard`) |
 | **Windows Build, Proxy Bypass, Zero-Black-Frame & Domestic GPUs** | Standard UBT / 4 GiB default / WinINET proxy breaks `[::1]` ZenServer / 120s render-fence kill on hidden tabs | Windows UTF-8 (`chcp 65001`), **automatic loopback/`[::1]` ZenServer proxy bypass**, opt-in **Wasm EH** (`-WasmExceptions`), **`-WasmStripLinkDebugInfo`**, **16 GiB** Memory64, **`r.WebGPU.ZeroBlackFrame=1`**, **hidden-tab render-fence protection**, and tiered **Domestic GPU Performance Unlock** (`Performance` + `Conservative`, RenderBundles, 768 MB pool, Windows/UOS/Kylin launchers & `?compat=1` JSON export) |
 
@@ -165,6 +165,7 @@ End-to-end verified from Unreal Editor build/cook/package through live Chromium 
 - [Experimental WebGPU Nanite (Opt-In)](Engine/Platforms/Wasm/Docs/ExperimentalNanite.md)
 - [Web Package Lightweighting Guide (Instant-Play, OPFS & Prewarm Capture)](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
 - [Web Frontend Bridge (`WasmWebBridge`) & WebGPU Memory Guard](Engine/Platforms/Wasm/Docs/WebBridge.md)
+- [Zero-Python Rust Toolchain (`wasmforge-cli`, MIT/Apache-2.0)](Engine/Platforms/Wasm/Programs/wasmforge-cli/README.md)
 - [Zero-Black-Frame & Domestic GPU Compatibility](Engine/Platforms/Wasm/Docs/DomesticGPUCompatibility.md)
 - [Contributing Guide](CONTRIBUTING.md) & [Security Policy](SECURITY.md)
 
@@ -181,4 +182,4 @@ End-to-end verified from Unreal Editor build/cook/package through live Chromium 
 ## License
 
 - **Unreal Engine & Engine Modifications**: Licensed under the **Unreal Engine End User License Agreement** ([`LICENSE.md`](LICENSE.md)).
-- **`WasmNetGateway` (`Engine/Platforms/Wasm/Programs/WasmNetGateway/`)**: Independently dual-licensed under **MIT OR Apache-2.0**.
+- **`WasmNetGateway`** (`Engine/Platforms/Wasm/Programs/WasmNetGateway/`) & **`wasmforge-cli`** (`Engine/Platforms/Wasm/Programs/wasmforge-cli/`): Independently dual-licensed under **MIT OR Apache-2.0**.

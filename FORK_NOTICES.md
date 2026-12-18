@@ -16,6 +16,7 @@ Certain standalone tools created from scratch in this repository do not derive f
 | Component | Path | License | Notes |
 |---|---|---|---|
 | **WasmNetGateway** | `Engine/Platforms/Wasm/Programs/WasmNetGateway/` | MIT OR Apache-2.0 | Standalone Rust WebTransport (HTTP/3) + WebSocket UDP relay for browser multiplayer. Zero external fork dependencies. |
+| **wasmforge-cli** | `Engine/Platforms/Wasm/Programs/wasmforge-cli/` | MIT OR Apache-2.0 | Standalone single-binary Rust toolchain: zero-Python COOP/COEP server, PSO prewarm capture & packer, parallel Brotli-11 compressor, stage integrity checker, size analyzer, and `naga` WGSL static linter. |
 
 All other engine modifications under `Engine/` are Modified Code governed by `LICENSE.md`.
 
