@@ -1,0 +1,24 @@
+[package]
+name = "wasmforge-cli"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Standalone, zero-Python single-binary Rust toolchain for WasmForge / UE 5.9 WebAssembly + WebGPU: COOP/COEP server, one-click PSO prewarm capture & packer, parallel Brotli-11 compressor, stage integrity checker, size analyzer, and naga WGSL static linter."
+publish = false
+
+[dependencies]
+brotli = "7.0"
+clap = { version = "4.5", features = ["derive"] }
+naga = { version = "24.0", features = ["wgsl-in"] }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+tokio = { version = "1.43", features = ["rt-multi-thread", "net", "fs", "io-util", "time", "sync", "signal", "macros"] }
+walkdir = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
