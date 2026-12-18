@@ -1,0 +1,36 @@
+{
+  "name": "@wasmforge/sdk",
+  "version": "1.0.0",
+  "description": "Embeddable <wasmforge-viewport> Web Component, Vue 3 composable, React 18 hook, and TypeScript definitions for WasmForge / Unreal Engine 5.9 WebAssembly + WebGPU.",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "main": "./wasmforge-viewport.js",
+  "types": "./wasmforge-viewport.d.ts",
+  "exports": {
+    ".": {
+      "types": "./wasmforge-viewport.d.ts",
+      "import": "./wasmforge-viewport.js"
+    },
+    "./bridge": {
+      "types": "./wasmforge-bridge.d.ts"
+    },
+    "./react": {
+      "types": "./react.d.ts",
+      "import": "./react.js"
+    },
+    "./vue": {
+      "types": "./vue.d.ts",
+      "import": "./vue.js"
+    }
+  },
+  "files": [
+    "wasmforge-bridge.d.ts",
+    "wasmforge-viewport.js",
+    "wasmforge-viewport.d.ts",
+    "react.js",
+    "react.d.ts",
+    "vue.js",
+    "vue.d.ts",
+    "README.md"
+  ]
+}

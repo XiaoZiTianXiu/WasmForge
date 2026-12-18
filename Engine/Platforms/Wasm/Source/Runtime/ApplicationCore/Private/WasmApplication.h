@@ -14,6 +14,8 @@
 #include "GenericPlatform/ICursor.h"
 #include "WasmPlatformApplicationMisc.h"
 
+class FWasmTextInputMethodSystem;
+
 class FWasmWindow : public FGenericWindow
 {
 public:
@@ -94,6 +96,7 @@ public:
 	 *  then), then ticks them */
 	virtual void PollGameDeviceState(const float TimeDelta) override;
 	virtual bool IsGamepadAttached() const override;
+	virtual ITextInputMethodSystem* GetTextInputMethodSystem() override;
 
 	/** An input event as the browser reported it (filled by the Wasm callbacks, on the game thread) */
 	struct FEvent
@@ -118,6 +121,8 @@ public:
 	EWasmPageTextField PageTextField = EWasmPageTextField::None;
 	/** The keys whose key down the page text field took, until their key up */
 	TSet<int32> PageTextFieldKeysDown;
+	/** WasmForge: Browser CJK IME & mobile virtual keyboard system */
+	TUniquePtr<FWasmTextInputMethodSystem> TextInputMethodSystem;
 
 private:
 	/** Whether a key event belongs to the page text field alone (PageTextField), so Slate does not get it */

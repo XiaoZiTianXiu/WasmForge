@@ -4,6 +4,7 @@
 #include "WasmApplication.h"
 #include "WasmClipboard.h"
 #include "WasmGamepad.h"
+#include "WasmTextInputMethodSystem.h"
 #include "Features/IModularFeatures.h"
 #include "GenericPlatform/GenericWindowDefinition.h"
 #include "GenericPlatform/GenericApplicationMessageHandler.h"
@@ -239,6 +240,13 @@ namespace
 	bool OnKey(int EventType, const EmscriptenKeyboardEvent* Event, void*)
 	{
 		if (!GApplication)
+		{
+			return false;
+		}
+		// WasmForge IME: suppress browser IME composition placeholder keys (keyCode 229 / "Process")
+		// while CJK IME is composing; committed Unicode characters arrive via FWasmTextInputMethodSystem.
+		if (Event->keyCode == 229 || FCStringAnsi::Strcmp(Event->key, "Process") == 0
+			|| (EventType == EMSCRIPTEN_EVENT_KEYDOWN && FWasmTextInputMethodSystem::IsBrowserComposing()))
 		{
 			return false;
 		}
@@ -532,7 +540,14 @@ FWasmApplication::FWasmApplication()
 		[](void*) { WasmApplication_HoldCanvasTouches(); }, nullptr);
 	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 		[](void*) { WasmApplication_WatchLockLoss(int(UPTRINT(&BrowserEndedLocks))); }, nullptr);
-	UE_LOG(LogWasmInput, Display, TEXT("Wasm application: keyboard, mouse and wheel callbacks on the game thread (canvas scale %.2f)"), GCanvasScale);
+	TextInputMethodSystem = MakeUnique<FWasmTextInputMethodSystem>();
+	TextInputMethodSystem->Initialize();
+	UE_LOG(LogWasmInput, Display, TEXT("Wasm application: keyboard, mouse, IME and wheel callbacks on the game thread (canvas scale %.2f)"), GCanvasScale);
+}
+
+ITextInputMethodSystem* FWasmApplication::GetTextInputMethodSystem()
+{
+	return TextInputMethodSystem.Get();
 }
 
 /** Main thread: the canvas's CSS cursor */
@@ -690,6 +705,11 @@ void FWasmApplication::PumpMessages(const float TimeDelta)
 	// Mirrors the in-process clipboard setting for the page listener, which reads it at each key (WasmClipboard.h); the keys below
 	// read it again as they are handled, since an event before them can change it
 	UE::Wasm::Clipboard::UseInProcessClipboard();
+	// WasmForge: flush queued CJK IME compositions & mobile soft-keyboard commits on the GameThread
+	if (TextInputMethodSystem.IsValid())
+	{
+		TextInputMethodSystem->TickGameThread(MessageHandler);
+	}
 	if (Pending.Num() == 0)
 	{
 		return;

@@ -94,7 +94,46 @@ void AMyPlayerController::BeginPlay()
 
 ---
 
-## 2. `WebGPUMemoryGuard` (`WebGPURHI`)
+## 2. Embeddable `<wasmforge-viewport>` Web Component, React 18 & Vue 3 SDK
+
+For single-page applications (SPAs) such as React, Vue 3, or Next.js digital-twin consoles, mounting Unreal Engine directly in the host document makes it impossible to cleanly reclaim multi-gigabyte WebAssembly linear memory, WebGPU devices, and Emscripten pthread Web Workers on route navigation.
+
+WasmForge provides a zero-dependency `@wasmforge/sdk` package in [`Engine/Platforms/Wasm/Plugins/Runtime/WasmWebBridge/WebSDK/`](../Plugins/Runtime/WasmWebBridge/WebSDK/):
+
+- **Framework-agnostic Custom Element (`wasmforge-viewport.js`)**: mounts the UE stage inside a sandboxed same-origin `<iframe>` with a customizable `<slot name="loading">` splash shell and an automatic `postMessage` relay built directly into `wasmforge-bridge.js`.
+- **100% Safe Unmount (`unmount()`)**: requests clean UE teardown via `wasmforge:unmount`, resets the iframe to `about:blank`, and detaches it — forcing the browser to immediately reclaim all Wasm linear memory, pthread Workers, and WebGPU GPU resources when a React component or Vue route unmounts.
+- **Typed Framework Bindings**:
+  - **React 18+ (`@wasmforge/sdk/react`)**: `<WasmForgeViewport />` component + `useWasmForge()` hook (`ready`, `status`, `memoryGuard`, `opfs`, `send`, `sendBinary`, `sendFloats`, `on`, `onBinary`, `unmount`).
+  - **Vue 3 (`@wasmforge/sdk/vue`)**: `useWasmForge()` reactive composable (`ref`s + automatic `onUnmounted` teardown).
+
+```html
+<!-- Plain HTML / Custom Element -->
+<script type="module" src="./WebSDK/wasmforge-viewport.js"></script>
+<wasmforge-viewport id="vp" src="/ue-build/index.html" compat="auto" transparent>
+  <div slot="loading">Loading 3D Scene...</div>
+</wasmforge-viewport>
+<script type="module">
+  const vp = document.getElementById('vp');
+  vp.addEventListener('wasmforge-ready', () => vp.send('camera.flyTo', { target: 'Tower_A' }));
+  vp.on('telemetry', (data) => console.log('Telemetry:', data));
+</script>
+```
+
+See [`WebSDK/README.md`](../Plugins/Runtime/WasmWebBridge/WebSDK/README.md) for full React 18 and Vue 3 examples.
+
+---
+
+## 3. Native CJK IME & Mobile Virtual Keyboard (`FWasmTextInputMethodSystem` + `wasm-ime.js`)
+
+Stock Emscripten canvas key handlers drop non-ASCII input and cannot trigger Chinese/Japanese/Korean IME candidate windows or mobile soft keyboards. WasmForge implements a full UE `ITextInputMethodSystem` (`WasmTextInputMethodSystem.h/.cpp` inside `ApplicationCore`) paired with `wasm-ime.js`:
+
+- **Hidden Anchored `<input>` Overlay**: automatically activates whenever any Slate `SEditableText` / UMG `EditableTextBox` gains focus, tracks the Slate caret rect (`NotifyLayoutChanged`) so the OS IME candidate popup floats directly beside the in-engine text box, and blurs cleanly on deactivate.
+- **Full Composition Lifecycle**: bridges `compositionstart`, `compositionupdate` (live pre-edit underline inside Slate), `compositionend` (UTF-8 commit), and direct mobile virtual keyboard `input` events — while suppressing duplicate browser `keyCode == 229` / `"Process"` keydowns in `WasmApplication.cpp`.
+- **Memory64 & Thread Safe**: crosses `EM_JS` / `EMSCRIPTEN_KEEPALIVE` with `double` pointer ABI into a lock-free MPSC queue drained on the GameThread in `FWasmApplication::PumpMessages`.
+
+---
+
+## 4. `WebGPUMemoryGuard` (`WebGPURHI`)
 
 Long-running browser sessions (large open worlds, digital twins, rapid level switching) can hit browser tab memory limits before users notice. `WebGPUMemoryGuard` continuously tracks live WebGPU allocations (`FWebGPUTexture` + `FWebGPUBuffer` lock-free atomic counters) alongside the WebAssembly linear heap (`emscripten_get_heap_size()` vs `emscripten_get_heap_max()`).
 

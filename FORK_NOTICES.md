@@ -16,7 +16,8 @@ Certain standalone tools created from scratch in this repository do not derive f
 | Component | Path | License | Notes |
 |---|---|---|---|
 | **WasmNetGateway** | `Engine/Platforms/Wasm/Programs/WasmNetGateway/` | MIT OR Apache-2.0 | Standalone Rust WebTransport (HTTP/3) + WebSocket UDP relay for browser multiplayer. Zero external fork dependencies. |
-| **wasmforge-cli** | `Engine/Platforms/Wasm/Programs/wasmforge-cli/` | MIT OR Apache-2.0 | Standalone single-binary Rust toolchain: zero-Python COOP/COEP server, PSO prewarm capture & packer, parallel Brotli-11 compressor, stage integrity checker, size analyzer, and `naga` WGSL static linter. |
+| **wasmforge-cli** | `Engine/Platforms/Wasm/Programs/wasmforge-cli/` | MIT OR Apache-2.0 | Standalone single-binary Rust toolchain: zero-Python COOP/COEP server (with `--log-json` byte-range trace), PSO prewarm capture & `naga`-verified WGSL minifying packer, parallel Brotli-11 compressor, stage integrity checker, size analyzer, `naga` WGSL static linter, WFDP binary delta `diff`/`patch`, and IoStore `.utoc`/`.ucas` boot hot-zone `relayout`. |
+| **wasmforge-delta-wasm** | `Engine/Platforms/Wasm/Programs/wasmforge-delta-wasm/` | MIT OR Apache-2.0 | Standalone zero-dependency `no_std`-friendly Rust `wasm32` WFDP v1 binary delta decoder (`wf_delta_target_size` / `wf_delta_apply`) for browser OPFS hot-update patching. |
 
 All other engine modifications under `Engine/` are Modified Code governed by `LICENSE.md`.
 

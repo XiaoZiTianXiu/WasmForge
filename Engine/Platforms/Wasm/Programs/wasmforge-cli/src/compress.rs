@@ -21,6 +21,11 @@ pub struct CompressOptions {
     pub force: bool,
     pub threads: usize,
     pub refresh_cache_list: bool,
+    /// When true, matches UAT's WriteBrotliSiblings rules: skips .ucas/.ucas.body/.ucas.tail,
+    /// Manifest_*, .symbols, files < 1024 bytes, and deletes stale .br on skipped containers.
+    pub skip_containers: bool,
+    /// Additional stage-relative forward-slash paths to exclude (e.g., pieced containers).
+    pub exclude: Vec<String>,
 }
 
 impl Default for CompressOptions {
@@ -32,6 +37,8 @@ impl Default for CompressOptions {
             force: false,
             threads: 0,
             refresh_cache_list: true,
+            skip_containers: false,
+            exclude: Vec::new(),
         }
     }
 }
@@ -78,7 +85,7 @@ pub fn brotli_decompress_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn should_compress_file(stage: &Path, path: &Path) -> bool {
+fn should_compress_file(stage: &Path, path: &Path, opts: &CompressOptions) -> bool {
     let name = match path.file_name().and_then(|s| s.to_str()) {
         Some(n) => n,
         None => return false,
@@ -92,6 +99,7 @@ fn should_compress_file(stage: &Path, path: &Path) -> bool {
         || lower.ends_with(".br")
         || lower.ends_with(".tmp")
         || lower.ends_with(".lock")
+        || lower.ends_with(".symbols")
         || lower.ends_with(".png")
         || lower.ends_with(".jpg")
         || lower.ends_with(".jpeg")
@@ -105,18 +113,36 @@ fn should_compress_file(stage: &Path, path: &Path) -> bool {
     {
         return false;
     }
-    // Skip tiny files (< 256 bytes) where Brotli header overhead negates savings
+    let rel = rel_url(stage, path).unwrap_or_default();
+    if rel.eq_ignore_ascii_case("wasm-cache.json") {
+        return false;
+    }
+    if opts.skip_containers {
+        let is_container = lower.ends_with(".ucas")
+            || lower.ends_with(".ucas.body")
+            || lower.ends_with(".ucas.tail");
+        let is_excluded = opts.exclude.iter().any(|e| e == &rel);
+        if is_container || is_excluded || rel.starts_with("Manifest_") {
+            let stale_br = br_path_for(path);
+            if stale_br.exists() {
+                let _ = fs::remove_file(&stale_br);
+            }
+            return false;
+        }
+    }
+    let min_bytes = if opts.skip_containers { 1024 } else { 256 };
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() < 256 {
+    if !meta.is_file() {
         return false;
     }
-    // Skip root bookkeeping files never served
-    if let Some(rel) = rel_url(stage, path) {
-        if rel.eq_ignore_ascii_case("wasm-cache.json") {
-            return false;
+    if meta.len() < min_bytes {
+        let stale_br = br_path_for(path);
+        if stale_br.exists() {
+            let _ = fs::remove_file(&stale_br);
         }
+        return false;
     }
     true
 }
@@ -150,7 +176,7 @@ pub fn compress_stage(stage: &Path, opts: &CompressOptions) -> Result<CompressRe
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
-        .filter(|p| should_compress_file(stage, p))
+        .filter(|p| should_compress_file(stage, p, opts))
         .collect();
 
     // Sort largest files first so rayon schedules long-running .wasm/.ucas tasks immediately (better CPU utilization)

@@ -216,6 +216,7 @@ pub struct PackOptions {
     pub in_flight: u32,
     pub module_kb_per_frame: u32,
     pub max_pipelines: usize,
+    pub minify_wgsl: bool,
 }
 
 impl Default for PackOptions {
@@ -225,6 +226,7 @@ impl Default for PackOptions {
             in_flight: 16,
             module_kb_per_frame: 128,
             max_pipelines: 0,
+            minify_wgsl: true,
         }
     }
 }
@@ -448,7 +450,16 @@ pub fn build_pack(
         ids.into_iter()
             .map(|id| {
                 let c = &first[id];
-                json!({ "id": c.id, "desc": c.desc.as_ref().unwrap() })
+                let mut desc = c.desc.as_ref().unwrap().clone();
+                if kind == "module" && opts.minify_wgsl {
+                    if let Some(obj) = desc.as_object_mut() {
+                        if let Some(code) = obj.get("code").and_then(|v| v.as_str()) {
+                            let minified = crate::wgsl::minify_wgsl(code);
+                            obj.insert("code".to_string(), Value::String(minified));
+                        }
+                    }
+                }
+                json!({ "id": c.id, "desc": desc })
             })
             .collect()
     };

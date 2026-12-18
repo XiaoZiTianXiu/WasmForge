@@ -48,6 +48,8 @@
     misses: 0,
     storedBlobs: 0,
     mirroredFiles: 0,
+    deltaPatchedFiles: 0,
+    deltaSavedBytes: 0,
     lastReconcileMs: 0,
     lastError: '',
   };
@@ -101,8 +103,74 @@
     return String(sha1).toLowerCase() + '.bin';
   }
 
+  // Applies a WFDP v1 binary delta patch from an existing OPFS base blob into a new target blob,
+  // verifying target SHA-1 via WebCrypto before committing into OPFS.
+  async function applyWfdpDelta(dirs, baseHash, targetHash, patchEntry) {
+    try {
+      const baseHandle = await dirs.blobsDir.getFileHandle(blobName(baseHash));
+      const baseFile = await baseHandle.getFile();
+      if (patchEntry.baseSize && baseFile.size !== patchEntry.baseSize) return false;
+      const resp = await fetch(patchEntry.url, { credentials: 'same-origin' });
+      if (!resp.ok) return false;
+      const patchBuf = new Uint8Array(await resp.arrayBuffer());
+      if (patchBuf.byteLength < 64) return false;
+      // Check "WFDP" magic + version 1
+      if (patchBuf[0] !== 0x57 || patchBuf[1] !== 0x46 || patchBuf[2] !== 0x44 || patchBuf[3] !== 0x50) return false;
+      const dv = new DataView(patchBuf.buffer, patchBuf.byteOffset, patchBuf.byteLength);
+      if (dv.getUint32(4, true) !== 1) return false;
+      const baseSize = Number(dv.getBigUint64(8, true));
+      const targetSize = Number(dv.getBigUint64(16, true));
+      if (baseFile.size !== baseSize || (patchEntry.targetSize && targetSize !== patchEntry.targetSize)) return false;
+      if (!(await hasQuotaFor(targetSize))) return false;
+
+      const baseBytes = new Uint8Array(await baseFile.arrayBuffer());
+      const out = new Uint8Array(targetSize);
+      let pos = 64;
+      let outPos = 0;
+      while (pos < patchBuf.byteLength) {
+        const op = patchBuf[pos++];
+        if (op === 1) { // OP_COPY
+          const offset = Number(dv.getBigUint64(pos, true));
+          const len = dv.getUint32(pos + 8, true);
+          pos += 12;
+          if (offset + len > baseBytes.byteLength || outPos + len > targetSize) return false;
+          out.set(baseBytes.subarray(offset, offset + len), outPos);
+          outPos += len;
+        } else if (op === 2) { // OP_INSERT
+          const len = dv.getUint32(pos, true);
+          pos += 4;
+          if (pos + len > patchBuf.byteLength || outPos + len > targetSize) return false;
+          out.set(patchBuf.subarray(pos, pos + len), outPos);
+          pos += len;
+          outPos += len;
+        } else {
+          return false;
+        }
+      }
+      if (outPos !== targetSize) return false;
+
+      if (window.crypto && crypto.subtle) {
+        const dig = await crypto.subtle.digest('SHA-1', out);
+        const hex = Array.from(new Uint8Array(dig)).map((b) => b.toString(16).padStart(2, '0')).join('');
+        if (hex !== targetHash.toLowerCase()) return false;
+      }
+
+      const targetHandle = await dirs.blobsDir.getFileHandle(blobName(targetHash), { create: true });
+      const writable = await targetHandle.createWritable();
+      await writable.write(out);
+      await writable.close();
+      stats.deltaPatchedFiles++;
+      stats.deltaSavedBytes += Math.max(0, targetSize - (patchEntry.patchBrBytes || patchBuf.byteLength));
+      return true;
+    } catch (e) {
+      stats.lastError = String((e && e.message) || e);
+      return false;
+    }
+  }
+
   // Reconcile OPFS content-addressed blobs against the build's wasm-cache.json list:
-  // keeps every matching sha1 blob untouched and deletes only obsolete hashes from older builds.
+  // 1) Optionally applies WFDP binary delta patches (wasm-delta.json) from existing old blobs before pruning.
+  // 2) Keeps every matching sha1 blob untouched and deletes only obsolete hashes from older builds.
   async function reconcile(files) {
     if (!enabled || !Array.isArray(files)) return stats;
     const t0 = performance.now();
@@ -119,35 +187,66 @@
       totalBytes += Number(entry.size) || 0;
     }
 
-    const present = new Map();
-    let pruned = 0;
+    // First inventory existing OPFS blobs (before pruning, so old hashes can serve as delta patch bases!)
+    const existing = new Map();
+    const invalidNames = [];
     try {
       for await (const [name, handle] of dirs.blobsDir.entries()) {
         if (!handle || handle.kind !== 'file') continue;
         if (!name.endsWith('.bin')) {
-          try { await dirs.blobsDir.removeEntry(name); pruned++; } catch (e) {}
+          invalidNames.push(name);
           continue;
         }
         const hash = name.slice(0, -4).toLowerCase();
-        if (!wanted.has(hash)) {
-          try { await dirs.blobsDir.removeEntry(name); pruned++; } catch (e) {}
-          continue;
-        }
         try {
           const f = await handle.getFile();
-          const expectedSize = wanted.get(hash).size;
-          if (expectedSize > 0 && f.size !== expectedSize) {
-            await dirs.blobsDir.removeEntry(name);
-            pruned++;
-            continue;
-          }
-          present.set(hash, f.size);
+          existing.set(hash, f.size);
         } catch (e) {
-          try { await dirs.blobsDir.removeEntry(name); pruned++; } catch (_) {}
+          invalidNames.push(name);
         }
       }
     } catch (e) {
       stats.lastError = String((e && e.message) || e);
+    }
+
+    // Attempt binary delta patching for any missing wanted hash whose baseSha1 is warm in OPFS
+    if (existing.size > 0) {
+      try {
+        const deltaResp = await fetch('wasm-delta.json', { cache: 'no-cache' });
+        if (deltaResp.ok) {
+          const deltaManifest = await deltaResp.json();
+          const patches = (deltaManifest && deltaManifest.patches) || {};
+          for (const [targetHash, info] of wanted.entries()) {
+            if (existing.has(targetHash)) continue;
+            const patch = patches[targetHash];
+            if (!patch || !patch.baseSha1 || !patch.url) continue;
+            const baseHash = String(patch.baseSha1).toLowerCase();
+            if (!existing.has(baseHash)) continue;
+            if (await applyWfdpDelta(dirs, baseHash, targetHash, patch)) {
+              existing.set(targetHash, info.size);
+              console.log(`PAGE OPFS_DELTA_PATCHED ${info.url} (${(patch.patchBrBytes / 1024).toFixed(1)} KiB patch -> ${(info.size / (1024 * 1024)).toFixed(1)} MiB)`);
+            }
+          }
+        }
+      } catch (e) { /* wasm-delta.json is optional */ }
+    }
+
+    const present = new Map();
+    let pruned = 0;
+    for (const bad of invalidNames) {
+      try { await dirs.blobsDir.removeEntry(bad); pruned++; } catch (e) {}
+    }
+    for (const [hash, size] of existing.entries()) {
+      if (!wanted.has(hash)) {
+        try { await dirs.blobsDir.removeEntry(blobName(hash)); pruned++; } catch (e) {}
+        continue;
+      }
+      const expectedSize = wanted.get(hash).size;
+      if (expectedSize > 0 && size !== expectedSize) {
+        try { await dirs.blobsDir.removeEntry(blobName(hash)); pruned++; } catch (e) {}
+        continue;
+      }
+      present.set(hash, size);
     }
 
     knownHashes = new Set(present.keys());

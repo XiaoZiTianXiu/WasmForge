@@ -149,6 +149,110 @@ fn lint_single(unit: &ShaderUnit) -> Vec<WgslFinding> {
     findings
 }
 
+/// Semantics-preserving WGSL minifier: strips line comments (`//`) and nested block comments (`/* ... */`),
+/// collapses redundant whitespace, and removes unnecessary spaces around safe punctuation tokens.
+/// Always validates the minified output with `naga::front::wgsl::parse_str`; if parsing fails on any
+/// experimental extension syntax, returns the original `source` unchanged.
+pub fn minify_wgsl(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut stripped = String::with_capacity(len);
+    let mut i = 0;
+    let mut block_depth = 0usize;
+
+    while i < len {
+        if block_depth > 0 {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 {
+                    stripped.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            stripped.push('\n');
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        // Preserve UTF-8 characters safely
+        let ch = source[i..].chars().next().unwrap();
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Token-aware whitespace compaction: preserve single spaces between adjacent word chars
+    // and between operators that could merge (e.g. `- -`, `+ +`, `/ *`, `< <`, `> >`).
+    let mut out = String::with_capacity(stripped.len());
+    let mut pending_space = false;
+    let mut last_byte: Option<u8> = None;
+
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+    let could_merge_op = |a: u8, b: u8| {
+        matches!(
+            (a, b),
+            (b'-', b'-')
+                | (b'+', b'+')
+                | (b'/', b'/')
+                | (b'/', b'*')
+                | (b'*', b'/')
+                | (b'<', b'<')
+                | (b'<', b'=')
+                | (b'>', b'>')
+                | (b'>', b'=')
+                | (b'&', b'&')
+                | (b'|', b'|')
+                | (b'=', b'=')
+                | (b'!', b'=')
+                | (b'-', b'>')
+        )
+    };
+
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            if last_byte.is_some() {
+                pending_space = true;
+            }
+            continue;
+        }
+        let next_b = if ch.is_ascii() { ch as u8 } else { b'_' };
+        if pending_space {
+            if let Some(prev) = last_byte {
+                if (is_word(prev) && is_word(next_b)) || could_merge_op(prev, next_b) {
+                    out.push(' ');
+                }
+            }
+            pending_space = false;
+        }
+        out.push(ch);
+        last_byte = Some(next_b);
+    }
+
+    if out.len() >= source.len() {
+        return source.to_string();
+    }
+    // Verify with naga parser so we never risk shipping malformed WGSL
+    if wgsl::parse_str(&out).is_ok() {
+        out
+    } else {
+        source.to_string()
+    }
+}
+
 pub fn lint_wgsl(target: &Path) -> Result<WgslLintReport, String> {
     let t0 = Instant::now();
     let units = collect_units(target)?;
@@ -188,6 +292,11 @@ mod tests {
         let r_bad = lint_wgsl(&bad).unwrap();
         assert_eq!(r_bad.modules_checked, 1);
         assert!(r_bad.errors >= 1);
+
+        let verbose = "// header comment\n/* nested /* block */ comment */\n@compute @workgroup_size(1, 1, 1)\nfn main(@builtin(global_invocation_id) id : vec3<u32>) {\n    let a : u32 = id.x + 1u;\n    _ = a;\n}\n";
+        let min = minify_wgsl(verbose);
+        assert!(min.len() < verbose.len() * 3 / 4, "expected >25% shrink: {min}");
+        assert!(wgsl::parse_str(&min).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }

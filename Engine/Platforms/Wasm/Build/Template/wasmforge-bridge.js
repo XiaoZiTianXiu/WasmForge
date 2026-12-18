@@ -173,6 +173,7 @@
       window.dispatchEvent(new CustomEvent('wasmforge-message', {
         detail: { channel, data: parsed, raw: rawPayload },
       }));
+      postToParent({ kind: 'message', channel, data: parsed, raw: rawPayload });
     },
 
     _onEngineBinary(channel, bytes) {
@@ -181,6 +182,8 @@
       window.dispatchEvent(new CustomEvent('wasmforge-binary', {
         detail: { channel, bytes: u8 },
       }));
+      const copy = new Uint8Array(u8);
+      postToParent({ kind: 'binary', channel, buffer: copy.buffer }, [copy.buffer]);
     },
 
     _onEngineReady(rawMetadata) {
@@ -191,8 +194,49 @@
         if (resolveReady) resolveReady(parsed);
       }
       window.dispatchEvent(new CustomEvent('wasmforge-ready', { detail: parsed }));
+      postToParent({ kind: 'ready', metadata: parsed });
     },
   };
+
+  // Transparent same-origin iframe relay for <wasmforge-viewport> host apps (Vue 3 / React 18 / Next.js)
+  const inIframe = (() => { try { return typeof window !== 'undefined' && window.parent && window.parent !== window; } catch (e) { return false; } })();
+  function postToParent(payload, transfer) {
+    if (!inIframe) return;
+    try {
+      const targetOrigin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '*';
+      window.parent.postMessage(Object.assign({ __wasmforge: 1, dir: 'ue->host' }, payload), targetOrigin, transfer || []);
+    } catch (e) { /* detached parent */ }
+  }
+
+  if (inIframe) {
+    window.addEventListener('message', (ev) => {
+      try {
+        if (typeof location !== 'undefined' && location.origin && location.origin !== 'null' && ev.origin !== location.origin) return;
+        const msg = ev.data;
+        if (!msg || msg.__wasmforge !== 1 || msg.dir !== 'host->ue') return;
+        if (msg.kind === 'text' && typeof msg.channel === 'string') {
+          bridge.send(msg.channel, msg.payload);
+        } else if (msg.kind === 'binary' && typeof msg.channel === 'string' && msg.buffer) {
+          bridge.sendBinary(msg.channel, new Uint8Array(msg.buffer));
+        } else if (msg.kind === 'unmount') {
+          if (transport) {
+            try { bridge.send('__wasmforge.unmount', { reason: msg.reason || 'host-unmount' }); } catch (e) {}
+          }
+          window.dispatchEvent(new CustomEvent('wasmforge-host-unmount'));
+        }
+      } catch (e) { /* ignore malformed host message */ }
+    });
+    // Relay 1 Hz OPFS & WebGPUMemoryGuard telemetry to <wasmforge-viewport> loading/HUD overlays
+    setInterval(() => {
+      postToParent({
+        kind: 'telemetry',
+        ready: readyResolved,
+        attached: !!transport,
+        opfs: window.ueOpfsStats || null,
+        memoryGuard: window.ueMemoryGuard || null,
+      });
+    }, 1000);
+  }
 
   // Fallback: if a project doesn't explicitly call NotifyWebReady(), resolve when the engine signals 'ue-ready'
   window.addEventListener('ue-ready', () => {
@@ -200,6 +244,7 @@
       readyResolved = true;
       readyMetadata = { source: 'ue-ready' };
       if (resolveReady) resolveReady(readyMetadata);
+      postToParent({ kind: 'ready', metadata: readyMetadata });
     }
   }, { once: true });
 

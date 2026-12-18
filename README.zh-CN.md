@@ -29,8 +29,8 @@ Epic Games 在 `UE 5.9.0-release` 中正式引入了官方 `Engine/Platforms/Was
 | **浏览器多人联机传输** | 仅含开发用 Python WebSocket 脚本（`ws_relay.py`） | **`SocketSubsystemWasm` 升级为 HTTP/3 WebTransport 不可靠数据报优先 + WS/WSS 自动回退**，配套纯标准 Rust 独立中继网关 **`WasmNetGateway`**（MIT/Apache-2.0，零第三方 Fork 依赖） |
 | **浏览器原生 `<video>` 视频材质** | 仅支持商业 Bink Media | Clean-Room **`WasmBrowserMedia`** 插件：原生硬件解码 MP4 / WebM / HLS / DASH 直出 `UMediaPlayer` 与 `UMediaTexture` |
 | **UE5 插件大生态兼容** | 核心插件 + GeoReferencing / CommonUI / Bink | 扩展 **`Water`** GPU QuadTree、**`PCG`** StaticMesh DI、**`Niagara`** StaticMesh 与 2D/3D 流体网格、**`ChaosFlesh`**、**`Interchange`** 运行时导入、**`GLTFExporter`**、**`MikkTSpace`**、**`ACLPlugin`**、**`RigLogic`** |
-| **秒开预设、OPFS 差分缓存与 Rust 单文件工具链** | 需手工配置分包与轻量化 / 仅 Cache Storage / 强依赖 Python | 编辑器一键 **`InstantPlayPreset`**（Balanced/Lossless）、**OPFS 内容寻址差分缓存**（`wasm-opfs-cache.js` 按 `sha1` 增量更新）、**一键 PSO 预热抓包自动回写**，以及独立纯 Rust **`wasmforge-cli`**（MIT/Apache-2.0，零 Python 归档直启服务、多核并行 Brotli、550 MB 产物 **`0.21s`** 完整性校验与 `naga` WGSL 静态检测） |
-| **Web 前端双向通信桥与显存水位守卫** | 无内置 JS/TS 通信桥 / 显存与线性堆无动态水位保护易 OOM | Clean-Room **`WasmWebBridge`** 插件（`UWasmWebBridgeSubsystem`）+ **`window.wasmforge` JS/TS SDK**（支持未就绪队列、JSON 与 `Float32Array` 二进制传输、透明画布），以及 **`WebGPUMemoryGuard`** 三级滞回显存/堆水位守卫（自动平滑缩放 `r.Streaming.PoolSize` 与 `r.ScreenPercentage`，实时暴露 `window.ueMemoryGuard`） |
+| **秒开预设、OPFS 增量热更与 Rust 单文件工具链** | 需手工配置分包与轻量化 / 仅 Cache Storage / 强依赖 Python / 顺序单核 Brotli | 编辑器一键 **`InstantPlayPreset`**（Balanced/Lossless）、**OPFS 内容寻址缓存 + `WFDP` 二进制差分热更**（`wasm-opfs-cache.js` + `wasmforge-delta-wasm`）、**一键 PSO 预热抓包（内置 `naga` 校验 WGSL 压缩 + 打包后自动 `wgsl-lint`）**，以及独立纯 Rust **`wasmforge-cli`**（MIT/Apache-2.0：直接入 UAT 打包的多核并行 Brotli 将 550 MB Lyra 压缩压至 **`3.91s`**、零 Python 服务与 `--log-json` 追踪、`0.21s` 校验、`diff`/`patch` 与 IoStore `.utoc`/`.ucas` 启动热区 `relayout` 重排） |
+| **Web 前端组件、中文 IME 与显存水位守卫** | 无内置 JS/TS 通信桥 / 无法输入中文与调起移动端键盘 / 显存易 OOM | Clean-Room **`WasmWebBridge`** 插件（`UWasmWebBridgeSubsystem`）+ **`@wasmforge/sdk`**（`<wasmforge-viewport>` Web Component、100% 内存回收安全卸载、React 18 Hook 与 Vue 3 Composable）、**原生中日韩 IME 与移动端软键盘桥接**（`FWasmTextInputMethodSystem` + `wasm-ime.js`），以及 **`WebGPUMemoryGuard`** 三级滞回显存/堆水位守卫（自动平滑缩放 `r.Streaming.PoolSize` 与 `r.ScreenPercentage`，暴露 `window.ueMemoryGuard`） |
 | **Windows 构建、代理自动绕过、零黑块与国产显卡全适配** | 标准 UBT / WinINET 代理拦截 `[::1]` ZenServer / 后台切页 120s 栅栏崩溃 / 仅识别海外主流卡 | UTF-8 构建（`chcp 65001`）、**本机回环/`[::1]` ZenServer 自动绕过系统代理**、`-WasmExceptions` 异常保护、`-WasmStripLinkDebugInfo`、**16 GiB** Memory64、**`r.WebGPU.ZeroBlackFrame=1` 零黑块**、**后台标签页渲染栅栏保活**，以及摩尔线程/景嘉微/格兰菲/兆芯/芯动风华/华为马良/龙芯等**国产显卡分级性能释放**与 `?compat=1` 诊断包导出 |
 
 ---
@@ -180,4 +180,4 @@ flowchart LR
 
 ## 开源许可说明
 - **Unreal Engine 引擎本体与修改代码**：遵循 **Unreal Engine End User License Agreement**（[`LICENSE.md`](LICENSE.md)）。
-- **`WasmNetGateway`**（`Engine/Platforms/Wasm/Programs/WasmNetGateway/`）与 **`wasmforge-cli`**（`Engine/Platforms/Wasm/Programs/wasmforge-cli/`）：独立采用 **MIT OR Apache-2.0** 双许可。
+- **`WasmNetGateway`**（`Engine/Platforms/Wasm/Programs/WasmNetGateway/`）、**`wasmforge-cli`**（`Engine/Platforms/Wasm/Programs/wasmforge-cli/`）与 **`wasmforge-delta-wasm`**（`Engine/Platforms/Wasm/Programs/wasmforge-delta-wasm/`）：独立采用 **MIT OR Apache-2.0** 双许可。

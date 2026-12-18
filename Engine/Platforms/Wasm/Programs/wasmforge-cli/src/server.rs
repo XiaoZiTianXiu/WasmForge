@@ -52,6 +52,7 @@ pub struct ServeConfig {
     pub serve_any_file: bool,
     pub immutable: bool,
     pub allow_hosts: Vec<String>,
+    pub log_json: Option<PathBuf>,
     pub prewarm: Option<PrewarmConfig>,
 }
 
@@ -121,6 +122,7 @@ struct ServerState {
     immutable: bool,
     allow_hosts: HashSet<String>,
     sessions: Option<SessionTracker>,
+    log_json: Option<Mutex<fs::File>>,
     prewarm: Option<PrewarmConfig>,
     prewarm_lock: Mutex<()>,
     shutdown: Notify,
@@ -200,6 +202,14 @@ impl ServerState {
                 }
             }
         }
+        // Allow WasmForge binary delta patches listed in wasm-delta.json
+        if rel_str.starts_with("patches/") && rel_str.ends_with(".wfdelta") {
+            if let Ok(text) = fs::read_to_string(self.root.join("wasm-delta.json")) {
+                if text.contains(&rel_str) {
+                    return true;
+                }
+            }
+        }
         // Allow game binaries when kill switch {"sw":"off"} is active
         if rel_str.contains("/Binaries/Wasm/")
             && (rel_str.ends_with(".js") || rel_str.ends_with(".wasm"))
@@ -244,6 +254,23 @@ pub async fn run_server(cfg: ServeConfig) -> Result<(), String> {
         .collect();
     allow_hosts.insert(cfg.bind.to_ascii_lowercase());
 
+    let log_json_file = match &cfg.log_json {
+        Some(p) => {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .map_err(|e| format!("failed to open --log-json {}: {e}", p.display()))?;
+            Some(Mutex::new(f))
+        }
+        None => None,
+    };
+
     let state = Arc::new(ServerState {
         root: root.clone(),
         bind: cfg.bind.clone(),
@@ -252,6 +279,7 @@ pub async fn run_server(cfg: ServeConfig) -> Result<(), String> {
         immutable: cfg.immutable,
         allow_hosts,
         sessions: cfg.exit_after_session_s.map(|_| SessionTracker::new()),
+        log_json: log_json_file,
         prewarm: cfg.prewarm.clone(),
         prewarm_lock: Mutex::new(()),
         shutdown: Notify::new(),
@@ -317,6 +345,7 @@ pub async fn run_server_on_listener(
         immutable: cfg.immutable,
         allow_hosts: HashSet::new(),
         sessions: cfg.exit_after_session_s.map(|_| SessionTracker::new()),
+        log_json: None,
         prewarm: cfg.prewarm,
         prewarm_lock: Mutex::new(()),
         shutdown: Notify::new(),
@@ -740,6 +769,7 @@ async fn serve_file(
         stream.write_all(hdr.as_bytes()).await?;
         if !head_only {
             stream_file_slice(stream, &canonical, start, len).await?;
+            record_trace(state, &rel, Some((start, end)), len);
         }
         return Ok(());
     }
@@ -777,8 +807,28 @@ async fn serve_file(
     stream.write_all(hdr.as_bytes()).await?;
     if !head_only {
         stream_file_slice(stream, &serve_path, 0, len).await?;
+        record_trace(state, &rel, None, len);
     }
     Ok(())
+}
+
+fn record_trace(state: &ServerState, rel: &Path, range: Option<(u64, u64)>, bytes: u64) {
+    let Some(ref lock) = state.log_json else {
+        return;
+    };
+    let rel_str = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let line = match range {
+        Some((s, e)) => serde_json::json!({ "path": rel_str, "range": [s, e], "bytes": bytes }),
+        None => serde_json::json!({ "path": rel_str, "bytes": bytes }),
+    };
+    if let Ok(mut f) = lock.lock() {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
 }
 
 async fn stream_file_slice(
@@ -917,6 +967,7 @@ mod tests {
             serve_any_file: false,
             immutable: false,
             allow_hosts: vec![],
+            log_json: None,
             prewarm: Some(PrewarmConfig {
                 project_dir: Some(proj.clone()),
                 out_dir: None,

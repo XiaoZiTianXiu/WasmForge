@@ -39,6 +39,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test standalone wasmforge-cli (serve, prewarm, compress, check, analyze, wgsl-lint)
+      - name: Test standalone wasmforge-cli (serve, prewarm, compress, check, analyze, wgsl-lint, diff/patch, relayout)
         working-directory: Engine/Platforms/Wasm/Programs/wasmforge-cli
+        run: cargo test --locked || cargo test
+      - name: Test standalone wasmforge-delta-wasm (WFDP binary delta patcher)
+        working-directory: Engine/Platforms/Wasm/Programs/wasmforge-delta-wasm
         run: cargo test --locked || cargo test

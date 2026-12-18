@@ -3,7 +3,9 @@
 mod analyze;
 mod check;
 mod compress;
+mod delta;
 mod prewarm;
+mod relayout;
 mod server;
 mod util;
 mod wgsl;
@@ -52,6 +54,9 @@ enum Commands {
         /// Additional allowed Host names (anti-DNS-rebinding allowlist)
         #[arg(long)]
         allow_host: Vec<String>,
+        /// Append NDJSON request/byte-range log lines to this file (input for `wasmforge-cli relayout --trace`)
+        #[arg(long)]
+        log_json: Option<PathBuf>,
     },
 
     /// WebGPU PSO prewarm capture server & offline packer (replaces prewarm_pack.py + WasmPrewarmCapture.py)
@@ -83,6 +88,12 @@ enum Commands {
         /// Do not update "br" byte counts inside wasm-cache.json
         #[arg(long)]
         no_refresh_cache: bool,
+        /// Match UAT WriteBrotliSiblings rules: skip .ucas containers, Manifest_*, files < 1024 B
+        #[arg(long)]
+        skip_containers: bool,
+        /// Additional stage-relative paths to exclude (repeatable)
+        #[arg(long)]
+        exclude: Vec<String>,
         /// Output report as JSON
         #[arg(long)]
         json: bool,
@@ -117,6 +128,49 @@ enum Commands {
         #[arg(long)]
         deny_warnings: bool,
     },
+
+    /// Generate WFDP binary delta patches (patches/*.wfdelta + wasm-delta.json) between two staged builds for OPFS hot updates
+    Diff {
+        /// Previous staged Wasm directory (v1)
+        #[arg(long)]
+        old: PathBuf,
+        /// New staged Wasm directory (v2)
+        #[arg(long)]
+        new: PathBuf,
+        /// Output stage directory receiving patches/ and wasm-delta.json (defaults to --new)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Brotli compression quality for .wfdelta.br sidecars (1-11)
+        #[arg(long, default_value_t = 11)]
+        quality: u32,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Apply a WFDP binary delta patch offline and verify cryptographic SHA-1 digests
+    Patch {
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long)]
+        patch: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Reorder IoStore (.ucas/.utoc) physical blocks so boot-hot blocks sit at byte offset 0 (ready for UAT -WasmRelayoutDir=)
+    Relayout {
+        /// Staged Wasm directory containing Content/Paks/*.ucas + .utoc
+        #[arg(long)]
+        stage: PathBuf,
+        /// Optional NDJSON byte-range trace log captured by `serve --log-json`; omitted uses static boot heuristic
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        /// Output directory receiving relaid .ucas/.utoc pairs (pass to UAT as -WasmRelayoutDir=<out>)
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -145,6 +199,9 @@ enum PrewarmAction {
         no_browser: bool,
         #[arg(long)]
         auto_exit: bool,
+        /// Disable naga-verified WGSL comment/whitespace minification inside the packed prewarm JSON
+        #[arg(long)]
+        no_minify_wgsl: bool,
     },
     /// Pack one or more webgpu-capture.json files offline and optionally install into --stage
     Pack {
@@ -167,6 +224,9 @@ enum PrewarmAction {
         /// Also install the generated pack directly into --stage
         #[arg(long)]
         install: bool,
+        /// Disable naga-verified WGSL comment/whitespace minification inside the packed prewarm JSON
+        #[arg(long)]
+        no_minify_wgsl: bool,
     },
 }
 
@@ -194,6 +254,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             serve_any_file,
             immutable,
             allow_host,
+            log_json,
         } => {
             server::run_server(server::ServeConfig {
                 root,
@@ -205,6 +266,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 serve_any_file,
                 immutable,
                 allow_hosts: allow_host,
+                log_json,
                 prewarm: None,
             })
             .await?;
@@ -223,6 +285,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 after_ready,
                 no_browser,
                 auto_exit,
+                no_minify_wgsl,
             } => {
                 if !stage.join("wasm-cache.json").is_file() {
                     return Err(format!(
@@ -255,11 +318,13 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     serve_any_file: false,
                     immutable: false,
                     allow_hosts: vec![],
+                    log_json: None,
                     prewarm: Some(server::PrewarmConfig {
                         project_dir,
                         out_dir,
                         pack_opts: prewarm::PackOptions {
                             after_ready_s: after_ready,
+                            minify_wgsl: !no_minify_wgsl,
                             ..Default::default()
                         },
                         auto_exit,
@@ -278,6 +343,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 module_kb_per_frame,
                 max_pipelines,
                 install,
+                no_minify_wgsl,
             } => {
                 if captures.is_empty() {
                     return Err("provide at least one capture JSON file".to_string());
@@ -306,6 +372,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     in_flight,
                     module_kb_per_frame,
                     max_pipelines,
+                    minify_wgsl: !no_minify_wgsl,
                 };
                 let (pack, resolved_tier, fmt) = prewarm::build_pack(&cap_vals, &stamp, &opts)?;
                 let pack_file = format!("WebGPUPrewarm-{fmt}.json");
@@ -349,6 +416,8 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             force,
             threads,
             no_refresh_cache,
+            skip_containers,
+            exclude,
             json,
         } => {
             let report = compress::compress_stage(
@@ -360,6 +429,8 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     force,
                     threads,
                     refresh_cache_list: !no_refresh_cache,
+                    skip_containers,
+                    exclude,
                 },
             )?;
             if json {
@@ -455,6 +526,93 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+
+        Commands::Diff {
+            old,
+            new,
+            out,
+            quality,
+            json,
+        } => {
+            let out_dir = out.unwrap_or_else(|| new.clone());
+            let report = delta::diff_stages(&old, &new, &out_dir, quality)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                let target_mb = report.total_target_wire_bytes as f64 / (1024.0 * 1024.0);
+                let patch_mb = report.total_patch_wire_bytes as f64 / (1024.0 * 1024.0);
+                let saved_pct = if report.total_target_wire_bytes > 0 {
+                    (1.0 - (report.total_patch_wire_bytes as f64 / report.total_target_wire_bytes as f64)) * 100.0
+                } else {
+                    0.0
+                };
+                println!(
+                    "wasmforge-cli diff: created {} delta patches (unchanged={}, skipped={}) | wire {:.2} MiB -> {:.2} MiB (-{:.1}%)",
+                    report.patches_created,
+                    report.skipped_unchanged,
+                    report.skipped_not_smaller,
+                    target_mb,
+                    patch_mb,
+                    saved_pct
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Patch { base, patch, out } => {
+            let base_bytes = fs::read(&base).map_err(|e| format!("read {}: {e}", base.display()))?;
+            let patch_bytes = fs::read(&patch).map_err(|e| format!("read {}: {e}", patch.display()))?;
+            let rebuilt = delta::apply_delta(&base_bytes, &patch_bytes)?;
+            util::atomic_write(&out, &rebuilt)
+                .map_err(|e| format!("write {}: {e}", out.display()))?;
+            println!(
+                "wasmforge-cli patch: reconstructed {} ({} bytes, SHA-1 verified)",
+                out.display(),
+                rebuilt.len()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Relayout {
+            stage,
+            trace,
+            out,
+            json,
+        } => {
+            let report = relayout::relayout_stage(&stage, trace.as_deref(), &out)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                for c in &report.containers {
+                    if let Some(ref reason) = c.skipped_reason {
+                        println!("  skip {}: {}", c.container, reason);
+                    } else {
+                        println!(
+                            "  relaid {}: {}/{} hot blocks moved to offset 0 ({:.2}/{:.2} MiB)",
+                            c.container,
+                            c.hot_blocks,
+                            c.total_blocks,
+                            c.hot_bytes as f64 / (1024.0 * 1024.0),
+                            c.total_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                }
+                println!(
+                    "wasmforge-cli relayout: {}/{} containers relaid into {} (pass -WasmRelayoutDir=\"{}\")",
+                    report.containers_relaid,
+                    report.containers_processed,
+                    report.out_dir,
+                    report.out_dir
+                );
+            }
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

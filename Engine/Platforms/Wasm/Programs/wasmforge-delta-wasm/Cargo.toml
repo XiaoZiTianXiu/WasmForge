@@ -1,0 +1,17 @@
+[package]
+name = "wasmforge-delta-wasm"
+version = "1.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Zero-dependency Rust/wasm32 WFDP v1 binary delta patch decoder for WasmForge OPFS differential hot updates."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

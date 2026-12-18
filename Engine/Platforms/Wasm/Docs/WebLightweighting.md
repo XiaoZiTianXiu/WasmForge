@@ -73,22 +73,53 @@ In Unreal Editor (**Project Settings → Platforms → Wasm → WasmForge**), se
 
 ---
 
-## 5. One-Click WebGPU PSO Prewarm Capture & Auto-Writeback
+## 5. One-Click WebGPU PSO Prewarm Capture, WGSL Minification & Auto `wgsl-lint`
 
 When **Include One-Click Prewarm Capture Launcher In Archive** (`bIncludePrewarmCaptureLauncher=True`) is enabled, archiving a package writes `Capture_Prewarm_<Game>.bat` / `capture-prewarm-<game>.sh` alongside `Play_<Game>.bat`:
 
 ```bash
-# Serve the stage, open Chrome in ?prewarm=capture mode, receive the uploaded capture,
-# pack WebGPUPrewarm-<ShaderFormat>.json, install into the stage, and write back to your project:
+# Preferred (zero-Python Rust toolchain, includes naga-verified WGSL minification by default):
+wasmforge-cli prewarm capture --stage <Project>/Saved/StagedBuilds/Wasm --project-dir <Project>
+
+# Python fallback:
 python Engine/Platforms/Wasm/Build/Tools/web/WasmPrewarmCapture.py \
   --stage <Project>/Saved/StagedBuilds/Wasm \
   --project-dir <Project>
 ```
 
-Explore your level for 10–20 seconds (or click the floating **Save & Pack Prewarm** button in the top-right corner). `WasmPrewarmCapture.py` receives `POST /__wasmforge/prewarm-save`, invokes `prewarm_pack.py` automatically, installs the pack into the stage (`wasm-manifest.json` + `wasm-cache.json` + `.br`), and copies `WebGPUPrewarm-<ShaderFormat>.json` directly into `<Project>/Build/Wasm/PipelinePrewarm/` so every future packaging run includes it.
+Explore your level for 10–20 seconds (or click the floating **Save & Pack Prewarm** button in the top-right corner). `wasmforge-cli prewarm` (or `WasmPrewarmCapture.py`) receives `POST /__wasmforge/prewarm-save`, strips comments & whitespace from every WGSL module and validates each output with `naga` (`--no-minify-wgsl` to opt out), installs the packed `WebGPUPrewarm-<ShaderFormat>.json` into the stage (`wasm-manifest.json` + `wasm-cache.json` + `.br`), and writes it back into `<Project>/Build/Wasm/PipelinePrewarm/` so every future packaging run includes it. During UAT `Package()`, WasmForge also runs `wasmforge-cli wgsl-lint` automatically across any staged prewarm packs to catch WebGPU / domestic GPU shader portability regressions at build time.
 
 ---
 
-## 6. Automatic Windows Proxy / IPv6 `[::1]` ZenServer Bypass
+## 6. UAT Rust Parallel Brotli, OPFS Binary Delta Hot Updates (`WFDP`) & IoStore Boot Relayout
+
+### Multi-Core Rust Brotli Directly Inside UAT `Package()`
+When `wasmforge-cli` is built (`Engine/Platforms/Wasm/Programs/wasmforge-cli/target/release/`), `WasmPlatform.Automation.cs` (`WriteBrotliSiblings`) automatically invokes `wasmforge-cli compress --skip-containers --no-refresh-cache --min-savings 0.25 --force` across all CPU cores (with transparent fallback to C# `BrotliStream` when `wasmforge-cli` is not built). On the 550.76 MiB Lyra stage, parallel Rust Brotli cuts packaging compression time from ~45–60 s down to **`3.91 s`** (`5.64 s` total UAT `Package()` time).
+
+### OPFS Binary Delta Hot Updates (`WFDP` v1)
+When shipping incremental updates (e.g., code fixes or shader tweaks), returning players already have the previous `.wasm` and `.utoc` blobs warm in OPFS. Generate compact rolling-hash binary delta patches between releases:
+
+```bash
+wasmforge-cli diff --old Release_v1/Wasm --new Release_v2/Wasm --quality 11
+```
+
+This writes `patches/<base12>-<target12>.wfdelta` (plus `.br` sidecars) and `wasm-delta.json` into `Release_v2/Wasm`. On the next visit, `wasm-opfs-cache.js` fetches `wasm-delta.json` **before** pruning obsolete hashes, applies the `WFDP` patch directly against the warm OPFS `baseSha1` blob, verifies `SHA-1` via WebCrypto (`crypto.subtle.digest`), saves the reconstructed `targetSha1.bin`, and only then prunes obsolete blobs — turning a 40+ MiB `.wasm` re-download into a few hundred KiB patch. A standalone zero-dependency `wasm32` Rust decoder crate is also included at `Engine/Platforms/Wasm/Programs/wasmforge-delta-wasm/`.
+
+### Automated UE 5.9 IoStore (`.utoc`/`.ucas`) Boot Hot-Zone Relayout
+To eliminate mid-file HTTP Range seeks during cold startup, record a live boot byte-range trace and physically reorder hot compressed IoStore blocks to byte offset `0`:
+
+```bash
+# 1. Serve with NDJSON Range trace logging and boot once in Chrome:
+wasmforge-cli serve --root Saved/StagedBuilds/Wasm --log-json boot-trace.ndjson
+
+# 2. Relayout all .utoc/.ucas containers (preserves exact .ucas byte length):
+wasmforge-cli relayout --stage Saved/StagedBuilds/Wasm --trace boot-trace.ndjson --out Saved/RelayoutWasm
+
+# 3. Feed into UAT packaging via -WasmRelayoutDir=Saved/RelayoutWasm
+```
+
+---
+
+## 7. Automatic Windows Proxy / IPv6 `[::1]` ZenServer Bypass
 
 On Windows workstations running local HTTP proxies (e.g. Clash/v2ray where WinINET bypass lists omit IPv6 `[::1]`), stock UE 5.9 UAT fails to reach local ZenServer at `http://[::1]:8558`. WasmForge patches `ZenUtils.cs` (`IsLoopbackHost`) and `WasmPlatform.Automation.cs` so all loopback HTTP requests (`localhost`, `127.*`, `[::1]`, `::1`) automatically set `SocketsHttpHandler { UseProxy = false }` with zero manual `ue.projectstore` edits.

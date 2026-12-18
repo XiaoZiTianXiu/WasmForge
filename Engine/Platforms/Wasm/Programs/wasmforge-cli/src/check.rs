@@ -297,10 +297,11 @@ pub fn check_stage(stage: &Path) -> Result<CheckReport, String> {
             }
             continue;
         }
-        // Files inside subdirectories must be named by wasm-manifest.json / wasm-cache.json or bookkeeping WasmPakLayout.json
+        // Files inside subdirectories must be named by wasm-manifest.json / wasm-cache.json, bookkeeping WasmPakLayout.json, or delta patches
         if rel.contains('/') {
             let is_bookkeeping = rel.ends_with("/Content/Paks/WasmPakLayout.json");
-            if !is_bookkeeping && !known_urls.contains(&rel) {
+            let is_delta_patch = rel.starts_with("patches/") && rel.ends_with(".wfdelta");
+            if !is_bookkeeping && !is_delta_patch && !known_urls.contains(&rel) {
                 unlisted.push(rel);
             }
         }

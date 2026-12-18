@@ -2323,6 +2323,68 @@ public class WasmPlatform : Platform
 		{
 			RunStageSizeAnalyzer(SC.StageDirectory);
 		}
+		RunWgslPrewarmLint(SC.StageDirectory);
+	}
+
+	/// <summary>WasmForge: When `wasmforge-cli` is built and the stage contains WebGPUPrewarm-*.json packs,
+	/// runs `naga` static WGSL validation and logs any syntax or domestic/mobile GPU portability advisories.</summary>
+	static void RunWgslPrewarmLint(DirectoryReference StageDirectory)
+	{
+		FileReference RustCli = FindWasmForgeCli();
+		if (RustCli == null)
+		{
+			return;
+		}
+		bool bHasPrewarm = DirectoryReference.EnumerateFiles(StageDirectory, "WebGPUPrewarm-*.json", SearchOption.AllDirectories).Any();
+		if (!bHasPrewarm)
+		{
+			return;
+		}
+		try
+		{
+			System.Diagnostics.ProcessStartInfo Psi = new System.Diagnostics.ProcessStartInfo
+			{
+				FileName = RustCli.FullName,
+				Arguments = $"wgsl-lint \"{StageDirectory.FullName}\"",
+				UseShellExecute = false,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				CreateNoWindow = true,
+				StandardOutputEncoding = Encoding.UTF8,
+				StandardErrorEncoding = Encoding.UTF8,
+			};
+			using System.Diagnostics.Process Proc = System.Diagnostics.Process.Start(Psi);
+			if (Proc == null)
+			{
+				return;
+			}
+			string Stdout = Proc.StandardOutput.ReadToEnd();
+			string Stderr = Proc.StandardError.ReadToEnd();
+			if (!Proc.WaitForExit(30000))
+			{
+				try { Proc.Kill(); } catch { }
+				return;
+			}
+			foreach (string Line in Stdout.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+			{
+				if (Line.StartsWith("[ERROR]", StringComparison.OrdinalIgnoreCase))
+				{
+					Logger.LogWarning("[WasmForge WgslLint] {Line}", Line);
+				}
+				else
+				{
+					Logger.LogInformation("[WasmForge WgslLint] {Line}", Line);
+				}
+			}
+			if (!String.IsNullOrWhiteSpace(Stderr))
+			{
+				Logger.LogWarning("[WasmForge WgslLint] {Err}", Stderr.Trim());
+			}
+		}
+		catch (Exception Ex)
+		{
+			Logger.LogInformation("Wasm: skipped post-package WGSL lint ({Message})", Ex.Message);
+		}
 	}
 
 	/// <summary>WasmForge: Locates the optional standalone Rust `wasmforge-cli` binary if built locally.
@@ -4869,6 +4931,52 @@ public class WasmPlatform : Platform
 	/// stages its containers uncompressed (bCompressContainers=False) serves them uncompressed too</summary>
 	static void WriteBrotliSiblings(DirectoryReference StageDirectory, bool bRelease, int Quality, HashSet<string> Pieced)
 	{
+		// WasmForge: Prefer multi-core Rust `wasmforge-cli compress` when built locally (5-10x faster for Brotli-11 Shipping)
+		FileReference RustCli = FindWasmForgeCli();
+		if (RustCli != null)
+		{
+			try
+			{
+				StringBuilder Args = new StringBuilder();
+				Args.Append($"compress --stage \"{StageDirectory.FullName}\" --quality {Quality} --lgwin 24 --min-savings 0.25 --skip-containers --no-refresh-cache --force");
+				foreach (string Rel in Pieced)
+				{
+					Args.Append($" --exclude \"{Rel}\"");
+				}
+				System.Diagnostics.ProcessStartInfo Psi = new System.Diagnostics.ProcessStartInfo
+				{
+					FileName = RustCli.FullName,
+					Arguments = Args.ToString(),
+					UseShellExecute = false,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true,
+					CreateNoWindow = true,
+					StandardOutputEncoding = Encoding.UTF8,
+					StandardErrorEncoding = Encoding.UTF8,
+				};
+				using System.Diagnostics.Process Proc = System.Diagnostics.Process.Start(Psi);
+				if (Proc != null)
+				{
+					string Stdout = Proc.StandardOutput.ReadToEnd();
+					string Stderr = Proc.StandardError.ReadToEnd();
+					Proc.WaitForExit();
+					if (Proc.ExitCode == 0)
+					{
+						foreach (string Line in Stdout.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+						{
+							Logger.LogInformation("Wasm (Rust Brotli): {Line}", Line);
+						}
+						return;
+					}
+					Logger.LogWarning("Wasm: wasmforge-cli compress exited with {Code} ({Err}); falling back to built-in C# Brotli.", Proc.ExitCode, Stderr.Trim());
+				}
+			}
+			catch (Exception Ex)
+			{
+				Logger.LogWarning("Wasm: wasmforge-cli compress failed ({Message}); falling back to built-in C# Brotli.", Ex.Message);
+			}
+		}
+
 		DateTime Started = DateTime.UtcNow;
 		long Raw = 0, Packed = 0;
 		int Count = 0;
