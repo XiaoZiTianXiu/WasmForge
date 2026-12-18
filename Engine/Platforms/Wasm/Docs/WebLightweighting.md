@@ -56,3 +56,39 @@ python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py <StagedBuilds>/Was
 ```
 
 Combine with [`WasmSpatialChunks.py`](../Build/Tools/WasmSpatialChunks.py) on large World Partition scenes so `pakchunk0` contains only the startup core and spawn neighborhood while distant zones stream lazily in `pakchunk1+`.
+
+---
+
+## 4. One-Click Instant-Play Preset & OPFS Differential Cache
+
+In Unreal Editor (**Project Settings → Platforms → Wasm → WasmForge**), set **Instant-Play Packaging Preset** (`InstantPlayPreset`) to:
+- **`InstantPlayBalanced`** or **`InstantPlayLossless`**: automatically activates `-WasmSizeOpt` and `ThinLTO` on `Test`/`Shipping` targets, enforces `BrotliQualityRelease=11`, Oodle container compression, native-only culture staging without ICU, post-package `WasmStageAnalyzer.py` reporting, and OPFS differential caching.
+
+### OPFS Content-Addressed Differential Cache (`wasm-opfs-cache.js`)
+- Enabled by default (`bEnableOpfsCache=True`, `<meta name="ue-opfs-cache" content="1">`; bypass with `?opfs=0`).
+- Reconciles against `wasm-cache.json` `sha1` hashes under `wasmforge-opfs-v1/<scopeHash>/blobs/<sha1>.bin`.
+- **Differential updates**: when you ship a new build, unchanged `.wasm`/`.json`/`.utoc` hashes remain warm on disk while only obsolete hashes are pruned.
+- **Zero cold-boot RAM overhead**: cold visits stream normally, then idle-mirror core startup blobs to OPFS after `ue-ready` with quota headroom checks; subsequent visits stream directly from OPFS via `WebAssembly.compileStreaming`.
+- Inspect live cache telemetry anytime at `window.ueOpfsStats` or reset via `window.ueOpfsCache.clear()`.
+
+---
+
+## 5. One-Click WebGPU PSO Prewarm Capture & Auto-Writeback
+
+When **Include One-Click Prewarm Capture Launcher In Archive** (`bIncludePrewarmCaptureLauncher=True`) is enabled, archiving a package writes `Capture_Prewarm_<Game>.bat` / `capture-prewarm-<game>.sh` alongside `Play_<Game>.bat`:
+
+```bash
+# Serve the stage, open Chrome in ?prewarm=capture mode, receive the uploaded capture,
+# pack WebGPUPrewarm-<ShaderFormat>.json, install into the stage, and write back to your project:
+python Engine/Platforms/Wasm/Build/Tools/web/WasmPrewarmCapture.py \
+  --stage <Project>/Saved/StagedBuilds/Wasm \
+  --project-dir <Project>
+```
+
+Explore your level for 10–20 seconds (or click the floating **Save & Pack Prewarm** button in the top-right corner). `WasmPrewarmCapture.py` receives `POST /__wasmforge/prewarm-save`, invokes `prewarm_pack.py` automatically, installs the pack into the stage (`wasm-manifest.json` + `wasm-cache.json` + `.br`), and copies `WebGPUPrewarm-<ShaderFormat>.json` directly into `<Project>/Build/Wasm/PipelinePrewarm/` so every future packaging run includes it.
+
+---
+
+## 6. Automatic Windows Proxy / IPv6 `[::1]` ZenServer Bypass
+
+On Windows workstations running local HTTP proxies (e.g. Clash/v2ray where WinINET bypass lists omit IPv6 `[::1]`), stock UE 5.9 UAT fails to reach local ZenServer at `http://[::1]:8558`. WasmForge patches `ZenUtils.cs` (`IsLoopbackHost`) and `WasmPlatform.Automation.cs` so all loopback HTTP requests (`localhost`, `127.*`, `[::1]`, `::1`) automatically set `SocketsHttpHandler { UseProxy = false }` with zero manual `ue.projectstore` edits.

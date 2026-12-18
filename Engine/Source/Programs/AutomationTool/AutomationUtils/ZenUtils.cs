@@ -14,6 +14,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -173,6 +174,40 @@ namespace AutomationUtils
 		}
 
 		/// <summary>
+		/// WasmForge: Returns true when the given host refers to the local loopback interface
+		/// (localhost, 127.0.0.0/8, ::1, [::1]). Local ZenServer requests must bypass system HTTP proxies
+		/// (e.g. WinINET/Clash proxies whose bypass lists typically omit IPv6 [::1]).
+		/// </summary>
+		public static bool IsLoopbackHost(string InHostName)
+		{
+			if (string.IsNullOrWhiteSpace(InHostName))
+			{
+				return false;
+			}
+			SplitHostNameAndPort(InHostName, out string HostOnly, out _);
+			string CleanHost = HostOnly.Trim();
+			if (CleanHost.Length >= 2 && CleanHost[0] == '[' && CleanHost[CleanHost.Length - 1] == ']')
+			{
+				CleanHost = CleanHost.Substring(1, CleanHost.Length - 2);
+			}
+			if (CleanHost.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+				|| CleanHost.Equals("localhost.", StringComparison.OrdinalIgnoreCase))
+			{
+				return true;
+			}
+			return IPAddress.TryParse(CleanHost, out IPAddress ParsedIp) && IPAddress.IsLoopback(ParsedIp);
+		}
+
+		private static HttpClient CreateTcpHttpClient(string InHostName)
+		{
+			if (IsLoopbackHost(InHostName))
+			{
+				return new HttpClient(new SocketsHttpHandler { UseProxy = false });
+			}
+			return new HttpClient();
+		}
+
+		/// <summary>
 		/// Return an HttpClient that can be used to communicate with the ZenServer. If a UnixSocket is being used,
 		/// the SocketsHttpHandler of the HttpClient if set to read from the socket file.
 		/// </summary>
@@ -181,7 +216,7 @@ namespace AutomationUtils
 		{
 			if (!UsingUnixSocket)
 			{
-				return new HttpClient();
+				return CreateTcpHttpClient(HostName);
 			}
 			return CreateUnixSocketHttpClient(HostName);
 		}
@@ -195,7 +230,7 @@ namespace AutomationUtils
 		{
 			if (!IsUnixSocketPath(InSocketHostName))
 			{
-				return new HttpClient();
+				return CreateTcpHttpClient(InSocketHostName);
 			}
 			return CreateUnixSocketHttpClient(InSocketHostName);
 		}

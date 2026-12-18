@@ -29,8 +29,9 @@ Epic Games 在 `UE 5.9.0-release` 中正式引入了官方 `Engine/Platforms/Was
 | **浏览器多人联机传输** | 仅含开发用 Python WebSocket 脚本（`ws_relay.py`） | **`SocketSubsystemWasm` 升级为 HTTP/3 WebTransport 不可靠数据报优先 + WS/WSS 自动回退**，配套纯标准 Rust 独立中继网关 **`WasmNetGateway`**（MIT/Apache-2.0，零第三方 Fork 依赖） |
 | **浏览器原生 `<video>` 视频材质** | 仅支持商业 Bink Media | Clean-Room **`WasmBrowserMedia`** 插件：原生硬件解码 MP4 / WebM / HLS / DASH 直出 `UMediaPlayer` 与 `UMediaTexture` |
 | **UE5 插件大生态兼容** | 核心插件 + GeoReferencing / CommonUI / Bink | 扩展 **`Water`** GPU QuadTree、**`PCG`** StaticMesh DI、**`Niagara`** StaticMesh 与 2D/3D 流体网格、**`ChaosFlesh`**、**`Interchange`** 运行时导入、**`GLTFExporter`**、**`MikkTSpace`**、**`ACLPlugin`**、**`RigLogic`** |
-| **World Partition 空间分块与轻量化** | 需手工维护 `DefaultPakFileRules.ini` | **`WasmSpatialChunks.py`**（2D Morton 空间分块）+ **`WasmStageAnalyzer.py`**（构建包体分析与无损/近无损轻量化预设生成） |
-| **Windows 构建、零黑块、后台保活与国产显卡全适配** | 标准 UBT / 4 GiB 默认上限 / 后台切页 120s 渲染栅栏崩溃 / 仅识别海外主流卡 | UTF-8 构建（`chcp 65001`）、`-WasmExceptions` 线程与 PNG SJLJ 保护、`-WasmStripLinkDebugInfo`、**16 GiB** Memory64、**`r.WebGPU.ZeroBlackFrame=1` 零黑块**、**后台/冻结标签页渲染栅栏保活**，以及摩尔线程/景嘉微/格兰菲/兆芯/芯动风华/华为马良/龙芯/壁仞/沐曦/砺算**国产显卡分级性能释放**（RenderBundles、768 MB 纹理池解锁、64-bit 带宽保护、抗 IPC 误降级测速、Windows/统信 UOS/银河麒麟启动脚本与 `?compat=1` 诊断包导出） |
+| **秒开预设、OPFS 差分缓存与一键预热** | 需手工配置分包与轻量化 / 仅 Cache Storage / 手动命令行抓 Prewarm | 编辑器一键 **`InstantPlayPreset`**（Balanced/Lossless）、**OPFS 内容寻址差分缓存**（`wasm-opfs-cache.js` 按 `sha1` 版本增量更新）、**一键 PSO 预热抓包自动回写**（`WasmPrewarmCapture.py` + `Capture_Prewarm_<Game>.bat`）、**`WasmSpatialChunks.py`**（Morton 空间分块）与 **`WasmStageAnalyzer.py`** |
+| **Web 前端双向通信桥与显存水位守卫** | 无内置 JS/TS 通信桥 / 显存与线性堆无动态水位保护易 OOM | Clean-Room **`WasmWebBridge`** 插件（`UWasmWebBridgeSubsystem`）+ **`window.wasmforge` JS/TS SDK**（支持未就绪队列、JSON 与 `Float32Array` 二进制传输、透明画布），以及 **`WebGPUMemoryGuard`** 三级滞回显存/堆水位守卫（自动平滑缩放 `r.Streaming.PoolSize` 与 `r.ScreenPercentage`，实时暴露 `window.ueMemoryGuard`） |
+| **Windows 构建、代理自动绕过、零黑块与国产显卡全适配** | 标准 UBT / WinINET 代理拦截 `[::1]` ZenServer / 后台切页 120s 栅栏崩溃 / 仅识别海外主流卡 | UTF-8 构建（`chcp 65001`）、**本机回环/`[::1]` ZenServer 自动绕过系统代理**、`-WasmExceptions` 异常保护、`-WasmStripLinkDebugInfo`、**16 GiB** Memory64、**`r.WebGPU.ZeroBlackFrame=1` 零黑块**、**后台标签页渲染栅栏保活**，以及摩尔线程/景嘉微/格兰菲/兆芯/芯动风华/华为马良/龙芯等**国产显卡分级性能释放**与 `?compat=1` 诊断包导出 |
 
 ---
 
@@ -139,7 +140,7 @@ flowchart LR
   </tr>
 </table>
 
-- **已验证**：全部引擎、Editor 设置与插件 C++ 改动均已在 Wasm Clang 24 与 Win64 MSVC 下通过编译；官方 Lyra Starter Game 全链路 Wasm WebGPU 编译/Cook/打包/Chromium SM5 实机对战、`WasmSpatialChunks.py` 与 `WasmStageAnalyzer.py` 自测、`WasmNetGateway` 真实 WebSocket/WebTransport→UDP 联调测试、Chromium 真机 WebGPU `?compat=1` 诊断页及 `WasmForgeAudit.py` 洁净室审计全部通过。
+- **已验证**：全部引擎、Editor 设置与插件 C++ 改动（`WebGPURHI`、`WebGPUMemoryGuard`、`WasmWebBridge`、`WasmTargetPlatform` 与 UBT/UAT）均已在 Wasm Clang 24、Win64 MSVC 与 .NET 10 下通过编译；官方 Lyra Starter Game 全链路 Wasm WebGPU 编译/Cook/打包/Chromium SM5 实机对战、带代理环境下 `[::1]` ZenServer 自动绕过实测、`WasmPrewarmCapture.py` / `WasmSpatialChunks.py` / `WasmStageAnalyzer.py` 自测、`wasmforge-bridge.js` 单元测试、`WasmNetGateway` 联调测试及 `WasmForgeAudit.py` 洁净室审计全部通过。
 
 <p align="center">
   <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-compat-report.png" alt="WasmForge 真机 Chromium WebGPU 诊断页截图（?compat=1）" width="510" />
@@ -161,7 +162,8 @@ flowchart LR
 - [浏览器原生视频材质 (`WasmBrowserMedia`)](Engine/Platforms/Wasm/Docs/BrowserMedia.md)
 - [多人联机网关 (`WasmNetGateway`)](Engine/Platforms/Wasm/Docs/MultiplayerGateway.md)
 - [实验性 WebGPU Nanite 指南](Engine/Platforms/Wasm/Docs/ExperimentalNanite.md)
-- [网页包体无损/近无损轻量化指南](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
+- [网页包体无损/近无损轻量化指南（秒开预设、OPFS 与一键预热）](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
+- [Web 前端双向通信桥 (`WasmWebBridge`) 与显存水位守卫 (`WebGPUMemoryGuard`)](Engine/Platforms/Wasm/Docs/WebBridge.md)
 - [零黑块与国产显卡适配指南](Engine/Platforms/Wasm/Docs/DomesticGPUCompatibility.md)
 - [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 

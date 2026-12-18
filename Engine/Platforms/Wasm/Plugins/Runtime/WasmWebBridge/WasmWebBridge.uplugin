@@ -1,0 +1,24 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "WasmForge Web Bridge",
+	"Description": "Clean-room bidirectional JSON and binary (Uint8Array/Float32Array) messaging bridge between Unreal Engine (Blueprint & C++) and web frontends (Vue, React, Next.js, vanilla JS).",
+	"Category": "Networking",
+	"CreatedBy": "WasmForge Contributors",
+	"CreatedByURL": "https://github.com/XiaoZiTianXiu/WasmForge",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "WasmWebBridge",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

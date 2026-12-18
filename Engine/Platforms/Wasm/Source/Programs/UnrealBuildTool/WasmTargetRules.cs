@@ -199,6 +199,47 @@ namespace UnrealBuildTool
 		[ConfigFile(ConfigHierarchyType.Engine, "/Script/WasmTargetPlatform.WasmTargetSettings", "bStripLinkDebugInfo")]
 		public bool bStripLinkDebugInfo = false;
 
+		/// <summary>WasmForge one-click Instant-Play packaging preset: Custom (default), InstantPlayBalanced, or InstantPlayLossless.
+		/// On Test/Shipping targets, non-Custom presets automatically activate -WasmSizeOpt and ThinLTO unless explicitly overridden.</summary>
+		[CommandLine("-WasmInstantPlayPreset=")]
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/WasmTargetPlatform.WasmTargetSettings", "InstantPlayPreset")]
+		public string InstantPlayPreset = "Custom";
+
+		/// <summary>Normalizes InstantPlayPreset enum/config values to "custom", "balanced", or "lossless".</summary>
+		internal static string NormalizeInstantPlayPreset(string Value)
+		{
+			if (string.IsNullOrWhiteSpace(Value))
+			{
+				return "custom";
+			}
+			string Trimmed = Value.Trim();
+			int ScopeIdx = Trimmed.LastIndexOf("::", System.StringComparison.Ordinal);
+			if (ScopeIdx >= 0)
+			{
+				Trimmed = Trimmed.Substring(ScopeIdx + 2);
+			}
+			if (Trimmed.Equals("InstantPlayBalanced", System.StringComparison.OrdinalIgnoreCase)
+				|| Trimmed.Equals("Balanced", System.StringComparison.OrdinalIgnoreCase)
+				|| Trimmed == "1")
+			{
+				return "balanced";
+			}
+			if (Trimmed.Equals("InstantPlayLossless", System.StringComparison.OrdinalIgnoreCase)
+				|| Trimmed.Equals("Lossless", System.StringComparison.OrdinalIgnoreCase)
+				|| Trimmed == "2")
+			{
+				return "lossless";
+			}
+			return "custom";
+		}
+
+		/// <summary>Returns true when an Instant-Play packaging preset (Balanced or Lossless) is active.</summary>
+		internal static bool IsInstantPlayPreset(string Value)
+		{
+			string Normalized = NormalizeInstantPlayPreset(Value);
+			return Normalized == "balanced" || Normalized == "lossless";
+		}
+
 		/// <summary>Normalizes WasmLtoMode enum/config values (e.g. None, Thin, Full) to "", "thin", or "full".</summary>
 		internal static string NormalizeLtoMode(string Value)
 		{
@@ -273,6 +314,7 @@ namespace UnrealBuildTool
 		public bool bHonorSizeOptimization => Inner.bHonorSizeOptimization;
 		public string LinkOptimization => Inner.LinkOptimization;
 		public string LTO => WasmTargetRules.NormalizeLtoMode(Inner.LTO);
+		public string InstantPlayPreset => WasmTargetRules.NormalizeInstantPlayPreset(Inner.InstantPlayPreset);
 		public bool bUseWasmExceptions => Inner.bUseWasmExceptions;
 		public bool bStripLinkDebugInfo => Inner.bStripLinkDebugInfo;
 		public string ExtraCompileArgs => Inner.ExtraCompileArgs;

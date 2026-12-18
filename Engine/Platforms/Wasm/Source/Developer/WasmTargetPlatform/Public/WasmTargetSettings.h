@@ -146,6 +146,18 @@ enum class EWasmLtoMode : uint8
 	Full,
 };
 
+/** WasmForge: One-click Web Instant-Play packaging & lightweighting preset */
+UENUM(BlueprintType)
+enum class EWasmInstantPlayPreset : uint8
+{
+	/** Use individual WasmForge compiler, compression, and caching controls below */
+	Custom,
+	/** Instant-Play Balanced: enables -WasmSizeOpt, ThinLTO on Test/Shipping, Brotli q11, Oodle containers, native-only culture without ICU, OPFS differential cache, and stage size analyzer */
+	InstantPlayBalanced,
+	/** Instant-Play Lossless: full instant-play delivery pipeline + OPFS differential cache + Brotli q11 + ThinLTO + Zero-Black-Frame while preserving full desktop/deferred visual fidelity */
+	InstantPlayLossless,
+};
+
 UCLASS(config = Engine, defaultconfig, BlueprintType)
 class WASMTARGETPLATFORM_API UWasmTargetSettings : public UObject
 {
@@ -476,8 +488,25 @@ public:
 	TArray<FString> ShaderColdContainers;
 
 	// ---- WasmForge ----------------------------------------------------------------------------------------------------
-	// One-click production controls for Zero-Black-Frame rendering, Chinese domestic GPU adaptation, binary lightweighting,
-	// and post-package diagnostics. Every option here takes effect directly from Editor "Platforms -> Wasm -> Package Project".
+	// One-click production controls for Instant-Play delivery, Zero-Black-Frame rendering, Chinese domestic GPU adaptation,
+	// binary lightweighting, OPFS differential caching, WebGPU VRAM guard, and post-package diagnostics.
+	// Every option here takes effect directly from Editor "Platforms -> Wasm -> Package Project".
+
+	/** One-click Web Instant-Play preset. Selecting InstantPlayBalanced or InstantPlayLossless automatically activates
+	 *  -WasmSizeOpt + ThinLTO on Test/Shipping builds, Brotli q11, Oodle container compression, native-only culture without ICU,
+	 *  OPFS content-addressed differential caching, and the post-package stage size analyzer. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Instant-Play Packaging Preset"))
+	EWasmInstantPlayPreset InstantPlayPreset = EWasmInstantPlayPreset::Custom;
+
+	/** Enable OPFS (Origin Private File System) content-addressed differential caching keyed by wasm-cache.json sha1 hashes.
+	 *  Keeps unchanged chunks across version updates and prunes only obsolete hashes. Bypass at runtime with ?opfs=0. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Enable OPFS Differential Cache"))
+	bool bEnableOpfsCache = true;
+
+	/** Enable the WebGPURHI VRAM & Wasm linear heap watermark guard (r.WebGPU.MemoryGuard) to smoothly scale streaming pool
+	 *  and screen percentage under memory pressure before the browser tab hits OOM. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Enable WebGPU VRAM & Heap Watermark Guard"))
+	bool bEnableMemoryGuard = true;
 
 	/** Guarantee live draws never skip for asynchronously compiling WebGPU pipelines (zero transient black mosaic blocks)
 	 *  while keeping loading-cover prewarm fast and asynchronous. Passes -WebGPUZeroBlackFrame via index.html. */
@@ -513,4 +542,9 @@ public:
 	/** Generate ready-to-run Windows Vulkan and UOS/Kylin Linux WebGPU launchers alongside Play_<Game>.bat when archiving a package. */
 	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Include Domestic GPU Launchers In Archive"))
 	bool bIncludeDomesticGpuLaunchers = true;
+
+	/** Generate Capture_Prewarm_<Game>.bat/.sh alongside Play_<Game>.bat to serve the stage, capture WebGPU PSOs in a browser,
+	 *  and auto-pack WebGPUPrewarm-<ShaderFormat>.json back into the stage and project PipelinePrewarm folder. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Include One-Click Prewarm Capture Launcher In Archive"))
+	bool bIncludePrewarmCaptureLauncher = true;
 };

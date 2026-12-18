@@ -1183,6 +1183,12 @@ window.ueCompat = (() => {
       ? (zeroBlackParam !== '0' && zeroBlackParam.toLowerCase() !== 'false')
       : (setting('ue-zero-black-frame', '1') !== '0');
     if (zeroBlackEnabled) out.push('-WebGPUZeroBlackFrame');
+
+    const memGuardParam = query.get('memguard');
+    const memGuardEnabled = memGuardParam !== null
+      ? (memGuardParam !== '0' && memGuardParam.toLowerCase() !== 'false')
+      : (setting('ue-memory-guard', '1') !== '0');
+    if (!memGuardEnabled) out.push('-NoWebGPUMemoryGuard');
     return out;
   };
   function textureArgs(args) {

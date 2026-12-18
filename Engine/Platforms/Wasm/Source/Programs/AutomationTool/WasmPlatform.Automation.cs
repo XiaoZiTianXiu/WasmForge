@@ -166,15 +166,30 @@ public class WasmPlatform : Platform
 			return;
 		}
 		ConfigHierarchy Config = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, DirectoryReference.FromFile(ProjParams.RawProjectPath), TargetPlatformType);
+		bool bInstantPlay = IsInstantPlayPresetActive(Config);
 		// Measured (a third-person template game, Development, cloud L4 hosts, 6 runs each): with Oodle
 		// in wasm, Oodle containers reach READY 1.9 % sooner at 50 Mbit/s and 4.8 % at 300 Mbit/s than raw + Brotli and halve
-		// the cache, so they are the default; bCompressContainers=False stages them uncompressed
-		bool bCompress = !Config.GetBool("/Script/WasmTargetPlatform.WasmTargetSettings", "bCompressContainers", out bool Value) || Value;
+		// the cache, so they are the default; bCompressContainers=False stages them uncompressed (InstantPlayPreset forces Oodle).
+		bool bCompress = bInstantPlay || !Config.GetBool("/Script/WasmTargetPlatform.WasmTargetSettings", "bCompressContainers", out bool Value) || Value;
 		if (!bCompress && !ProjParams.ForceUncompressed)
 		{
 			ProjParams.ForceUncompressed = true;
 			Logger.LogInformation("Wasm: containers staged uncompressed (bCompressContainers=False; the default is Oodle)");
 		}
+		else if (bInstantPlay)
+		{
+			Logger.LogInformation("WasmForge: InstantPlayPreset active — enforcing Oodle container compression.");
+		}
+	}
+
+	static bool IsInstantPlayPresetActive(ConfigHierarchy Config)
+	{
+		if (Config == null || !Config.TryGetValue("/Script/WasmTargetPlatform.WasmTargetSettings", "InstantPlayPreset", out string RawPreset))
+		{
+			return false;
+		}
+		string Preset = PageSettings.InstantPlayPresetMeta(RawPreset);
+		return Preset == "balanced" || Preset == "lossless";
 	}
 
 	/// <summary>Why a content-only (Blueprint-only) project cannot be packaged for the web with an installed engine that has no
@@ -1043,6 +1058,10 @@ public class WasmPlatform : Platform
 	static bool StagesOnlyNativeCultureWithoutICU(DeploymentContext context)
 	{
 		ConfigHierarchy config = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, context.ProjectRoot, UnrealTargetPlatform.Wasm, context.CustomConfig);
+		if (IsInstantPlayPresetActive(config))
+		{
+			return true;
+		}
 		return !config.GetBool("/Script/WasmTargetPlatform.WasmTargetSettings", "bStageOnlyNativeCultureWithoutICU", out bool bValue) || bValue;
 	}
 
@@ -2278,7 +2297,15 @@ public class WasmPlatform : Platform
 		bool bRelease = Params.ClientConfigsToBuild.Contains(UnrealTargetConfiguration.Shipping) || Params.ClientConfigsToBuild.Contains(UnrealTargetConfiguration.Test);
 		// The qualities come from the project settings (BrotliQualityRelease, BrotliQualityDevelopment)
 		PageSettings Settings = PageSettings.Read(Params, SC);
-		int Quality = bRelease ? Math.Clamp(Settings.GetInt("BrotliQualityRelease", 11), 1, 11) : Math.Clamp(Settings.GetInt("BrotliQualityDevelopment", 5), 1, 11);
+		bool bInstantPlay = Settings.IsInstantPlayPreset();
+		int Quality = bRelease
+			? (bInstantPlay ? 11 : Math.Clamp(Settings.GetInt("BrotliQualityRelease", 11), 1, 11))
+			: Math.Clamp(Settings.GetInt("BrotliQualityDevelopment", 5), 1, 11);
+		if (bInstantPlay)
+		{
+			Logger.LogInformation("WasmForge: InstantPlayPreset ({Preset}) active during packaging (Brotli q{Quality}, OPFS cache, stage analyzer).",
+				PageSettings.InstantPlayPresetMeta(Settings.Get("InstantPlayPreset") ?? "Custom"), Quality);
+		}
 		// -WasmNoBrotli: no .br siblings, for a host that compresses the files itself or a stage step of the project's that writes
 		// its own (the pass is the longest part of a Shipping package: several minutes for a 300 MB wasm at quality 11). The page
 		// and its data cache then load the raw files
@@ -2292,7 +2319,7 @@ public class WasmPlatform : Platform
 		}
 		WriteCacheList(SC.StageDirectory, Pieces, Layout);
 		LogServeHint();
-		if (Settings.GetBool("bRunStageSizeAnalyzer", true))
+		if (bInstantPlay || Settings.GetBool("bRunStageSizeAnalyzer", true))
 		{
 			RunStageSizeAnalyzer(SC.StageDirectory);
 		}
@@ -2585,6 +2612,88 @@ public class WasmPlatform : Platform
 				File.SetUnixFileMode(DomesticShFile.FullName, File.GetUnixFileMode(DomesticShFile.FullName) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
 			}
 			Logger.LogInformation("Wasm: domestic GPU launchers {Bat} and {Sh} written to {Archive}", DomesticBatFile.GetFileName(), DomesticShFile.GetFileName(), ArchiveRoot);
+		}
+
+		if (Settings.GetBool("bIncludePrewarmCaptureLauncher", true))
+		{
+			DirectoryReference WebToolsDir = DirectoryReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Platforms", "Wasm", "Build", "Tools", "web");
+			string[] PrewarmScripts = new[] { "WasmPrewarmCapture.py", "prewarm_pack.py", "stage_lock.py" };
+			bool bAllPrewarmToolsExist = PrewarmScripts.All(Name => FileReference.Exists(FileReference.Combine(WebToolsDir, Name)));
+			if (bAllPrewarmToolsExist)
+			{
+				foreach (string Name in PrewarmScripts)
+				{
+					FileReference Src = FileReference.Combine(WebToolsDir, Name);
+					FileReference Dst = FileReference.Combine(ArchiveRoot, Name);
+					if (FileReference.Exists(Dst))
+					{
+						FileReference.MakeWriteable(Dst);
+					}
+					FileReference.Copy(Src, Dst, true);
+					FileReference.MakeWriteable(Dst);
+				}
+				int CapturePort = LauncherPort + 100;
+				string CaptureArgs = $"--stage \"{PageFolder}\" --out-dir \"PipelinePrewarm\" --port {CapturePort} --capture-seconds 15";
+				string CaptureBat = String.Join("\r\n", new[]
+				{
+					"@echo off",
+					$"rem WasmForge: One-click WebGPU PSO prewarm capture for {Game}.",
+					"rem Opens the build in ?prewarm=capture mode, receives the captured pipelines, packs WebGPUPrewarm-<ShaderFormat>.json,",
+					"rem installs it into the staged folder, and writes a copy to .\\PipelinePrewarm\\ (or pass --project-dir <ProjectDir> to write back directly).",
+					"setlocal EnableExtensions",
+					"set \"ERRORLEVEL=\"",
+					"pushd \"%~dp0\" || (pause & exit /b 1)",
+					"if not exist WasmPrewarmCapture.py (echo WasmPrewarmCapture.py is missing next to %~nx0 & pause & popd & exit /b 1)",
+					"set \"PY=py -3\"", PyCheck, "if not errorlevel 1 goto runcap",
+					"set \"PY=python\"", PyCheck, "if not errorlevel 1 goto runcap",
+					"set \"PY=python3\"", PyCheck, "if not errorlevel 1 goto runcap",
+					"set \"ENGPY=\"",
+					"for /f \"tokens=2,*\" %%a in ('reg query \"HKCU\\SOFTWARE\\Epic Games\\Unreal Engine\\Builds\" 2^>nul ^| findstr /c:\"REG_SZ\"') do call :engine \"%%b\"",
+					"for /f \"tokens=2,*\" %%a in ('reg query \"HKLM\\SOFTWARE\\EpicGames\\Unreal Engine\" /s /v InstalledDirectory 2^>nul ^| findstr /c:\"REG_SZ\"') do call :engine \"%%b\"",
+					"if not defined ENGPY goto nopython",
+					"set PY=%ENGPY%", PyCheck, "if not errorlevel 1 goto runcap",
+					":nopython",
+					"echo Python 3.8 or newer is needed to run WasmPrewarmCapture.py: https://www.python.org/downloads/",
+					"pause & popd & exit /b 1",
+					":runcap",
+					$"%PY% -I -B WasmPrewarmCapture.py {CaptureArgs} %*",
+					"set \"RC=%errorlevel%\"",
+					"if not \"%RC%\"==\"0\" pause",
+					"popd & exit /b %RC%",
+					":engine",
+					"if defined ENGPY exit /b 0",
+					"set \"E=%~1\"",
+					"set \"E=%E:/=\\%\"",
+					"for /d %%D in (\"%E%\\Engine\\Binaries\\ThirdParty\\Python3\\*\") do if exist \"%%D\\Win64\\python.exe\" set ENGPY=\"%%D\\Win64\\python.exe\"",
+					"if not defined ENGPY for /d %%D in (\"%E%\\Engine\\Binaries\\ThirdParty\\Python3\\Win*\") do if exist \"%%D\\python.exe\" set ENGPY=\"%%D\\python.exe\"",
+					"exit /b 0",
+					"",
+				});
+				string CaptureSh = String.Join("\n", new[]
+				{
+					"#!/bin/sh",
+					$"# WasmForge: One-click WebGPU PSO prewarm capture for {Game}.",
+					"# Pass --project-dir /path/to/Project to write WebGPUPrewarm-<ShaderFormat>.json straight into Build/Wasm/PipelinePrewarm/.",
+					"case \"$0\" in */*) cd \"${0%/*}\" || exit 1;; esac",
+					"ok() { \"$1\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; }",
+					"PY=",
+					"for N in python3 python; do P=$(command -v \"$N\") && ok \"$P\" && { PY=$P; break; }; done",
+					"if [ -z \"$PY\" ]; then echo \"Python 3.8 or newer is needed to run WasmPrewarmCapture.py.\"; exit 1; fi",
+					$"exec \"$PY\" -I -B WasmPrewarmCapture.py {CaptureArgs} \"$@\"",
+					"",
+				});
+				FileReference CaptureBatFile = FileReference.Combine(ArchiveRoot, $"Capture_Prewarm_{Game}{LauncherSuffix}.bat");
+				FileReference CaptureShFile = FileReference.Combine(ArchiveRoot, $"capture-prewarm-{Game.ToLowerInvariant()}{LauncherSuffix}.sh");
+				FileReference.MakeWriteable(CaptureBatFile);
+				FileReference.MakeWriteable(CaptureShFile);
+				File.WriteAllText(CaptureBatFile.FullName, CaptureBat, new UTF8Encoding(false));
+				File.WriteAllText(CaptureShFile.FullName, CaptureSh, new UTF8Encoding(false));
+				if (!OperatingSystem.IsWindows())
+				{
+					File.SetUnixFileMode(CaptureShFile.FullName, File.GetUnixFileMode(CaptureShFile.FullName) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
+				}
+				Logger.LogInformation("Wasm: prewarm capture launchers {Bat} and {Sh} written to {Archive}", CaptureBatFile.GetFileName(), CaptureShFile.GetFileName(), ArchiveRoot);
+			}
 		}
 	}
 
@@ -2968,7 +3077,7 @@ public class WasmPlatform : Platform
 		{
 			Logger.LogWarning("Wasm: could not read {Page} to check the server on the port: {Message}", StagePage, Ex.Message);
 		}
-		using (System.Net.Http.HttpClient Client = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(2) })
+		using (System.Net.Http.HttpClient Client = new System.Net.Http.HttpClient(new System.Net.Http.SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) })
 		{
 			DateTime End = DateTime.UtcNow.AddSeconds(Seconds);
 			while (DateTime.UtcNow < End)
@@ -3397,7 +3506,10 @@ public class WasmPlatform : Platform
 			("IOSPthreadPoolSize", "ue-pool-ios", PoolMeta),
 			("AndroidPthreadPoolSize", "ue-pool-android", PoolMeta),
 			("DesktopPthreadPoolSize", "ue-pool-desktop", PoolMeta),
-			// WasmForge: Zero-Black-Frame and Chinese domestic GPU profile controls
+			// WasmForge: Instant-Play preset, OPFS differential cache, WebGPU memory guard, Zero-Black-Frame and Chinese domestic GPU profile controls
+			("InstantPlayPreset", "ue-instant-play-preset", InstantPlayPresetMeta),
+			("bEnableOpfsCache", "ue-opfs-cache", BoolMeta),
+			("bEnableMemoryGuard", "ue-memory-guard", BoolMeta),
 			("bZeroBlackFrame", "ue-zero-black-frame", BoolMeta),
 			("DomesticGpuMode", "ue-domestic-gpu", DomesticGpuMeta),
 		};
@@ -3454,6 +3566,32 @@ public class WasmPlatform : Platform
 			return "auto";
 		}
 
+		/// <summary>EWasmInstantPlayPreset as the page reads it: custom, balanced, or lossless</summary>
+		public static string InstantPlayPresetMeta(string Value)
+		{
+			if (String.IsNullOrWhiteSpace(Value))
+			{
+				return "custom";
+			}
+			string Name = Value.Trim();
+			Name = Name.Substring(Name.LastIndexOf(':') + 1);
+			if (Name.Equals("InstantPlayBalanced", StringComparison.OrdinalIgnoreCase) || Name.Equals("balanced", StringComparison.OrdinalIgnoreCase) || Name == "1")
+			{
+				return "balanced";
+			}
+			if (Name.Equals("InstantPlayLossless", StringComparison.OrdinalIgnoreCase) || Name.Equals("lossless", StringComparison.OrdinalIgnoreCase) || Name == "2")
+			{
+				return "lossless";
+			}
+			return "custom";
+		}
+
+		public bool IsInstantPlayPreset()
+		{
+			string Preset = InstantPlayPresetMeta(Get("InstantPlayPreset"));
+			return Preset == "balanced" || Preset == "lossless";
+		}
+
 		/// <summary>Each set key replaces its <meta name="..." content="..."> value (added to the head when the template has no
 		/// such tag, e.g. ue-native-build)</summary>
 		public string ApplyToPage(string Page)
@@ -3466,7 +3604,12 @@ public class WasmPlatform : Platform
 				{
 					continue;
 				}
-				string Tag = "<meta name=\"" + Meta + "\" content=\"" + System.Net.WebUtility.HtmlEncode(Convert(Value)) + "\">";
+				string Converted = Convert(Value);
+				if (Key == "bEnableOpfsCache" && IsInstantPlayPreset())
+				{
+					Converted = "1";
+				}
+				string Tag = "<meta name=\"" + Meta + "\" content=\"" + System.Net.WebUtility.HtmlEncode(Converted) + "\">";
 				System.Text.RegularExpressions.Regex Existing = new System.Text.RegularExpressions.Regex("<meta name=\"" + System.Text.RegularExpressions.Regex.Escape(Meta) + "\" content=\"[^\"]*\">");
 				Page = Existing.IsMatch(Page) ? Existing.Replace(Page, Tag.Replace("$", "$$"), 1) : Page.Replace("</head>", Tag + "\n</head>");
 				Logger.LogInformation("Wasm: page setting {Key} -> <meta name=\"{Meta}\">", Key, Meta);

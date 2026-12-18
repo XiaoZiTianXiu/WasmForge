@@ -327,6 +327,21 @@ namespace UnrealBuildTool
 				Target.bForceDisableAutomationTests = true;
 			}
 
+			// WasmForge: Instant-Play preset automatically turns on -WasmSizeOpt + ThinLTO for Test/Shipping builds
+			if (WasmTargetRules.IsInstantPlayPreset(Target.WasmPlatform.InstantPlayPreset)
+				&& (Target.Configuration == UnrealTargetConfiguration.Shipping || Target.Configuration == UnrealTargetConfiguration.Test))
+			{
+				Target.WasmPlatform.bHonorSizeOptimization = true;
+				if (String.IsNullOrEmpty(WasmTargetRules.NormalizeLtoMode(Target.WasmPlatform.LTO)))
+				{
+					Target.WasmPlatform.LTO = "thin";
+				}
+				Logger.LogInformation("WasmForge: InstantPlayPreset={Preset} enabled -WasmSizeOpt and LTO={Lto} for {Config} target {Target}.",
+					WasmTargetRules.NormalizeInstantPlayPreset(Target.WasmPlatform.InstantPlayPreset),
+					WasmTargetRules.NormalizeLtoMode(Target.WasmPlatform.LTO),
+					Target.Configuration, Target.Name);
+			}
+
 			// One binary: Emscripten links a single .wasm
 			Target.LinkType = TargetLinkType.Monolithic;
 		}

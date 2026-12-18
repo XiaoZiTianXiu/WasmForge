@@ -573,6 +573,10 @@ async function deleteDataCache() {
     return;
   }
   if (loadsStopped) return;   // the GPU check failed while the lists loaded: no data cache, prefetch or module load
+  // WasmForge: OPFS content-addressed differential cache reconciliation (non-blocking: keeps unchanged sha1 blobs across updates and prunes obsolete ones)
+  const opfsReady = (!swOff && window.ueOpfsCache && window.ueOpfsCache.enabled)
+    ? window.ueOpfsCache.reconcile(files).catch(() => null)
+    : Promise.resolve(null);
   // The data cache (sw.js): Brotli whole-file loads and a second visit from Cache Storage. On by default; ?sw=0 runs without it
   // and removes a registered one
   let cached = false;
@@ -728,12 +732,30 @@ async function deleteDataCache() {
   // (a stop aborts it, also one that comes while the HTTP cache record is read: stopLoads)
   const signal = pageLoads ? pageLoads.signal : undefined;
   const earlyResponse = () => {
-    if (!cached || !earlyListed.sha1) return fetch(earlyListed.url, { credentials: 'same-origin', signal });
-    return earlyHeld().then((held) => (!held ? fetch(earlyListed.url, { credentials: 'same-origin', signal })
-      : fetch(earlyListed.url + '?v=' + earlyListed.sha1, { cache: 'only-if-cached', mode: 'same-origin', signal })
-        .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); earlyFrom = "browser's HTTP cache"; return r; })
-        .catch(() => fetch(earlyListed.url, { credentials: 'same-origin', signal }))));
+    const fetchNetworkOrHttp = () => {
+      if (!cached || !earlyListed.sha1) return fetch(earlyListed.url, { credentials: 'same-origin', signal });
+      return earlyHeld().then((held) => (!held ? fetch(earlyListed.url, { credentials: 'same-origin', signal })
+        : fetch(earlyListed.url + '?v=' + earlyListed.sha1, { cache: 'only-if-cached', mode: 'same-origin', signal })
+          .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); earlyFrom = "browser's HTTP cache"; return r; })
+          .catch(() => fetch(earlyListed.url, { credentials: 'same-origin', signal }))));
+    };
+    if (!swOff && window.ueOpfsCache && window.ueOpfsCache.enabled && earlyListed.sha1) {
+      return opfsReady
+        .then(() => window.ueOpfsCache.getResponse(earlyListed.url, earlyListed.sha1, earlyListed.size, 'application/wasm'))
+        .then((opfsResp) => {
+          if (opfsResp) {
+            earlyFrom = 'OPFS differential cache';
+            return opfsResp;
+          }
+          return fetchNetworkOrHttp();
+        })
+        .catch(() => fetchNetworkOrHttp());
+    }
+    return fetchNetworkOrHttp();
   };
+  if (!swOff && window.ueOpfsCache && window.ueOpfsCache.enabled && files.length) {
+    window.ueOpfsCache.schedulePostReadyMirror(files, earlyListed ? earlyListed.url : '');
+  }
   // the game's module as the stop card names it (wasm-play.js stopLead: a compile error of a module cut short)
   window.ueModuleFile = earlyListed ? earlyListed.url : '';
   // The bytes the fallback compiles are checked against the list first: a host that has the module cut short (an upload that

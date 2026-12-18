@@ -131,6 +131,9 @@ namespace UE::WebGPU
 	/** Executor, before a buffer, texture view or sampler handle is released: drops the cached bind groups using it */
 	void ForgetBindGroupsUsing(const void* Handle);
 
+	/** Executor: aggressively evicts cached bind groups older than MaxAgeFrames during WebGPUMemoryGuard Critical pressure. */
+	void TrimBindGroupCacheForMemoryPressure(uint32 MaxAgeFrames);
+
 	/** Forgets a released buffer in the open pass's bound state, so a new buffer reusing the handle is set */
 	void ForgetBoundHandle(const void* Handle);
 

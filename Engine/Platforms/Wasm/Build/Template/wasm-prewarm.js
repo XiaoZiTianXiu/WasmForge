@@ -280,8 +280,11 @@
       };
     }
     let written = false;
-    async function write(why) {
-      if (written) return;
+    const rawUpload = query.get('prewarm_upload') || '';
+    const uploadPath = /^\/(?!\/)[A-Za-z0-9._\/-]+$/.test(rawUpload) ? rawUpload : '';
+    let pillStatus = null;
+    async function write(why, force = false) {
+      if (written && !force) return null;
       written = true;
       const out = { version: 1, why, href: location.href, ua: navigator.userAgent, at: new Date().toISOString(), marks,
         tier: marks.tier, format: FORMAT[marks.tier] || '', stamp: marks.stamp || '', canvas_format: navigator.gpu.getPreferredCanvasFormat(),
@@ -299,6 +302,55 @@
       } catch (e) {
         say('capture_write_failed', { error: String(e && e.message || e) });
       }
+      if (uploadPath) {
+        if (pillStatus) pillStatus.textContent = 'Packing & saving ' + ((capture.counts.render || 0) + (capture.counts.compute || 0)) + ' pipelines...';
+        try {
+          const resp = await fetch(uploadPath, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-WasmForge-Prewarm': '1' },
+            body: text,
+          });
+          const body = await resp.json().catch(() => ({ ok: resp.ok }));
+          say('capture_uploaded', { path: uploadPath, status: resp.status, ok: !!body.ok, pack: body.pack_file || '', pipelines: body.pipelines || 0 });
+          if (pillStatus) {
+            pillStatus.textContent = body.ok
+              ? ('Saved ' + (body.pack_file || 'prewarm pack') + ' (' + (body.pipelines || 0) + ' PSOs)')
+              : ('Upload failed: ' + (body.error || ('HTTP ' + resp.status)));
+          }
+          return body;
+        } catch (e) {
+          say('capture_upload_failed', { path: uploadPath, error: String(e && e.message || e) });
+          if (pillStatus) pillStatus.textContent = 'Upload failed: ' + String(e && e.message || e);
+          return null;
+        }
+      }
+      return out;
+    }
+    window.uePrewarmCapture = {
+      uploadNow: (why) => write(why || 'manual', true),
+      counts: capture.counts,
+      uploadPath,
+    };
+    if (uploadPath && query.get('harness') !== '1' && document.body) {
+      const pill = document.createElement('div');
+      pill.id = 'wasmforge-prewarm-pill';
+      pill.style.cssText = 'position:fixed;right:16px;top:16px;z-index:9999;display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:10px;background:#0b0c0de6;border:1px solid #f0b42999;color:#ffe3a3;font:600 13px/1.3 system-ui,sans-serif;box-shadow:0 2px 12px #0009';
+      pillStatus = document.createElement('span');
+      pillStatus.textContent = 'Prewarm capture active';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = 'Save & Pack Prewarm';
+      btn.style.cssText = 'padding:5px 10px;border-radius:6px;border:0;background:#f0b429;color:#111;font:700 12px system-ui,sans-serif;cursor:pointer';
+      btn.addEventListener('click', () => { write('manual-button', true); });
+      pill.appendChild(pillStatus);
+      pill.appendChild(btn);
+      document.body.appendChild(pill);
+      setInterval(() => {
+        if (!written && pillStatus) {
+          const psos = (capture.counts.render || 0) + (capture.counts.compute || 0);
+          pillStatus.textContent = 'Prewarm capture: ' + psos + ' PSOs / ' + (capture.counts.module || 0) + ' shaders';
+        }
+      }, 1000);
     }
     const delay = Math.max(1, Number(query.get('prewarm_capture_s')) || 8) * 1000;
     window.addEventListener('ue-ready', () => { marks.ready = now(); setTimeout(() => write('ready'), delay); }, { once: true });

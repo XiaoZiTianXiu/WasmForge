@@ -79,7 +79,10 @@
      the built-in ones); with GPU timing (timestamp-query) the lowest starting resolution step, as dynamic resolution lowers it
      under load (empty: no floor) -->
 <meta name="ue-default-tier" content="auto">
-<!-- WasmForge: Zero-Black-Frame sync live pipelines (1|0, ?zeroblack=1|0) and Domestic GPU mode (auto|perf|safe|off, ?domestic=perf|safe|off) -->
+<!-- WasmForge: Instant-Play preset (custom|balanced|lossless), OPFS differential cache (1|0, ?opfs=0), WebGPU memory guard (1|0, ?memguard=0), Zero-Black-Frame sync live pipelines (1|0, ?zeroblack=1|0), and Domestic GPU mode (auto|perf|safe|off, ?domestic=perf|safe|off) -->
+<meta name="ue-instant-play-preset" content="custom">
+<meta name="ue-opfs-cache" content="1">
+<meta name="ue-memory-guard" content="1">
 <meta name="ue-zero-black-frame" content="1">
 <meta name="ue-domestic-gpu" content="auto">
 <meta name="ue-desktop-tiers" content="">
@@ -372,6 +375,8 @@ for (const level of ['log', 'warn', 'error']) {
 <script src="wasm-gate.js"></script>
 <script src="wasm-compat.js"></script>
 <script src="wasm-prewarm.js"></script>
+<script src="wasm-opfs-cache.js"></script>
+<script src="wasmforge-bridge.js"></script>
 <script src="wasm-play.js"></script>
 <script src="wasm-loader.js"></script>
 <script>

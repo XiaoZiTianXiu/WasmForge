@@ -7,6 +7,7 @@
 
 #include "WebGPUCopies.h"
 #include "WebGPUBindGroups.h"
+#include "WebGPUMemoryGuard.h"
 #include "WebGPUStats.h"
 #include "Misc/ScopeExit.h"
 #include "Misc/ScopeLock.h"
@@ -345,6 +346,7 @@ FWebGPUBuffer::~FWebGPUBuffer()
 	if (StatsSize)
 	{
 		UE::RHICore::UpdateGlobalBufferStats(GetDesc(), StatsSize, false);
+		UE::WebGPU::MemoryGuardRemoveBufferBytes(StatsSize);
 	}
 #if !UE_BUILD_SHIPPING
 	{
@@ -378,6 +380,7 @@ FRHIBufferInitializer FWebGPUDynamicRHI::RHICreateBufferInitializer(FRHICommandL
 	// The RHI memory stats, so rhi.DumpMemory and stat RHI show what the GPU memory holds
 	Buffer->StatsSize = Buffer->AllocatedSize;
 	UE::RHICore::UpdateGlobalBufferStats(CreateDesc, Buffer->StatsSize, true);
+	UE::WebGPU::MemoryGuardAddBufferBytes(Buffer->StatsSize);
 #if !UE_BUILD_SHIPPING
 	{
 		FScopeLock Lock(&GLiveResourcesLock);
@@ -735,6 +738,7 @@ FWebGPUTexture::~FWebGPUTexture()
 	if (StatsSize)
 	{
 		UE::RHICore::UpdateGlobalTextureStats(GetDesc(), StatsSize, false, false);
+		UE::WebGPU::MemoryGuardRemoveTextureBytes(StatsSize);
 	}
 #if !UE_BUILD_SHIPPING
 	{
@@ -875,6 +879,7 @@ FRHITextureInitializer FWebGPUDynamicRHI::RHICreateTextureInitializer(FRHIComman
 	// The RHI memory stats, by the size the RHI reports for the description (RHICalcTexturePlatformSize)
 	Texture->StatsSize = WebGPUTextureSize(CreateDesc);
 	UE::RHICore::UpdateGlobalTextureStats(CreateDesc, Texture->StatsSize, false, true);
+	UE::WebGPU::MemoryGuardAddTextureBytes(Texture->StatsSize);
 #if !UE_BUILD_SHIPPING
 	{
 		FScopeLock Lock(&GLiveResourcesLock);
@@ -1064,6 +1069,7 @@ FTextureRHIRef FWebGPUDynamicRHI::RHIAsyncCreateTexture2D(uint32 SizeX, uint32 S
 	FWebGPUTexture* Raw = Texture.GetReference();
 	Texture->StatsSize = WebGPUTextureSize(Desc);
 	UE::RHICore::UpdateGlobalTextureStats(Desc, Texture->StatsSize, false, true);
+	UE::WebGPU::MemoryGuardAddTextureBytes(Texture->StatsSize);
 #if !UE_BUILD_SHIPPING
 	{
 		FScopeLock Lock(&GLiveResourcesLock);

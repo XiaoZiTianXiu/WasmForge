@@ -2141,6 +2141,23 @@ namespace UE::WebGPU
 		return true;
 	}
 
+	void TrimBindGroupCacheForMemoryPressure(uint32 MaxAgeFrames)
+	{
+		const uint32 Frame = GFrameNumberRenderThread;
+		TArray<uint64> StaleKeys;
+		for (const TPair<uint64, FCachedGroup>& Pair : GGroupCache)
+		{
+			if (Frame - Pair.Value.LastUsedFrame >= MaxAgeFrames)
+			{
+				StaleKeys.Add(Pair.Key);
+			}
+		}
+		for (uint64 Key : StaleKeys)
+		{
+			RemoveGroup(Key);
+		}
+	}
+
 	void ForgetBindGroupsUsing(const void* Handle)
 	{
 		BumpBindings();   // A memo's bind group may be one of them

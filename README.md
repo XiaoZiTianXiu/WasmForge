@@ -29,8 +29,9 @@ Unreal Engine `5.9.0-release` introduced an official `Engine/Platforms/Wasm` pla
 | **Browser Multiplayer Transport** | Dev-only Python WebSocket (`ws_relay.py`) | **HTTP/3 WebTransport unreliable datagrams + automatic WS/WSS fallback** (`SocketSubsystemWasm`) + standalone Rust **`WasmNetGateway`** (MIT/Apache-2.0, zero fork deps) |
 | **Browser Native `<video>` Media** | Commercial Bink Media only | Clean-room **`WasmBrowserMedia`** plugin (MP4, WebM, HLS, DASH into `UMediaPlayer` / `UMediaTexture`) |
 | **UE5 Plugin Ecosystem Parity** | Core + GeoReferencing / CommonUI / Bink | **`Water`** GPU QuadTree, **`PCG`** StaticMesh DI, **`Niagara`** StaticMesh & Fluid Grid2D/3D, **`ChaosFlesh`**, **`Interchange`** runtime import, **`GLTFExporter`**, **`MikkTSpace`**, **`ACLPlugin`**, **`RigLogic`** |
-| **World Partition Spatial Chunking** | Manual `DefaultPakFileRules.ini` | Deterministic 2D Morton Z-order chunk planner (**`WasmSpatialChunks.py`**) + near-lossless stage size analyzer & preset emitter (**`WasmStageAnalyzer.py`**) |
-| **Windows Build, Zero-Black-Frame & Domestic GPUs** | Standard UBT / 4 GiB default / 120s render-fence kill on hidden tabs | Windows UTF-8 (`chcp 65001`), opt-in **Wasm EH** (`-WasmExceptions` + thread/PNG SJLJ guards), **`-WasmStripLinkDebugInfo`**, **16 GiB** Memory64, **`r.WebGPU.ZeroBlackFrame=1`**, **hidden/frozen-tab render-fence protection**, and tiered **Domestic GPU Performance Unlock** (`Performance` + `Conservative` profiles, RenderBundles, 768 MB pool unlock, IPC-aware bench, Windows/UOS/Kylin launchers & `?compat=1` JSON diagnostic export) |
+| **World Partition Spatial Chunking & Instant-Play** | Manual `DefaultPakFileRules.ini`; Cache Storage only; manual prewarm CLI | One-click **`InstantPlayPreset`** (`Balanced`/`Lossless`), **OPFS content-addressed differential cache** (`wasm-opfs-cache.js`), **one-click PSO prewarm capture & auto-writeback** (`WasmPrewarmCapture.py` + `Capture_Prewarm_<Game>.bat`), **2D Morton spatial chunking** (`WasmSpatialChunks.py`), and **stage size analyzer** (`WasmStageAnalyzer.py`) |
+| **Web Frontend Bridge & VRAM Watermark Guard** | No built-in JS/TS bridge; fixed pool size until tab OOM | Clean-room **`WasmWebBridge`** plugin (`UWasmWebBridgeSubsystem`) + **`window.wasmforge` JS/TS SDK** (pre-ready queue, JSON & binary `Float32Array`, transparent canvas), plus **`WebGPUMemoryGuard`** (3-tier hysteresis scaling `r.Streaming.PoolSize` & `r.ScreenPercentage` + `window.ueMemoryGuard`) |
+| **Windows Build, Proxy Bypass, Zero-Black-Frame & Domestic GPUs** | Standard UBT / 4 GiB default / WinINET proxy breaks `[::1]` ZenServer / 120s render-fence kill on hidden tabs | Windows UTF-8 (`chcp 65001`), **automatic loopback/`[::1]` ZenServer proxy bypass**, opt-in **Wasm EH** (`-WasmExceptions`), **`-WasmStripLinkDebugInfo`**, **16 GiB** Memory64, **`r.WebGPU.ZeroBlackFrame=1`**, **hidden-tab render-fence protection**, and tiered **Domestic GPU Performance Unlock** (`Performance` + `Conservative`, RenderBundles, 768 MB pool, Windows/UOS/Kylin launchers & `?compat=1` JSON export) |
 
 ---
 
@@ -139,7 +140,7 @@ End-to-end verified from Unreal Editor build/cook/package through live Chromium 
   </tr>
 </table>
 
-- **Verified**: All WasmForge C++ engine & plugin changes compile cleanly under Wasm Clang 24 and Win64 MSVC; end-to-end Lyra Starter Game Wasm WebGPU build/cook/package/live Chromium SM5 gameplay, `WasmSpatialChunks.py` & `WasmStageAnalyzer.py` self-tests, `WasmNetGateway` live WebSocket/WebTransport-to-UDP integration tests, live Chromium WebGPU `?compat=1` diagnostics, and `WasmForgeAudit.py` clean-room hygiene checks pass.
+- **Verified**: All WasmForge C++ engine & plugin changes (`WebGPURHI`, `WebGPUMemoryGuard`, `WasmWebBridge`, `WasmTargetPlatform`, UBT/UAT) compile cleanly under Wasm Clang 24, Win64 MSVC, and .NET 10; end-to-end Lyra Starter Game Wasm WebGPU build/cook/package/live Chromium SM5 gameplay, live `[::1]` ZenServer proxy-bypass UAT staging, `WasmPrewarmCapture.py` / `WasmSpatialChunks.py` / `WasmStageAnalyzer.py` self-tests, `wasmforge-bridge.js` SDK unit tests, `WasmNetGateway` live WebSocket/WebTransport-to-UDP tests, live Chromium `?compat=1` diagnostics, and `WasmForgeAudit.py` clean-room hygiene checks pass.
 
 <p align="center">
   <img src="Engine/Platforms/Wasm/Docs/images/wasmforge-compat-report.png" alt="WasmForge Live WebGPU Compatibility & Domestic GPU Diagnostic Report (?compat=1)" width="510" />
@@ -162,7 +163,8 @@ End-to-end verified from Unreal Editor build/cook/package through live Chromium 
 - [Browser Native `<video>` Media (`WasmBrowserMedia`)](Engine/Platforms/Wasm/Docs/BrowserMedia.md)
 - [Multiplayer WebTransport + WebSocket Gateway (`WasmNetGateway`)](Engine/Platforms/Wasm/Docs/MultiplayerGateway.md)
 - [Experimental WebGPU Nanite (Opt-In)](Engine/Platforms/Wasm/Docs/ExperimentalNanite.md)
-- [Web Package Lightweighting Guide](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
+- [Web Package Lightweighting Guide (Instant-Play, OPFS & Prewarm Capture)](Engine/Platforms/Wasm/Docs/WebLightweighting.md)
+- [Web Frontend Bridge (`WasmWebBridge`) & WebGPU Memory Guard](Engine/Platforms/Wasm/Docs/WebBridge.md)
 - [Zero-Black-Frame & Domestic GPU Compatibility](Engine/Platforms/Wasm/Docs/DomesticGPUCompatibility.md)
 - [Contributing Guide](CONTRIBUTING.md) & [Security Policy](SECURITY.md)
 
