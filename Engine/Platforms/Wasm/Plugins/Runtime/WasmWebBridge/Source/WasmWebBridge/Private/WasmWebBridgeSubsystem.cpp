@@ -4,9 +4,17 @@
 #include "WasmWebBridgeSubsystem.h"
 
 #include "Containers/StringConv.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Dom/JsonObject.h"
+#include "Engine/GameInstance.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "HAL/CriticalSection.h"
 #include "Logging/LogMacros.h"
 #include "Misc/ScopeLock.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 
 #if PLATFORM_WASM
 #include <stdlib.h>
@@ -238,6 +246,8 @@ void UWasmWebBridgeSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UWasmWebBridgeSubsystem::Deinitialize()
 {
+	ReleaseEditorCameraSync();
+
 	if (TickHandle.IsValid())
 	{
 		FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
@@ -283,6 +293,10 @@ void UWasmWebBridgeSubsystem::FlushIncomingMessages()
 	FIncomingText TextMsg;
 	while (PendingTextMessages.Dequeue(TextMsg))
 	{
+		if (bAutoApplyEditorCameraSync && TextMsg.Channel.Equals(TEXT("__wasmforge.editorCamera"), ESearchCase::CaseSensitive))
+		{
+			ApplyEditorCameraSyncPayload(TextMsg.Payload);
+		}
 		OnMessageReceivedNative.Broadcast(TextMsg.Channel, TextMsg.Payload);
 		OnMessageReceived.Broadcast(TextMsg.Channel, TextMsg.Payload);
 	}
@@ -292,6 +306,119 @@ void UWasmWebBridgeSubsystem::FlushIncomingMessages()
 	{
 		OnBinaryReceivedNative.Broadcast(BinMsg.Channel, MakeArrayView(BinMsg.Data));
 		OnBinaryReceived.Broadcast(BinMsg.Channel, BinMsg.Data);
+	}
+}
+
+void UWasmWebBridgeSubsystem::ApplyEditorCameraSyncPayload(const FString& PayloadJson)
+{
+	TSharedPtr<FJsonObject> Root;
+	const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(PayloadJson);
+	if (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid())
+	{
+		return;
+	}
+
+	bool bRelease = false;
+	if (Root->TryGetBoolField(TEXT("release"), bRelease) && bRelease)
+	{
+		ReleaseEditorCameraSync();
+		return;
+	}
+
+	double X = 0.0, Y = 0.0, Z = 0.0;
+	double Pitch = 0.0, Yaw = 0.0, Roll = 0.0;
+	if (!Root->TryGetNumberField(TEXT("x"), X) ||
+		!Root->TryGetNumberField(TEXT("y"), Y) ||
+		!Root->TryGetNumberField(TEXT("z"), Z) ||
+		!Root->TryGetNumberField(TEXT("pitch"), Pitch) ||
+		!Root->TryGetNumberField(TEXT("yaw"), Yaw))
+	{
+		return;
+	}
+	Root->TryGetNumberField(TEXT("roll"), Roll);
+	double Fov = 90.0;
+	const bool bHasFov = Root->TryGetNumberField(TEXT("fov"), Fov) && Fov >= 5.0 && Fov <= 170.0;
+
+	UGameInstance* GI = GetGameInstance();
+	UWorld* World = GI ? GI->GetWorld() : nullptr;
+	if (!World)
+	{
+		return;
+	}
+	APlayerController* PC = World->GetFirstPlayerController();
+	if (!PC)
+	{
+		return;
+	}
+
+	ACameraActor* Cam = EditorSyncCamera.Get();
+	if (!Cam || Cam->GetWorld() != World)
+	{
+		FActorSpawnParameters SpawnParams;
+		SpawnParams.ObjectFlags |= RF_Transient;
+		SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		Cam = World->SpawnActor<ACameraActor>(ACameraActor::StaticClass(), FVector(X, Y, Z), FRotator(Pitch, Yaw, Roll), SpawnParams);
+		if (!Cam)
+		{
+			return;
+		}
+		Cam->SetActorEnableCollision(false);
+		if (UCameraComponent* CamComp = Cam->GetCameraComponent())
+		{
+			CamComp->bConstrainAspectRatio = false;
+		}
+		PreviousViewTarget = PC->GetViewTarget();
+		EditorSyncCamera = Cam;
+		PC->SetViewTarget(Cam);
+		UE_LOG(LogWasmWebBridge, Display, TEXT("WasmWebBridge: attached live Editor Companion Preview camera."));
+	}
+
+	Cam->SetActorLocationAndRotation(FVector(X, Y, Z), FRotator(Pitch, Yaw, Roll), false, nullptr, ETeleportType::TeleportPhysics);
+	if (bHasFov)
+	{
+		if (UCameraComponent* CamComp = Cam->GetCameraComponent())
+		{
+			CamComp->SetFieldOfView(static_cast<float>(Fov));
+		}
+	}
+	if (PC->GetViewTarget() != Cam)
+	{
+		PreviousViewTarget = PC->GetViewTarget();
+		PC->SetViewTarget(Cam);
+	}
+}
+
+void UWasmWebBridgeSubsystem::ReleaseEditorCameraSync()
+{
+	ACameraActor* Cam = EditorSyncCamera.Get();
+	EditorSyncCamera.Reset();
+
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UWorld* World = GI->GetWorld())
+		{
+			if (APlayerController* PC = World->GetFirstPlayerController())
+			{
+				if (Cam && PC->GetViewTarget() == Cam)
+				{
+					AActor* Restore = PreviousViewTarget.Get();
+					if (!Restore || Restore == Cam)
+					{
+						Restore = PC->GetPawn();
+					}
+					if (Restore)
+					{
+						PC->SetViewTarget(Restore);
+					}
+				}
+			}
+		}
+	}
+	PreviousViewTarget.Reset();
+
+	if (Cam && IsValid(Cam))
+	{
+		Cam->Destroy();
 	}
 }
 

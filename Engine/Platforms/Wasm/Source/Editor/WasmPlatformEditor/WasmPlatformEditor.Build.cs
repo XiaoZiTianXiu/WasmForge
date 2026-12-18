@@ -9,7 +9,7 @@ public class WasmPlatformEditor : ModuleRules
 {
 	public WasmPlatformEditor(ReadOnlyTargetRules Target) : base(Target)
 	{
-		PrivateDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "UnrealEd", "LauncherServices", "Projects", "TargetPlatform", "TargetDeviceServices", "ToolMenus", "Slate", "SlateCore" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "UnrealEd", "LauncherServices", "Projects", "TargetPlatform", "TargetDeviceServices", "ToolMenus", "Slate", "SlateCore", "HTTP" });
 		// ITurnkeySupportModule (Wasm.PlatformsMenu)
 		PrivateIncludePathModuleNames.AddRange(new string[] { "TurnkeySupport" });
 	}

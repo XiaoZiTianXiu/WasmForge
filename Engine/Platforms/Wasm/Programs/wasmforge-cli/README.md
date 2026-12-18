@@ -6,7 +6,7 @@ Standalone, zero-Python single-binary Rust toolchain for **WasmForge** (Unreal E
 
 | Subcommand | Replaces / Enhances | Highlights |
 |---|---|---|
-| `wasmforge-cli serve` | `serve.py` | Zero-Python COOP/COEP/CORP HTTP server, Range `206`, transparent `.br` negotiation, `/__ue/session` SSE auto-exit, DNS-rebinding guard, and `--log-json <file>` NDJSON byte-range tracer for IoStore relayout |
+| `wasmforge-cli serve` | `serve.py` | Zero-Python COOP/COEP/CORP HTTP server, Range `206`, transparent `.br` negotiation, `/__ue/session` SSE auto-exit, DNS-rebinding guard, `--log-json <file>` byte-range tracer, and loopback `/__wasmforge/editor-camera` SSE relay for live Unreal Editor viewport camera sync |
 | `wasmforge-cli prewarm capture` / `pack` | `WasmPrewarmCapture.py` + `prewarm_pack.py` | One-click browser PSO capture (`POST /__wasmforge/prewarm-save`), **`naga`-verified WGSL minification** (default on; opt out via `--no-minify-wgsl`), native WebAssembly `code_hash` & stamp calculation, atomic stage install + `<Project>/Build/Wasm/PipelinePrewarm/` writeback |
 | `wasmforge-cli compress` | Sequential C# Brotli packaging | Multi-core `rayon` parallel Brotli (q1–q11) with freshness skip, `wasm-cache.json` `.br` refresh, and **`--skip-containers`** mode wired directly into UAT `WriteBrotliSiblings()` (`~5–10×` faster packaging) |
 | `wasmforge-cli check` | `check_stage.py` | Multi-core parallel SHA-1, size, `.br` sidecar, `wasm-delta.json` / `patches/*.wfdelta`, and unlisted-file stage integrity verifier |

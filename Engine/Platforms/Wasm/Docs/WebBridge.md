@@ -121,6 +121,15 @@ WasmForge provides a zero-dependency `@wasmforge/sdk` package in [`Engine/Platfo
 
 See [`WebSDK/README.md`](../Plugins/Runtime/WasmWebBridge/WebSDK/README.md) for full React 18 and Vue 3 examples.
 
+### Editor Companion WebGPU Preview & 20 Hz Live Camera Sync (`WasmPlatformEditor`)
+
+To inspect a true packaged WebGPU build side-by-side while editing lighting, materials, or level layout in Unreal Editor:
+
+- **In-Editor Viewport Preview (no packaging required)**: open **Settings → Preview Platform → Wasm** and select **`WebGPU Desktop SM5`** (`SP_WEBGPU_SM5` + `Wasm_Desktop` DeviceProfile, enabled when `bTargetDesktopTier=True`), **`WebGPU Deferred`**, or **`WebGPU Forward`**.
+- **Side-by-Side True WebGPU Companion Preview**: open **Tools → WasmForge → WasmForge WebGPU Preview** (or run console command `Wasm.Preview [desktop|deferred|forward|compat]`).
+  - Automatically starts `wasmforge-cli serve` (falling back to `serve.py`) on `Saved/StagedBuilds/Wasm` and opens a borderless Chrome/Edge `--app` window (`?tier=desktop&wf-sync=1`).
+  - Streams the active Editor perspective viewport location, rotation, and FOV at **20 Hz** over loopback `POST /__wasmforge/editor-camera` → SSE `/__wasmforge/editor-camera/stream` → `wasmforge-bridge.js` → `UWasmWebBridgeSubsystem` (automatically driving a transient `ACameraActor` view target, with zero Blueprint setup required; toggle off via menu or `Wasm.CameraSync 0` to restore gameplay camera control immediately).
+
 ---
 
 ## 3. Native CJK IME & Mobile Virtual Keyboard (`FWasmTextInputMethodSystem` + `wasm-ime.js`)

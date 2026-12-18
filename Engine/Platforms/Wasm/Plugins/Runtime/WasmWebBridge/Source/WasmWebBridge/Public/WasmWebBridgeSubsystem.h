@@ -72,6 +72,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "WasmForge|WebBridge")
 	void FlushIncomingMessages();
 
+	/** When true (default), incoming '__wasmforge.editorCamera' messages from WasmForge Companion Preview automatically move a transient sync camera view target. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WasmForge|WebBridge")
+	bool bAutoApplyEditorCameraSync = true;
+
+	/** Releases the transient Editor Companion Preview camera and restores the player controller's previous view target. */
+	UFUNCTION(BlueprintCallable, Category = "WasmForge|WebBridge")
+	void ReleaseEditorCameraSync();
+
 	/** Internal thread-safe entrypoints invoked by Emscripten exports on the browser main thread. */
 	void EnqueueIncomingText(FString&& Channel, FString&& PayloadJson);
 	void EnqueueIncomingBinary(FString&& Channel, TArray<uint8>&& Data);
@@ -90,8 +98,11 @@ private:
 	};
 
 	bool HandleTick(float DeltaTime);
+	void ApplyEditorCameraSyncPayload(const FString& PayloadJson);
 
 	TQueue<FIncomingText, EQueueMode::Mpsc> PendingTextMessages;
 	TQueue<FIncomingBinary, EQueueMode::Mpsc> PendingBinaryMessages;
 	FTSTicker::FDelegateHandle TickHandle;
+	TWeakObjectPtr<class ACameraActor> EditorSyncCamera;
+	TWeakObjectPtr<class AActor> PreviousViewTarget;
 };

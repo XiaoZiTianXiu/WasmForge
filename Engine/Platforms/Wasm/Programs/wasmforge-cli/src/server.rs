@@ -24,7 +24,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 pub const PREWARM_UPLOAD_PATH: &str = "/__wasmforge/prewarm-save";
+pub const EDITOR_CAMERA_PATH: &str = "/__wasmforge/editor-camera";
+pub const EDITOR_CAMERA_STREAM_PATH: &str = "/__wasmforge/editor-camera/stream";
 const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CAMERA_BYTES: usize = 4096;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 const PAGE_ROOT_NAMES: &[&str] = &["_headers", "NOTICES.txt", "UECommandLine.txt"];
@@ -125,6 +128,8 @@ struct ServerState {
     log_json: Option<Mutex<fs::File>>,
     prewarm: Option<PrewarmConfig>,
     prewarm_lock: Mutex<()>,
+    editor_camera: Mutex<Option<(u64, String)>>,
+    editor_camera_notify: Notify,
     shutdown: Notify,
 }
 
@@ -282,6 +287,8 @@ pub async fn run_server(cfg: ServeConfig) -> Result<(), String> {
         log_json: log_json_file,
         prewarm: cfg.prewarm.clone(),
         prewarm_lock: Mutex::new(()),
+        editor_camera: Mutex::new(None),
+        editor_camera_notify: Notify::new(),
         shutdown: Notify::new(),
     });
 
@@ -348,6 +355,8 @@ pub async fn run_server_on_listener(
         log_json: None,
         prewarm: cfg.prewarm,
         prewarm_lock: Mutex::new(()),
+        editor_camera: Mutex::new(None),
+        editor_camera_notify: Notify::new(),
         shutdown: Notify::new(),
     });
     let st_shut = Arc::clone(&state);
@@ -560,6 +569,96 @@ async fn handle_connection(
             return Ok(());
         }
         send_simple(&mut stream, 404, "Not Found", b"", "text/plain").await?;
+        return Ok(());
+    }
+
+    // Editor Companion Preview live camera sync relay (loopback-only)
+    if req.method == "POST" && path_only == EDITOR_CAMERA_PATH {
+        if !peer.ip().is_loopback() {
+            send_simple(&mut stream, 403, "Forbidden", b"loopback only", "text/plain").await?;
+            return Ok(());
+        }
+        if req.body.is_empty() || req.body.len() > MAX_CAMERA_BYTES {
+            send_simple(&mut stream, 400, "Bad Request", b"invalid camera payload", "text/plain").await?;
+            return Ok(());
+        }
+        let Ok(text) = std::str::from_utf8(&req.body) else {
+            send_simple(&mut stream, 400, "Bad Request", b"invalid utf8", "text/plain").await?;
+            return Ok(());
+        };
+        if serde_json::from_str::<serde_json::Value>(text).is_err() {
+            send_simple(&mut stream, 400, "Bad Request", b"invalid json", "text/plain").await?;
+            return Ok(());
+        }
+        let compact = text.trim().replace(['\r', '\n'], " ");
+        {
+            let mut guard = state.editor_camera.lock().unwrap();
+            let next_seq = guard.as_ref().map(|(s, _)| s + 1).unwrap_or(1);
+            *guard = Some((next_seq, compact));
+        }
+        state.editor_camera_notify.notify_waiters();
+        send_simple(&mut stream, 204, "No Content", b"", "text/plain").await?;
+        return Ok(());
+    }
+
+    if req.method == "GET" && path_only == EDITOR_CAMERA_PATH {
+        if !peer.ip().is_loopback() {
+            send_simple(&mut stream, 403, "Forbidden", b"loopback only", "text/plain").await?;
+            return Ok(());
+        }
+        let payload = state
+            .editor_camera
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, s)| s.clone())
+            .unwrap_or_else(|| "{}".to_string());
+        send_simple(&mut stream, 200, "OK", payload.as_bytes(), "application/json").await?;
+        return Ok(());
+    }
+
+    if req.method == "GET" && path_only == EDITOR_CAMERA_STREAM_PATH {
+        if !peer.ip().is_loopback() {
+            send_simple(&mut stream, 403, "Forbidden", b"loopback only", "text/plain").await?;
+            return Ok(());
+        }
+        let header = "HTTP/1.1 200 OK\r\n\
+                      Content-Type: text/event-stream\r\n\
+                      Cache-Control: no-store\r\n\
+                      Cross-Origin-Opener-Policy: same-origin\r\n\
+                      Cross-Origin-Embedder-Policy: require-corp\r\n\
+                      Cross-Origin-Resource-Policy: same-origin\r\n\
+                      Connection: close\r\n\r\n";
+        if stream.write_all(header.as_bytes()).await.is_err() {
+            return Ok(());
+        }
+        let mut last_seq: u64 = 0;
+        loop {
+            let pending = {
+                let guard = state.editor_camera.lock().unwrap();
+                match guard.as_ref() {
+                    Some((seq, payload)) if *seq != last_seq => Some((*seq, payload.clone())),
+                    _ => None,
+                }
+            };
+            if let Some((seq, payload)) = pending {
+                last_seq = seq;
+                let frame = format!("data: {payload}\n\n");
+                if stream.write_all(frame.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            let notified = state.editor_camera_notify.notified();
+            tokio::select! {
+                _ = state.shutdown.notified() => break,
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    if stream.write_all(b": keepalive\n\n").await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -1017,7 +1116,19 @@ mod tests {
         assert!(stage.join("MockGame/Content/WebGPUPrewarm-SF_WEBGPU_SM5.json").is_file());
         assert!(proj.join("Build/Wasm/PipelinePrewarm/WebGPUPrewarm-SF_WEBGPU_SM5.json").is_file());
 
-        // 5. Verify check_stage passes on the freshly updated stage!
+        // 5. Editor Companion Preview live camera relay (POST -> GET)
+        let cam_json = r#"{"x":123.5,"y":-45.0,"z":220.0,"pitch":-12.5,"yaw":90.0,"roll":0.0,"fov":90.0}"#;
+        let cam_post = format!(
+            "POST {EDITOR_CAMERA_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{cam_json}",
+            cam_json.len()
+        );
+        let resp_cam_post = raw_http(port, &cam_post).await;
+        assert!(resp_cam_post.starts_with("HTTP/1.1 204 No Content"), "{resp_cam_post}");
+        let resp_cam_get = raw_http(port, &format!("GET {EDITOR_CAMERA_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")).await;
+        assert!(resp_cam_get.starts_with("HTTP/1.1 200 OK"), "{resp_cam_get}");
+        assert!(resp_cam_get.contains("\"x\":123.5"), "{resp_cam_get}");
+
+        // 6. Verify check_stage passes on the freshly updated stage!
         // Add minimal required scripts for check_stage
         for f in ["sw.js", "wasm-loader.js", "wasm-play.js", "wasm-compat.js", "wasm-harness.js", "wasm-prewarm.js"] {
             fs::write(stage.join(f), b"// ok").unwrap();

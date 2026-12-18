@@ -448,6 +448,9 @@ class Handler(SimpleHTTPRequestHandler):
     shaper: Shaper | None = None
     sessions: Sessions | None = None
     game: GameRun | None = None
+    _editor_camera_cond = threading.Condition()
+    _editor_camera_seq = 0
+    _editor_camera_payload: str | None = None
 
     def log_message(self, fmt, *args):  # quieter than the default: one line per request on stderr
         # a request line that did not parse (400, 414, 505) is logged before it has a path, and command is reset to None
@@ -628,6 +631,12 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path.split("?")[0] == "/__ue/inflight":
             self._in_flight()
             return
+        if self.path.split("?")[0] == "/__wasmforge/editor-camera":
+            self._editor_camera_get()
+            return
+        if self.path.split("?")[0] == "/__wasmforge/editor-camera/stream":
+            self._editor_camera_stream()
+            return
         self._serve(head=False)
 
     def do_POST(self):
@@ -635,6 +644,9 @@ class Handler(SimpleHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:  # not a number: the body cannot be read or skipped
             self._refuse(HTTPStatus.BAD_REQUEST)
+            return
+        if self.path.split("?")[0] == "/__wasmforge/editor-camera":
+            self._editor_camera_post(length)
             return
         found = self.game is not None and self.path.split("?")[0].endswith("/__ue/log")
         # only the served page in a browser on this computer (UAT's -run serves 127.0.0.1): a loopback client, its own
@@ -658,6 +670,75 @@ class Handler(SimpleHTTPRequestHandler):
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
+
+    def _is_loopback_client(self) -> bool:
+        addr = self.client_address[0]
+        return addr in ("127.0.0.1", "::1") or addr.startswith("::ffff:127.")
+
+    def _editor_camera_post(self, length: int):
+        if not self._is_loopback_client() or not self._origin_allowed():
+            self._refuse(HTTPStatus.FORBIDDEN)
+            return
+        if length <= 0 or length > 4096:
+            self._refuse(HTTPStatus.BAD_REQUEST)
+            return
+        raw = self.rfile.read(length).decode("utf-8", "replace").strip()
+        try:
+            json.loads(raw)
+        except ValueError:
+            self._refuse(HTTPStatus.BAD_REQUEST)
+            return
+        compact = raw.replace("\r", " ").replace("\n", " ")
+        with Handler._editor_camera_cond:
+            Handler._editor_camera_seq += 1
+            Handler._editor_camera_payload = compact
+            Handler._editor_camera_cond.notify_all()
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._common_headers(Path("editor-camera"))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _editor_camera_get(self):
+        if not self._is_loopback_client():
+            self._refuse(HTTPStatus.FORBIDDEN)
+            return
+        with Handler._editor_camera_cond:
+            body = (Handler._editor_camera_payload or "{}").encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self._common_headers(Path("editor-camera"))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _editor_camera_stream(self):
+        if not self._is_loopback_client() or not self._origin_allowed():
+            self._refuse(HTTPStatus.FORBIDDEN)
+            return
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self._common_headers(Path("editor-camera"))
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        last_seq = 0
+        try:
+            while True:
+                with Handler._editor_camera_cond:
+                    if Handler._editor_camera_seq == last_seq:
+                        Handler._editor_camera_cond.wait(timeout=5.0)
+                    seq = Handler._editor_camera_seq
+                    payload = Handler._editor_camera_payload
+                if seq != last_seq and payload is not None:
+                    last_seq = seq
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                else:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except OSError:
+            pass
 
     def _in_flight(self):
         """The responses in flight now, how many began and ended, and the most at once, as JSON: a reader waiting for the

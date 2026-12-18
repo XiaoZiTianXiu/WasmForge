@@ -40,6 +40,7 @@
 #include "Misc/FileHelper.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Framework/MultiBox/MultiBox.h"
+#include "WasmForgeCompanionPreview.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogWasmLaunch, Log, All);
 
@@ -466,6 +467,10 @@ class FWasmPlatformEditorModule : public IModuleInterface
 {
 	IConsoleObject* Command = nullptr;
 	IConsoleObject* MenuCommand = nullptr;
+	IConsoleObject* PreviewCommand = nullptr;
+	IConsoleObject* PreviewStopCommand = nullptr;
+	IConsoleObject* CameraSyncCommand = nullptr;
+	UE::WasmPlatformEditor::FWasmForgeCompanionPreview CompanionPreview;
 
 public:
 	virtual void StartupModule() override
@@ -476,16 +481,29 @@ public:
 		MenuCommand = IConsoleManager::Get().RegisterConsoleCommand(TEXT("Wasm.PlatformsMenu"),
 			TEXT("Logs the Platforms menu's entries, whether each is enabled and its tooltip: Wasm.PlatformsMenu [-Out=<file>] [-Delay=<s>] [-Exit]"),
 			FConsoleCommandWithArgsDelegate::CreateStatic(&UE::WasmPlatformEditor::DumpPlatformsMenu), ECVF_Default);
+		PreviewCommand = IConsoleManager::Get().RegisterConsoleCommand(TEXT("Wasm.Preview"),
+			TEXT("Launch side-by-side borderless WebGPU Companion Preview with live Editor camera sync: Wasm.Preview [desktop|deferred|forward|compat] [-Stage=<dir>] [-Port=8910] [-NoCameraSync] [-NoBrowser]"),
+			FConsoleCommandWithArgsDelegate::CreateRaw(&CompanionPreview, &UE::WasmPlatformEditor::FWasmForgeCompanionPreview::ExecPreview), ECVF_Default);
+		PreviewStopCommand = IConsoleManager::Get().RegisterConsoleCommand(TEXT("Wasm.PreviewStop"),
+			TEXT("Stops the WasmForge Companion WebGPU Preview server and releases browser camera sync."),
+			FConsoleCommandWithArgsDelegate::CreateRaw(&CompanionPreview, &UE::WasmPlatformEditor::FWasmForgeCompanionPreview::ExecPreviewStop), ECVF_Default);
+		CameraSyncCommand = IConsoleManager::Get().RegisterConsoleCommand(TEXT("Wasm.CameraSync"),
+			TEXT("Toggles or sets live Editor viewport camera sync to the companion WebGPU browser: Wasm.CameraSync [0|1]"),
+			FConsoleCommandWithArgsDelegate::CreateRaw(&CompanionPreview, &UE::WasmPlatformEditor::FWasmForgeCompanionPreview::ExecCameraSync), ECVF_Default);
+
+		CompanionPreview.RegisterMenus();
 	}
 
 	virtual void ShutdownModule() override
 	{
+		CompanionPreview.Shutdown();
+
 		if (UE::WasmPlatformEditor::GMenuDumpTicker.IsValid())
 		{
 			FTSTicker::GetCoreTicker().RemoveTicker(UE::WasmPlatformEditor::GMenuDumpTicker);
 			UE::WasmPlatformEditor::GMenuDumpTicker.Reset();
 		}
-		for (IConsoleObject** Object : { &Command, &MenuCommand })
+		for (IConsoleObject** Object : { &Command, &MenuCommand, &PreviewCommand, &PreviewStopCommand, &CameraSyncCommand })
 		{
 			if (*Object)
 			{

@@ -17,5 +17,12 @@ public class WasmWebBridge : ModuleRules
 				"Engine",
 			}
 		);
+
+		PrivateDependencyModuleNames.AddRange(
+			new string[]
+			{
+				"Json",
+			}
+		);
 	}
 }

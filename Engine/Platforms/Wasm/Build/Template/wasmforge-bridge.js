@@ -238,6 +238,56 @@
     }, 1000);
   }
 
+  // Live Editor Viewport Camera Sync (?wf-sync=1): subscribes to local preview server SSE stream
+  // (/__wasmforge/editor-camera/stream) and forwards poses into UWasmWebBridgeSubsystem ('__wasmforge.editorCamera').
+  let cameraSyncSource = null;
+  let cameraSyncActive = false;
+
+  function startCameraSync(streamUrl) {
+    if (typeof EventSource === 'undefined') return false;
+    stopCameraSync();
+    const url = streamUrl || '/__wasmforge/editor-camera/stream';
+    try {
+      cameraSyncSource = new EventSource(url);
+      cameraSyncActive = true;
+      cameraSyncSource.onmessage = (ev) => {
+        if (ev && typeof ev.data === 'string' && ev.data.trim()) {
+          try { bridge.send('__wasmforge.editorCamera', ev.data); } catch (e) {}
+        }
+      };
+      cameraSyncSource.onerror = () => {
+        // Browser EventSource automatically retries; keep status flag accurate
+      };
+      console.log('[wasmforge] Editor viewport camera sync listening on ' + url);
+      return true;
+    } catch (e) {
+      cameraSyncActive = false;
+      return false;
+    }
+  }
+
+  function stopCameraSync() {
+    if (cameraSyncSource) {
+      try { cameraSyncSource.close(); } catch (e) {}
+      cameraSyncSource = null;
+    }
+    cameraSyncActive = false;
+  }
+
+  bridge.startCameraSync = startCameraSync;
+  bridge.stopCameraSync = stopCameraSync;
+  Object.defineProperty(bridge, 'cameraSyncActive', { get() { return cameraSyncActive; } });
+
+  try {
+    if (typeof location !== 'undefined' && typeof URLSearchParams !== 'undefined') {
+      const qs = new URLSearchParams(location.search || '');
+      const syncFlag = (qs.get('wf-sync') || '').toLowerCase();
+      if (syncFlag === '1' || syncFlag === 'true') {
+        startCameraSync();
+      }
+    }
+  } catch (e) { /* non-browser environment */ }
+
   // Fallback: if a project doesn't explicitly call NotifyWebReady(), resolve when the engine signals 'ue-ready'
   window.addEventListener('ue-ready', () => {
     if (!readyResolved) {
