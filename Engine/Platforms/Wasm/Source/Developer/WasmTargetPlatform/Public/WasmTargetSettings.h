@@ -547,4 +547,19 @@ public:
 	 *  and auto-pack WebGPUPrewarm-<ShaderFormat>.json back into the stage and project PipelinePrewarm folder. */
 	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Include One-Click Prewarm Capture Launcher In Archive"))
 	bool bIncludePrewarmCaptureLauncher = true;
+
+	/** Allow automatic fallback from Core WebGPU to WebGPU Compatibility Mode (OpenGL ES 3.1 / D3D11 / legacy Vulkan)
+	 *  when no Core adapter is available (writes <meta name="ue-compat-mode-fallback">). */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Enable WebGPU Compatibility Mode Fallback"))
+	bool bEnableCompatibilityModeFallback = true;
+
+	/** Opt-in WebAssembly Relaxed SIMD (-mrelaxed-simd). Default false for widest compatibility with older domestic Chromium,
+	 *  LoongArch64, and HarmonyOS ArkWeb builds. */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Opt-In Wasm Relaxed SIMD (-WasmRelaxedSimd)"))
+	bool bUseWasmRelaxedSimd = false;
+
+	/** Maximum PSO prewarm pipelines launched per PumpPrewarms tick on domestic GPUs to prevent 2s driver TDR resets
+	 *  (-1 = automatic: 8 in domestic mode, 0 = unlimited, >0 = explicit cap). */
+	UPROPERTY(EditAnywhere, config, Category = "WasmForge", meta = (DisplayName = "Domestic GPU Prewarm Batch Limit (-1 = Auto 8)", ClampMin = "-1", ClampMax = "64"))
+	int32 DomesticPrewarmBatchLimit = -1;
 };

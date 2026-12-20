@@ -9,6 +9,7 @@ mod relayout;
 mod server;
 mod symbolicate;
 mod util;
+mod wasm_inspect;
 mod wgsl;
 mod xinchuang;
 
@@ -129,6 +130,21 @@ enum Commands {
         /// Treat portability warnings as non-zero exit
         #[arg(long)]
         deny_warnings: bool,
+        /// Enforce WebGPU Compatibility Mode restrictions (dpdxFine, sample_mask, texture_cube_array, VS storage, bgra8 storage)
+        #[arg(long)]
+        compat_mode: bool,
+        /// Report conservative domestic GPU advisories (workgroup shared memory > 16 KiB, invocations > 256)
+        #[arg(long)]
+        domestic: bool,
+    },
+
+    /// Inspect a .wasm binary (Memory64/wasm32, SIMD128, Relaxed-SIMD, atomics) and report domestic OS/CPU/browser verdicts
+    InspectWasm {
+        /// Path to a .wasm binary file
+        file: PathBuf,
+        /// Output report as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Generate WFDP binary delta patches (patches/*.wfdelta + wasm-delta.json) between two staged builds for OPFS hot updates
@@ -524,8 +540,16 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             path,
             json,
             deny_warnings,
+            compat_mode,
+            domestic,
         } => {
-            let report = wgsl::lint_wgsl(&path)?;
+            let report = wgsl::lint_wgsl_with_options(
+                &path,
+                wgsl::LintOptions {
+                    compat_mode,
+                    domestic,
+                },
+            )?;
             if json {
                 println!(
                     "{}",
@@ -548,6 +572,19 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 Ok(ExitCode::SUCCESS)
             }
+        }
+
+        Commands::InspectWasm { file, json } => {
+            let report = wasm_inspect::inspect_wasm_file(&file)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                wasm_inspect::print_report(&report);
+            }
+            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Diff {

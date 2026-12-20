@@ -502,6 +502,15 @@ window.ueCompat = (() => {
   // shows software rendering, else maybe off), then the GPU or driver the browser blocks; a WebGL that names a GPU puts the block first
   // page: the browser's GPU page, '' for a browser with none (the text then leaves the "(see ...)" out)
   function noAdapterDesktop(b, page, seen) {
+    if (b.domesticBrowser || b.osDistro) {
+      const hint = b.os === 'Linux'
+        ? '请使用 bash launch_chromium_uos_kylin.sh <URL> --auto-icd --compat-mode 启动（自动优选硬件 Vulkan ICD，并支持 GLES 兼容模式回退）。'
+        : '请使用 launch_chromium_windows_domestic.bat <URL> --vulkan（或在设置 > 显示 > 图形 中将浏览器设为高性能独显），也可追加 --compat-mode 重试。';
+      const detail = seen.rendering === 'software' ? '当前为软件渲染（' + (seen.name || 'SwiftShader/llvmpipe') + '），硬件加速未启用或显卡驱动被浏览器黑名单拦截。'
+        : seen.rendering === 'hardware' ? `WebGL 可使用 ${seen.name}，但 WebGPU 未获得可用硬件适配器（可能被驱动/内核版本拦截）。`
+        : '浏览器未能获得可用的 WebGPU 硬件适配器。';
+      return `${detail}${hint}` + (page ? ` 排查页：${page}。` : '');
+    }
     const steps = accelerationSteps(b);
     const see = page ? ` (see ${page})` : '';
     if (seen.rendering === 'software') {
@@ -562,13 +571,14 @@ window.ueCompat = (() => {
       let adapter = null;
       let usedCompatMode = false;
       const forceCompatMode = query.get('compat-mode') === '1';
+      const allowCompatFallback = setting('ue-compat-mode-fallback', '1') !== '0';
       try {
         if (forceCompatMode) {
           adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance', featureLevel: 'compatibility' });
           usedCompatMode = !!adapter;
         } else {
           adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-          if (!adapter) {
+          if (!adapter && allowCompatFallback) {
             adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance', featureLevel: 'compatibility' });
             if (adapter) {
               usedCompatMode = true;
@@ -604,6 +614,15 @@ window.ueCompat = (() => {
         const seen = browser().os === 'iOS' ? { rendering: 'unknown', renderer: '' } : rendering();
         console.log('WEB_COMPAT no adapter: rendering ' + seen.rendering + (seen.renderer ? ' (' + seen.renderer + ')' : ''));
         if (onLinux() && /Chrome|Chromium|Edge/.test(browser().name)) {
+          const lb = browser();
+          if (lb.osDistro || lb.domesticBrowser) {
+            return {
+              message: `检测到国产 Linux 系统（${lb.osDistro || lb.domesticBrowser}）未获得 WebGPU 硬件适配器。`
+                + '请使用 bash launch_chromium_uos_kylin.sh <URL> --auto-icd --compat-mode 启动（自动跳过 llvmpipe 并启用 Vulkan / GLES 兼容回退），'
+                + '或在 chrome://flags 开启 #enable-unsafe-webgpu 与 #enable-vulkan（详见 chrome://gpu）。',
+              adapter: null, kind: 'browser', rendering: seen.rendering,
+            };
+          }
           // software rendering there: the flags cannot help until the browser uses the GPU at all
           const accel = seen.rendering === 'software'
             ? 'The browser\'s hardware acceleration is off as well (it draws without the GPU: software rendering' + (seen.name ? ', ' + seen.name : '') + '). '

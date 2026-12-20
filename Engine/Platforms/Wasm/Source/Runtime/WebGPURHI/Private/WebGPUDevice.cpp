@@ -1280,6 +1280,41 @@ namespace
 		}
 	}
 
+	/** WasmForge Wave 8: Applies WebGPU Compatibility Mode CVar restrictions when running on GLES 3.1 / D3D11 / legacy Vulkan backends. */
+	void ApplyCompatibilityModeCVars()
+	{
+		if (!GWebGPU.bCompatibilityMode || !IsInGameThread())
+		{
+			return;
+		}
+		auto SetCompat = [](const TCHAR* Name, int32 Value) -> bool
+		{
+			IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(Name);
+			if (!CVar || (uint32(CVar->GetFlags()) & ECVF_SetByMask) > uint32(ECVF_SetByDeviceProfile))
+			{
+				return false;
+			}
+			CVar->Set(Value, ECVF_SetByDeviceProfile);
+			return true;
+		};
+		FString Applied;
+		if (SetCompat(TEXT("r.Mobile.ExtendedGBuffer"), 0)) { Applied += TEXT(" r.Mobile.ExtendedGBuffer=0"); }
+		if (SetCompat(TEXT("r.AllowPointLightCubemapShadows"), 0)) { Applied += TEXT(" r.AllowPointLightCubemapShadows=0"); }
+		if (GWebGPU.MaxStorageBuffersInVertexStage == 0)
+		{
+			if (SetCompat(TEXT("r.Mobile.UseGPUScene"), 0)) { Applied += TEXT(" r.Mobile.UseGPUScene=0"); }
+			if (SetCompat(TEXT("r.GPUScene.SupportMinimalGPUScene"), 0)) { Applied += TEXT(" r.GPUScene.SupportMinimalGPUScene=0"); }
+		}
+		if (!Applied.IsEmpty())
+		{
+			UE_LOGF(LogWebGPU, Display, "WebGPU Compatibility Mode applied spec CVars (vsStorageBuf=%u, fsStorageBuf=%u, fsStorageTex=%u):%ls",
+				GWebGPU.MaxStorageBuffersInVertexStage,
+				GWebGPU.MaxStorageBuffersInFragmentStage,
+				GWebGPU.MaxStorageTexturesInFragmentStage,
+				*Applied);
+		}
+	}
+
 	// navigator.deviceMemory in GB (rounded down to a power of two by the browser); 0 where the browser does not report it
 	double GWebGPUDeviceMemoryGB = 0.0;
 
@@ -1763,8 +1798,14 @@ void FWebGPUDynamicRHI::Init()
 			{
 				GWebGPU.MaxStorageBuffersInVertexStage = (CompatLimits.maxStorageBuffersInVertexStage != WGPU_LIMIT_U32_UNDEFINED)
 					? CompatLimits.maxStorageBuffersInVertexStage : 0u;
-				UE_LOGF(LogWebGPU, Display, "WebGPU: running in Compatibility Mode (OpenGL ES 3.1 / D3D11 / legacy Vulkan fallback; maxStorageBuffersInVertexStage=%u)",
-					GWebGPU.MaxStorageBuffersInVertexStage);
+				GWebGPU.MaxStorageBuffersInFragmentStage = (CompatLimits.maxStorageBuffersInFragmentStage != WGPU_LIMIT_U32_UNDEFINED)
+					? CompatLimits.maxStorageBuffersInFragmentStage : 0u;
+				GWebGPU.MaxStorageTexturesInFragmentStage = (CompatLimits.maxStorageTexturesInFragmentStage != WGPU_LIMIT_U32_UNDEFINED)
+					? CompatLimits.maxStorageTexturesInFragmentStage : 0u;
+				UE_LOGF(LogWebGPU, Display, "WebGPU: running in Compatibility Mode (vsStorageBuf=%u, fsStorageBuf=%u, fsStorageTex=%u)",
+					GWebGPU.MaxStorageBuffersInVertexStage,
+					GWebGPU.MaxStorageBuffersInFragmentStage,
+					GWebGPU.MaxStorageTexturesInFragmentStage);
 			}
 
 			TArray<WGPUFeatureName> Features;
@@ -1869,7 +1910,8 @@ void FWebGPUDynamicRHI::Init()
 			uint32 MaxStorageBuffers = 0;
 			if (FParse::Value(FCommandLine::Get(), TEXT("WebGPUMaxStorageBuffersPerStage="), MaxStorageBuffers) && MaxStorageBuffers != 0)
 			{
-				Required.maxStorageBuffersPerShaderStage = FMath::Clamp<uint32>(MaxStorageBuffers, 8u, AdapterLimits.maxStorageBuffersPerShaderStage);
+				const uint32 MinFloor = GWebGPU.bCompatibilityMode ? 4u : 8u;
+				Required.maxStorageBuffersPerShaderStage = FMath::Clamp<uint32>(MaxStorageBuffers, MinFloor, AdapterLimits.maxStorageBuffersPerShaderStage);
 				UE_LOGF(LogWebGPU, Display, "-WebGPUMaxStorageBuffersPerStage: asking for %u storage buffers per stage (the adapter has %u)",
 					Required.maxStorageBuffersPerShaderStage, AdapterLimits.maxStorageBuffersPerShaderStage);
 			}
@@ -1964,6 +2006,28 @@ void FWebGPUDynamicRHI::Init()
 				}
 			}
 
+			WGPUCompatibilityModeLimits RequiredCompatLimits = WGPU_COMPATIBILITY_MODE_LIMITS_INIT;
+			if (GWebGPU.bCompatibilityMode)
+			{
+				if (CompatLimits.maxStorageBuffersInVertexStage != WGPU_LIMIT_U32_UNDEFINED)
+				{
+					RequiredCompatLimits.maxStorageBuffersInVertexStage = CompatLimits.maxStorageBuffersInVertexStage;
+				}
+				if (CompatLimits.maxStorageTexturesInVertexStage != WGPU_LIMIT_U32_UNDEFINED)
+				{
+					RequiredCompatLimits.maxStorageTexturesInVertexStage = CompatLimits.maxStorageTexturesInVertexStage;
+				}
+				if (CompatLimits.maxStorageBuffersInFragmentStage != WGPU_LIMIT_U32_UNDEFINED)
+				{
+					RequiredCompatLimits.maxStorageBuffersInFragmentStage = CompatLimits.maxStorageBuffersInFragmentStage;
+				}
+				if (CompatLimits.maxStorageTexturesInFragmentStage != WGPU_LIMIT_U32_UNDEFINED)
+				{
+					RequiredCompatLimits.maxStorageTexturesInFragmentStage = CompatLimits.maxStorageTexturesInFragmentStage;
+				}
+				RequiredCompatLimits.chain.next = Required.nextInChain;
+				Required.nextInChain = &RequiredCompatLimits.chain;
+			}
 			WGPUDeviceDescriptor DeviceDesc = WGPU_DEVICE_DESCRIPTOR_INIT;
 			DeviceDesc.label = WebGPUString("UnrealEngine");
 			DeviceDesc.requiredFeatureCount = Features.Num();
@@ -2427,6 +2491,7 @@ void FWebGPUDynamicRHI::Init()
 	// After the tier and its [WebGPU.SM5] settings: a pool size set there wins too
 	WebGPUChooseTexturePool();
 	ApplyDomesticGPUCVars();
+	ApplyCompatibilityModeCVars();
 
 #if PLATFORM_WASM
 	// WebKit 27's Metal translation of atomicCompareExchangeWeak does not compile ("field may not be qualified with an

@@ -146,14 +146,22 @@ namespace
 		case EWebGPUSampleType::UnfilterableFloat: Format = WGPUTextureFormat_RGBA8Unorm; break;
 		default: break;
 		}
-		const bool bCube = Dim == EWebGPUTextureDim::Cube || Dim == EWebGPUTextureDim::CubeArray;
+		const EWebGPUTextureDim EffectiveDim = (GWebGPU.bCompatibilityMode && Dim == EWebGPUTextureDim::CubeArray) ? EWebGPUTextureDim::Cube : Dim;
+		const bool bCube = EffectiveDim == EWebGPUTextureDim::Cube;
 		WGPUTextureDescriptor Desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
-		Desc.dimension = Dim == EWebGPUTextureDim::D3 ? WGPUTextureDimension_3D : (Dim == EWebGPUTextureDim::D1 ? WGPUTextureDimension_1D : WGPUTextureDimension_2D);
+		Desc.dimension = EffectiveDim == EWebGPUTextureDim::D3 ? WGPUTextureDimension_3D : (EffectiveDim == EWebGPUTextureDim::D1 ? WGPUTextureDimension_1D : WGPUTextureDimension_2D);
 		Desc.size = { 1, 1, bCube ? 6u : 1u };
 		Desc.format = Format;
 		Desc.mipLevelCount = 1;
 		Desc.sampleCount = bMultisampled ? 4 : 1;
 		Desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst | (bMultisampled || Type == EWebGPUSampleType::Depth ? WGPUTextureUsage_RenderAttachment : 0);
+		WGPUTextureBindingViewDimension CompatBindingDim = WGPU_TEXTURE_BINDING_VIEW_DIMENSION_INIT;
+		if (GWebGPU.bCompatibilityMode)
+		{
+			CompatBindingDim.textureBindingViewDimension = ViewDimension(EffectiveDim);
+			CompatBindingDim.chain.next = Desc.nextInChain;
+			Desc.nextInChain = &CompatBindingDim.chain;
+		}
 		WGPUTexture Texture = wgpuDeviceCreateTexture(GWebGPU.Device, &Desc);
 		if (!bMultisampled && Type != EWebGPUSampleType::Depth)
 		{
@@ -167,7 +175,7 @@ namespace
 			wgpuQueueWriteTexture(GWebGPU.Queue, &Destination, Zero, Bytes + 256 * ((bCube ? 6 : 1) - 1), &Layout, &Extent);
 		}
 		WGPUTextureViewDescriptor ViewDesc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-		ViewDesc.dimension = ViewDimension(Dim);
+		ViewDesc.dimension = ViewDimension(EffectiveDim);
 		ViewDesc.arrayLayerCount = bCube ? 6 : 1;
 		ViewDesc.mipLevelCount = 1;
 		WGPUTextureView View = wgpuTextureCreateView(Texture, &ViewDesc);

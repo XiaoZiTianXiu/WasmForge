@@ -158,62 +158,234 @@ namespace
 	 * deferred lights' pipelines failed). The vertex module, with each output's @interpolate made the pixel shader's for that
 	 * location; cached per pixel shader interpolation set.
 	 */
-	WGPUShaderModule VertexModuleMatching(FWebGPUShaderData* VS, FWebGPUShaderData* PS)
+	/** WasmForge Wave 7: Counter of vertex shaders patched with unorm8x4 BGRA->RGBA (.zyxw) swizzle when !bSupportsBgraVertexFormat. */
+	std::atomic<int32> GBgraSwizzleShadersPatched{0};
+
+	/** Splits top-level comma-separated WGSL parameter declarations, respecting (...) and <...>. */
+	void SplitWgslTopLevelParams(const FString& Params, TArray<FString>& OutParams)
+	{
+		OutParams.Reset();
+		int32 ParenDepth = 0;
+		int32 AngleDepth = 0;
+		int32 Start = 0;
+		for (int32 I = 0; I < Params.Len(); ++I)
+		{
+			const TCHAR Ch = Params[I];
+			if (Ch == TEXT('(')) { ++ParenDepth; }
+			else if (Ch == TEXT(')') && ParenDepth > 0) { --ParenDepth; }
+			else if (Ch == TEXT('<')) { ++AngleDepth; }
+			else if (Ch == TEXT('>') && AngleDepth > 0) { --AngleDepth; }
+			else if (Ch == TEXT(',') && ParenDepth == 0 && AngleDepth == 0)
+			{
+				const FString Part = Params.Mid(Start, I - Start).TrimStartAndEnd();
+				if (!Part.IsEmpty()) { OutParams.Add(Part); }
+				Start = I + 1;
+			}
+		}
+		const FString Last = Params.Mid(Start).TrimStartAndEnd();
+		if (!Last.IsEmpty()) { OutParams.Add(Last); }
+	}
+
+	/** WasmForge Wave 7: Injects .zyxw (BGRA->RGBA) swizzle for VET_Color vertex inputs when using unorm8x4 fallback. */
+	bool ApplyBgraColorSwizzleWgsl(FString& VertexWgsl, const FAnsiString& EntryPoint, uint32 BgraColorMask)
+	{
+		if (BgraColorMask == 0)
+		{
+			return false;
+		}
+		const FString FnMarker = FString::Printf(TEXT("fn %hs("), *EntryPoint);
+		const int32 FnAt = VertexWgsl.Find(FnMarker, ESearchCase::CaseSensitive);
+		if (FnAt == INDEX_NONE)
+		{
+			return false;
+		}
+		const int32 OpenParen = VertexWgsl.Find(TEXT("("), ESearchCase::CaseSensitive, ESearchDir::FromStart, FnAt);
+		int32 Depth = 0;
+		int32 CloseParen = INDEX_NONE;
+		for (int32 I = OpenParen; I < VertexWgsl.Len(); ++I)
+		{
+			Depth += VertexWgsl[I] == TEXT('(') ? 1 : (VertexWgsl[I] == TEXT(')') ? -1 : 0);
+			if (Depth == 0) { CloseParen = I; break; }
+		}
+		const int32 OpenBrace = CloseParen == INDEX_NONE ? INDEX_NONE : VertexWgsl.Find(TEXT("{"), ESearchCase::CaseSensitive, ESearchDir::FromStart, CloseParen);
+		if (OpenBrace == INDEX_NONE)
+		{
+			return false;
+		}
+		const FString OrigParams = VertexWgsl.Mid(OpenParen + 1, CloseParen - OpenParen - 1);
+		TArray<FString> Parts;
+		SplitWgslTopLevelParams(OrigParams, Parts);
+		TArray<FString> NewParts;
+		TArray<FString> InjectLines;
+		bool bAnyPatched = false;
+
+		for (const FString& Part : Parts)
+		{
+			const int32 Colon = Part.Find(TEXT(":"));
+			if (Colon == INDEX_NONE)
+			{
+				NewParts.Add(Part);
+				continue;
+			}
+			const FString Lhs = Part.Left(Colon).TrimStartAndEnd();
+			const FString Rhs = Part.Mid(Colon + 1).TrimStartAndEnd();
+			// Extract identifier name (last identifier token before ':')
+			int32 IdEnd = Lhs.Len();
+			int32 IdStart = IdEnd;
+			while (IdStart > 0 && (FChar::IsAlnum(Lhs[IdStart - 1]) || Lhs[IdStart - 1] == TEXT('_'))) { --IdStart; }
+			const FString ParamName = Lhs.Mid(IdStart, IdEnd - IdStart);
+			if (ParamName.IsEmpty())
+			{
+				NewParts.Add(Part);
+				continue;
+			}
+
+			// Case A: Direct @location(N) parameter on entry point
+			const int32 LocAt = Lhs.Find(TEXT("@location("));
+			if (LocAt != INDEX_NONE)
+			{
+				const int32 Loc = FCString::Atoi(*Lhs + LocAt + 10);
+				if (Loc >= 0 && Loc < 32 && (BgraColorMask & (1u << uint32(Loc))) != 0 && Rhs.Contains(TEXT("vec4")))
+				{
+					const FString RawParam = FString::Printf(TEXT("_wf_in_%s"), *ParamName);
+					NewParts.Add(Lhs.Left(IdStart) + RawParam + TEXT(" : ") + Rhs);
+					InjectLines.Add(FString::Printf(TEXT("  let %s = %s.zyxw;"), *ParamName, *RawParam));
+					bAnyPatched = true;
+					continue;
+				}
+				NewParts.Add(Part);
+				continue;
+			}
+
+			// Case B: Struct parameter containing @location(N) fields
+			int32 TypeEnd = 0;
+			while (TypeEnd < Rhs.Len() && (FChar::IsAlnum(Rhs[TypeEnd]) || Rhs[TypeEnd] == TEXT('_'))) { ++TypeEnd; }
+			const FString StructType = Rhs.Left(TypeEnd);
+			const FString Body = !StructType.IsEmpty() ? StructBody(VertexWgsl, StructType) : FString();
+			if (!Body.IsEmpty())
+			{
+				TArray<FString> MemberLines;
+				Body.ParseIntoArrayLines(MemberLines, true);
+				TArray<FString> SwizzleFields;
+				for (const FString& MLine : MemberLines)
+				{
+					const int32 MLocAt = MLine.Find(TEXT("@location("));
+					const int32 MColon = MLine.Find(TEXT(":"));
+					if (MLocAt == INDEX_NONE || MColon == INDEX_NONE || MColon < MLocAt)
+					{
+						continue;
+					}
+					const int32 MLoc = FCString::Atoi(*MLine + MLocAt + 10);
+					if (MLoc < 0 || MLoc >= 32 || (BgraColorMask & (1u << uint32(MLoc))) == 0)
+					{
+						continue;
+					}
+					const FString MType = MLine.Mid(MColon + 1).TrimStartAndEnd();
+					if (!MType.Contains(TEXT("vec4")))
+					{
+						continue;
+					}
+					const FString MLhs = MLine.Left(MColon).TrimStartAndEnd();
+					int32 FStart = MLhs.Len();
+					while (FStart > 0 && (FChar::IsAlnum(MLhs[FStart - 1]) || MLhs[FStart - 1] == TEXT('_'))) { --FStart; }
+					const FString FieldName = MLhs.Mid(FStart);
+					if (!FieldName.IsEmpty())
+					{
+						SwizzleFields.Add(FieldName);
+					}
+				}
+				if (SwizzleFields.Num() > 0)
+				{
+					const FString RawParam = FString::Printf(TEXT("_wf_in_%s"), *ParamName);
+					NewParts.Add(Lhs.Left(IdStart) + RawParam + TEXT(" : ") + Rhs);
+					InjectLines.Add(FString::Printf(TEXT("  var %s = %s;"), *ParamName, *RawParam));
+					for (const FString& FieldName : SwizzleFields)
+					{
+						InjectLines.Add(FString::Printf(TEXT("  %s.%s = %s.%s.zyxw;"), *ParamName, *FieldName, *ParamName, *FieldName));
+					}
+					bAnyPatched = true;
+					continue;
+				}
+			}
+			NewParts.Add(Part);
+		}
+
+		if (!bAnyPatched)
+		{
+			return false;
+		}
+		const FString JoinedParams = FString::Join(NewParts, TEXT(", "));
+		const FString Injected = TEXT("\n") + FString::Join(InjectLines, TEXT("\n")) + TEXT("\n");
+		VertexWgsl = VertexWgsl.Left(OpenParen + 1) + JoinedParams + VertexWgsl.Mid(CloseParen, (OpenBrace + 1) - CloseParen) + Injected + VertexWgsl.Mid(OpenBrace + 1);
+		return true;
+	}
+
+	WGPUShaderModule VertexModuleMatching(FWebGPUShaderData* VS, FWebGPUShaderData* PS, uint32 BgraColorMask = 0)
 	{
 		WGPUShaderModule Base = VS->ModuleNow();
-		if (!PS || !Base)
+		if (!Base)
+		{
+			return Base;
+		}
+		const bool bNeedBgraSwizzle = (BgraColorMask != 0);
+		if (!PS && !bNeedBgraSwizzle)
 		{
 			return Base;
 		}
 		TArray<ANSICHAR> Scratch;
-		const FString Fragment(PS->Wgsl(Scratch, TEXT("pixel interface")));
-		FString Params, Return;
-		if (!EntrySignature(Fragment, PS->EntryPoint, Params, Return))
-		{
-			return Base;
-		}
 		TMap<int32, FString> Wanted;
-		CollectInterpolation(Params, Wanted);
-		// Inputs in a struct parameter (`v : SomeIn`): its members
-		for (int32 At = Params.Find(TEXT(":")); At != INDEX_NONE; At = Params.Find(TEXT(":"), ESearchCase::CaseSensitive, ESearchDir::FromStart, At + 1))
+		if (PS)
 		{
-			FString Type = Params.Mid(At + 1).TrimStart();
-			int32 End = 0;
-			while (End < Type.Len() && (FChar::IsAlnum(Type[End]) || Type[End] == TEXT('_'))) { ++End; }
-			Type.LeftInline(End);
-			if (!Type.IsEmpty())
+			const FString Fragment(PS->Wgsl(Scratch, TEXT("pixel interface")));
+			FString Params, Return;
+			if (EntrySignature(Fragment, PS->EntryPoint, Params, Return))
 			{
-				CollectInterpolation(StructBody(Fragment, Type), Wanted);
+				CollectInterpolation(Params, Wanted);
+				// Inputs in a struct parameter (`v : SomeIn`): its members
+				for (int32 At = Params.Find(TEXT(":")); At != INDEX_NONE; At = Params.Find(TEXT(":"), ESearchCase::CaseSensitive, ESearchDir::FromStart, At + 1))
+				{
+					FString Type = Params.Mid(At + 1).TrimStart();
+					int32 End = 0;
+					while (End < Type.Len() && (FChar::IsAlnum(Type[End]) || Type[End] == TEXT('_'))) { ++End; }
+					Type.LeftInline(End);
+					if (!Type.IsEmpty())
+					{
+						CollectInterpolation(StructBody(Fragment, Type), Wanted);
+					}
+				}
 			}
 		}
-		if (Wanted.Num() == 0)
+		if (Wanted.Num() == 0 && !bNeedBgraSwizzle)
 		{
 			return Base;
 		}
-		FString Vertex(VS->Wgsl(Scratch, TEXT("vertex interface")));
+		FString Vertex(VS->Wgsl(Scratch, bNeedBgraSwizzle ? TEXT("vertex bgra swizzle") : TEXT("vertex interface")));
 		FString VSParams, VSReturn;
-		if (!EntrySignature(Vertex, VS->EntryPoint, VSParams, VSReturn))
-		{
-			return Base;
-		}
-		FString OutType = VSReturn.Replace(TEXT("->"), TEXT("")).TrimStartAndEnd();
 		int32 Start = INDEX_NONE, End = INDEX_NONE;
-		const FString Body = StructBody(Vertex, OutType, &Start, &End);
-		if (Body.IsEmpty())
-		{
-			return Base;
-		}
+		FString Body;
 		TMap<int32, FString> Have;
-		CollectInterpolation(Body, Have);
 		uint32 Key = 0x1A7E5;
 		bool bDiffers = false;
-		for (const TPair<int32, FString>& Pair : Wanted)
+		if (Wanted.Num() > 0 && EntrySignature(Vertex, VS->EntryPoint, VSParams, VSReturn))
 		{
-			const FString* Current = Have.Find(Pair.Key);
-			bDiffers |= Current && *Current != Pair.Value;
-			Key = HashCombine(Key, HashCombine(uint32(Pair.Key), GetTypeHash(Pair.Value)));
+			FString OutType = VSReturn.Replace(TEXT("->"), TEXT("")).TrimStartAndEnd();
+			Body = StructBody(Vertex, OutType, &Start, &End);
+			if (!Body.IsEmpty())
+			{
+				CollectInterpolation(Body, Have);
+				for (const TPair<int32, FString>& Pair : Wanted)
+				{
+					const FString* Current = Have.Find(Pair.Key);
+					bDiffers |= Current && *Current != Pair.Value;
+					Key = HashCombine(Key, HashCombine(uint32(Pair.Key), GetTypeHash(Pair.Value)));
+				}
+			}
 		}
-		if (!bDiffers)
+		if (bNeedBgraSwizzle)
+		{
+			Key = HashCombine(Key, HashCombine(0xB64A0001u, BgraColorMask));
+		}
+		if (!bDiffers && !bNeedBgraSwizzle)
 		{
 			return Base;
 		}
@@ -221,32 +393,54 @@ namespace
 		{
 			return *Found;
 		}
-		TArray<FString> Lines;
-		Body.ParseIntoArrayLines(Lines, false);
-		for (FString& Line : Lines)
+		FString Patched = Vertex;
+		if (bDiffers && !Body.IsEmpty())
 		{
-			const int32 At = Line.Find(TEXT("@location("));
-			if (At == INDEX_NONE)
+			TArray<FString> Lines;
+			Body.ParseIntoArrayLines(Lines, false);
+			for (FString& Line : Lines)
 			{
-				continue;
+				const int32 At = Line.Find(TEXT("@location("));
+				if (At == INDEX_NONE)
+				{
+					continue;
+				}
+				const FString* Target = Wanted.Find(FCString::Atoi(*Line + At + 10));
+				if (!Target)
+				{
+					continue;
+				}
+				const int32 Interp = Line.Find(TEXT("@interpolate("));
+				if (Interp != INDEX_NONE)
+				{
+					const int32 Close = Line.Find(TEXT(")"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Interp);
+					Line = Line.Left(Interp) + Line.Mid(Close + 1);
+				}
+				const int32 AfterLocation = Line.Find(TEXT(")"), ESearchCase::CaseSensitive, ESearchDir::FromStart, At) + 1;
+				Line = Line.Left(AfterLocation) + (Target->IsEmpty() ? FString() : TEXT(" ") + *Target) + Line.Mid(AfterLocation);
 			}
-			const FString* Target = Wanted.Find(FCString::Atoi(*Line + At + 10));
-			if (!Target)
-			{
-				continue;
-			}
-			const int32 Interp = Line.Find(TEXT("@interpolate("));
-			if (Interp != INDEX_NONE)
-			{
-				const int32 Close = Line.Find(TEXT(")"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Interp);
-				Line = Line.Left(Interp) + Line.Mid(Close + 1);
-			}
-			const int32 AfterLocation = Line.Find(TEXT(")"), ESearchCase::CaseSensitive, ESearchDir::FromStart, At) + 1;
-			Line = Line.Left(AfterLocation) + (Target->IsEmpty() ? FString() : TEXT(" ") + *Target) + Line.Mid(AfterLocation);
+			Patched = Vertex.Left(Start) + TEXT("\n") + FString::Join(Lines, TEXT("\n")) + Vertex.Mid(End);
 		}
-		const FString Patched = Vertex.Left(Start) + TEXT("\n") + FString::Join(Lines, TEXT("\n")) + Vertex.Mid(End);
+		bool bSwizzled = false;
+		if (bNeedBgraSwizzle)
+		{
+			bSwizzled = ApplyBgraColorSwizzleWgsl(Patched, VS->EntryPoint, BgraColorMask);
+			if (bSwizzled)
+			{
+				const int32 Count = GBgraSwizzleShadersPatched.fetch_add(1) + 1;
+				if (Count <= 16 || (Count % 32) == 0)
+				{
+					UE_LOGF(LogWebGPU, Display, "WebGPU: patched vertex shader %hs with unorm8x4 BGRA->RGBA (.zyxw) swizzle (mask=0x%x, total=%d)", *VS->EntryPoint, BgraColorMask, Count);
+				}
+			}
+		}
+		if (!bDiffers && !bSwizzled)
+		{
+			VS->Variants.Add(Key, Base);
+			return Base;
+		}
 		const FTCHARToUTF8 Utf8(*Patched);
-		WGPUShaderModule Module = VS->CreateModule(FAnsiStringView(Utf8.Get(), Utf8.Length()), TEXT("interpolation variant"));
+		WGPUShaderModule Module = VS->CreateModule(FAnsiStringView(Utf8.Get(), Utf8.Length()), bSwizzled ? TEXT("bgra-swizzle variant") : TEXT("interpolation variant"));
 		VS->Variants.Add(Key, Module);
 		return Module;
 	}
@@ -1443,6 +1637,7 @@ namespace UE::WebGPU
 			TArray<uint32, TInlineAllocator<MaxStreams>> Strides; Strides.SetNumZeroed(MaxStreams);
 			TArray<bool, TInlineAllocator<MaxStreams>> Instanced; Instanced.SetNumZeroed(MaxStreams);
 			TSet<uint8> Provided;
+			uint32 BgraColorMask = 0;
 			if (Declaration)
 			{
 				for (const FVertexElement& Element : Declaration->Elements)
@@ -1455,6 +1650,10 @@ namespace UE::WebGPU
 					if (!bUsed || Element.StreamIndex >= MaxStreams)
 					{
 						continue;
+					}
+					if (!GWebGPU.bSupportsBgraVertexFormat && EVertexElementType(Element.Type) == VET_Color && Element.AttributeIndex < 32)
+					{
+						BgraColorMask |= (1u << uint32(Element.AttributeIndex));
 					}
 					WGPUVertexAttribute Attribute = WGPU_VERTEX_ATTRIBUTE_INIT;
 					Attribute.format = WebGPUVertexFormat(EVertexElementType(Element.Type));
@@ -1519,7 +1718,7 @@ namespace UE::WebGPU
 			// (A noperspective screen vertex shader with a perspective pixel shader on the mobile tier.)
 			// Both tiers take the pixel shader's interpolation, as D3D linkage does; a text replacement
 			// (linear dropped in every module) is not taken. A pair that already matches keeps the base module.
-			Desc.vertex.module = VertexModuleMatching(VS, PS);
+			Desc.vertex.module = VertexModuleMatching(VS, PS, BgraColorMask);
 			Desc.vertex.entryPoint = WGPUStringView{ *VS->EntryPoint, size_t(VS->EntryPoint.Len()) };
 			Desc.vertex.bufferCount = NumBuffers;
 			Desc.vertex.buffers = Buffers.GetData();

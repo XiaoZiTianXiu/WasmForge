@@ -401,8 +401,10 @@ struct FWebGPUDeviceState
 	bool bSupportsBgraVertexFormat = true;
 	/** WasmForge: True when ETC2 texture compression is enabled (fallback for GPUs lacking BC and ASTC). */
 	bool bETC2 = false;
-	/** WasmForge: Reported vertex-stage storage buffer limit under Compatibility Mode (0 when Core / unconstrained beyond per-stage limit). */
+	/** WasmForge: Reported Compatibility Mode stage storage limits (0 when Core / unavailable). */
 	uint32 MaxStorageBuffersInVertexStage = 0;
+	uint32 MaxStorageBuffersInFragmentStage = 0;
+	uint32 MaxStorageTexturesInFragmentStage = 0;
 	/** WasmForge: True on recognized Chinese domestic GPUs (DomesticProfile != None) or when -WebGPUDomesticSafeMode / -WebGPUDomesticPerfMode is passed. */
 	bool bDomesticSafeMode = false;
 	/** WasmForge: True when zero-black-frame mode is active (-WebGPUZeroBlackFrame, -WebGPUSyncPipelines,

@@ -8,8 +8,10 @@
 
 use naga::front::wgsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::{AddressSpace, BuiltIn, DerivativeControl, Expression, Handle, ImageClass, ImageDimension, ShaderStage, StorageFormat, TypeInner};
 use rayon::prelude::*;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -92,7 +94,205 @@ fn collect_units(target: &Path) -> Result<Vec<ShaderUnit>, String> {
     Ok(units)
 }
 
-fn lint_single(unit: &ShaderUnit) -> Vec<WgslFinding> {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LintOptions {
+    /// Enforce WebGPU Compatibility Mode restrictions (dpdxFine, sample_mask, cube-array, VS storage, bgra8 storage)
+    pub compat_mode: bool,
+    /// Enable conservative domestic GPU advisories (workgroup shared memory <= 16 KiB, invocations <= 256)
+    pub domestic: bool,
+}
+
+fn estimate_type_bytes(module: &naga::Module, ty_handle: Handle<naga::Type>) -> u64 {
+    match &module.types[ty_handle].inner {
+        TypeInner::Scalar(s) => s.width as u64,
+        TypeInner::Vector { size, scalar } => (*size as u64) * (scalar.width as u64),
+        TypeInner::Matrix { columns, rows, scalar } => {
+            (*columns as u64) * (*rows as u64) * (scalar.width as u64)
+        }
+        TypeInner::Atomic(s) => s.width as u64,
+        TypeInner::Array { size, stride, .. } => match size {
+            naga::ArraySize::Constant(n) => (n.get() as u64) * (*stride as u64),
+            _ => 0,
+        },
+        TypeInner::Struct { span, .. } => *span as u64,
+        _ => 0,
+    }
+}
+
+fn collect_globals_in_func(
+    module: &naga::Module,
+    func: &naga::Function,
+    visited: &mut HashSet<Handle<naga::Function>>,
+    out_globals: &mut HashSet<Handle<naga::GlobalVariable>>,
+) {
+    for (_, expr) in func.expressions.iter() {
+        if let Expression::GlobalVariable(gv) = *expr {
+            out_globals.insert(gv);
+        }
+    }
+    fn walk_block(
+        module: &naga::Module,
+        block: &naga::Block,
+        visited: &mut HashSet<Handle<naga::Function>>,
+        out_globals: &mut HashSet<Handle<naga::GlobalVariable>>,
+    ) {
+        for stmt in block.iter() {
+            match stmt {
+                naga::Statement::Call { function, .. } => {
+                    if visited.insert(*function) {
+                        let callee = &module.functions[*function];
+                        collect_globals_in_func(module, callee, visited, out_globals);
+                    }
+                }
+                naga::Statement::Block(b) => walk_block(module, b, visited, out_globals),
+                naga::Statement::If { accept, reject, .. } => {
+                    walk_block(module, accept, visited, out_globals);
+                    walk_block(module, reject, visited, out_globals);
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    for c in cases {
+                        walk_block(module, &c.body, visited, out_globals);
+                    }
+                }
+                naga::Statement::Loop { body, continuing, .. } => {
+                    walk_block(module, body, visited, out_globals);
+                    walk_block(module, continuing, visited, out_globals);
+                }
+                _ => {}
+            }
+        }
+    }
+    walk_block(module, &func.body, visited, out_globals);
+}
+
+fn check_builtin_binding(binding: &Option<naga::Binding>, source: &str, severity: &'static str, findings: &mut Vec<WgslFinding>) {
+    if let Some(naga::Binding::BuiltIn(bi)) = binding {
+        match bi {
+            BuiltIn::SampleMask => findings.push(WgslFinding {
+                source: source.to_string(),
+                severity,
+                message: "uses @builtin(sample_mask), disallowed in WebGPU Compatibility Mode (GLES 3.1)".to_string(),
+            }),
+            BuiltIn::SampleIndex => findings.push(WgslFinding {
+                source: source.to_string(),
+                severity,
+                message: "uses @builtin(sample_index), disallowed in WebGPU Compatibility Mode (GLES 3.1)".to_string(),
+            }),
+            _ => {}
+        }
+    }
+}
+
+fn check_compat_and_domestic(module: &naga::Module, source: &str, opts: LintOptions, findings: &mut Vec<WgslFinding>) {
+    let strict_sev = if opts.compat_mode { "error" } else { "warning" };
+
+    // 1. Check global types: texture_cube_array, bgra8unorm storage, workgroup memory total
+    let mut workgroup_bytes = 0u64;
+    for (_, gv) in module.global_variables.iter() {
+        if gv.space == AddressSpace::WorkGroup {
+            workgroup_bytes += estimate_type_bytes(module, gv.ty);
+        }
+        match &module.types[gv.ty].inner {
+            TypeInner::Image { dim: ImageDimension::Cube, arrayed: true, .. } => {
+                findings.push(WgslFinding {
+                    source: source.to_string(),
+                    severity: strict_sev,
+                    message: "declares texture_cube_array, disallowed in WebGPU Compatibility Mode".to_string(),
+                });
+            }
+            TypeInner::Image { class: ImageClass::Storage { format: StorageFormat::Bgra8Unorm, .. }, .. } => {
+                findings.push(WgslFinding {
+                    source: source.to_string(),
+                    severity: strict_sev,
+                    message: "uses bgra8unorm storage texture, unsupported in WebGPU Compatibility Mode".to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+    if workgroup_bytes > 16384 {
+        findings.push(WgslFinding {
+            source: source.to_string(),
+            severity: "warning",
+            message: format!(
+                "uses {workgroup_bytes} B of workgroup shared memory (>16384 B may exceed conservative/legacy GPU limits)"
+            ),
+        });
+    }
+
+    // 2. Check entry points & functions for Fine derivatives, sample_mask/index, VS storage, workgroup invocations
+    let check_func_derivs = |func: &naga::Function, findings: &mut Vec<WgslFinding>| {
+        for (_, expr) in func.expressions.iter() {
+            if let Expression::Derivative { ctrl: DerivativeControl::Fine, .. } = *expr {
+                findings.push(WgslFinding {
+                    source: source.to_string(),
+                    severity: strict_sev,
+                    message: "uses Fine derivative (dpdxFine/dpdyFine/fwidthFine), disallowed in WebGPU Compatibility Mode".to_string(),
+                });
+                break;
+            }
+        }
+    };
+    for (_, func) in module.functions.iter() {
+        check_func_derivs(func, findings);
+    }
+
+    for ep in &module.entry_points {
+        check_func_derivs(&ep.function, findings);
+        for arg in &ep.function.arguments {
+            check_builtin_binding(&arg.binding, source, strict_sev, findings);
+            if let TypeInner::Struct { ref members, .. } = module.types[arg.ty].inner {
+                for m in members {
+                    check_builtin_binding(&m.binding, source, strict_sev, findings);
+                }
+            }
+        }
+        if let Some(ref res) = ep.function.result {
+            check_builtin_binding(&res.binding, source, strict_sev, findings);
+            if let TypeInner::Struct { ref members, .. } = module.types[res.ty].inner {
+                for m in members {
+                    check_builtin_binding(&m.binding, source, strict_sev, findings);
+                }
+            }
+        }
+        if ep.stage == ShaderStage::Vertex {
+            let mut visited = HashSet::new();
+            let mut globals = HashSet::new();
+            collect_globals_in_func(module, &ep.function, &mut visited, &mut globals);
+            let vs_storage_count = globals
+                .iter()
+                .filter(|g| matches!(module.global_variables[**g].space, AddressSpace::Storage { .. }))
+                .count();
+            if vs_storage_count > 0 {
+                findings.push(WgslFinding {
+                    source: source.to_string(),
+                    severity: strict_sev,
+                    message: format!(
+                        "vertex entry `{}` reads {vs_storage_count} storage buffer(s) (Compatibility Mode defaults maxStorageBuffersInVertexStage=0)",
+                        ep.name
+                    ),
+                });
+            }
+        }
+        if ep.stage == ShaderStage::Compute {
+            let inv = (ep.workgroup_size[0] as u64)
+                * (ep.workgroup_size[1] as u64)
+                * (ep.workgroup_size[2] as u64);
+            if inv > 256 {
+                findings.push(WgslFinding {
+                    source: source.to_string(),
+                    severity: "warning",
+                    message: format!(
+                        "compute entry `{}` requests {inv} invocations/workgroup (>256 may exceed conservative/legacy GPU limits)",
+                        ep.name
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn lint_single(unit: &ShaderUnit, opts: LintOptions) -> Vec<WgslFinding> {
     let mut findings = Vec::new();
 
     // Portability advisories (conservative domestic GPU & mobile/Firefox checks)
@@ -143,6 +343,9 @@ fn lint_single(unit: &ShaderUnit) -> Vec<WgslFinding> {
                         "declares {storage_count} storage buffers (>10 may exceed conservative/mobile maxStorageBuffersPerShaderStage)"
                     ),
                 });
+            }
+            if opts.compat_mode || opts.domestic {
+                check_compat_and_domestic(&module, &unit.label, opts, &mut findings);
             }
         }
     }
@@ -253,12 +456,12 @@ pub fn minify_wgsl(source: &str) -> String {
     }
 }
 
-pub fn lint_wgsl(target: &Path) -> Result<WgslLintReport, String> {
+pub fn lint_wgsl_with_options(target: &Path, opts: LintOptions) -> Result<WgslLintReport, String> {
     let t0 = Instant::now();
     let units = collect_units(target)?;
     let findings: Vec<WgslFinding> = units
         .par_iter()
-        .flat_map(|u| lint_single(u))
+        .flat_map(|u| lint_single(u, opts))
         .collect();
     let errors = findings.iter().filter(|f| f.severity == "error").count();
     let warnings = findings.iter().filter(|f| f.severity == "warning").count();
@@ -269,6 +472,11 @@ pub fn lint_wgsl(target: &Path) -> Result<WgslLintReport, String> {
         elapsed_ms: t0.elapsed().as_millis() as u64,
         findings,
     })
+}
+
+#[allow(dead_code)]
+pub fn lint_wgsl(target: &Path) -> Result<WgslLintReport, String> {
+    lint_wgsl_with_options(target, LintOptions::default())
 }
 
 #[cfg(test)]
@@ -299,5 +507,54 @@ mod tests {
         assert!(wgsl::parse_str(&min).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn lint_src(code: &str, opts: LintOptions) -> WgslLintReport {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let file = std::env::temp_dir().join(format!("wf_wgsl_{}_{nanos}.wgsl", std::process::id()));
+        fs::write(&file, code).unwrap();
+        let r = lint_wgsl_with_options(&file, opts).unwrap();
+        let _ = fs::remove_file(&file);
+        r
+    }
+
+    #[test]
+    fn compat_flags_fine_derivative() {
+        let code = "@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> { return vec4<f32>(dpdxFine(uv), 0.0, 1.0); }\n";
+        let r = lint_src(code, LintOptions { compat_mode: true, domestic: false });
+        assert!(r.findings.iter().any(|f| f.severity == "error" && f.message.contains("Fine derivative")));
+    }
+
+    #[test]
+    fn compat_flags_sample_mask_and_index() {
+        let code = "@fragment fn fs(@builtin(sample_index) si: u32) -> @builtin(sample_mask) u32 { return 1u << si; }\n";
+        let r = lint_src(code, LintOptions { compat_mode: true, domestic: false });
+        assert!(r.findings.iter().any(|f| f.severity == "error" && f.message.contains("sample_index")));
+        assert!(r.findings.iter().any(|f| f.severity == "error" && f.message.contains("sample_mask")));
+    }
+
+    #[test]
+    fn compat_flags_cube_array() {
+        let code = "@group(0) @binding(0) var tc: texture_cube_array<f32>; @fragment fn fs() -> @location(0) vec4<f32> { _ = tc; return vec4<f32>(1.0); }\n";
+        let r = lint_src(code, LintOptions { compat_mode: true, domestic: false });
+        assert!(r.findings.iter().any(|f| f.severity == "error" && f.message.contains("texture_cube_array")));
+    }
+
+    #[test]
+    fn compat_flags_vertex_storage_buffer() {
+        let code = "@group(0) @binding(0) var<storage, read> buf: array<vec4<f32>>; @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return buf[i]; }\n";
+        let r = lint_src(code, LintOptions { compat_mode: true, domestic: false });
+        assert!(r.findings.iter().any(|f| f.severity == "error" && f.message.contains("storage buffer")));
+    }
+
+    #[test]
+    fn domestic_warns_large_workgroup_memory_and_invocations() {
+        let code = "var<workgroup> shared_data: array<vec4<f32>, 1200>; @compute @workgroup_size(16, 32, 1) fn cs(@builtin(local_invocation_index) idx: u32) { shared_data[idx] = vec4<f32>(1.0); }\n";
+        let r = lint_src(code, LintOptions { compat_mode: false, domestic: true });
+        assert!(r.findings.iter().any(|f| f.severity == "warning" && f.message.contains("workgroup shared memory")));
+        assert!(r.findings.iter().any(|f| f.severity == "warning" && f.message.contains("invocations/workgroup")));
     }
 }

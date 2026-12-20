@@ -229,6 +229,18 @@ namespace
 			TextureDesc.viewFormats = &Format.SrgbFormat;
 			Texture->StorageFormat = Format.Format;
 		}
+		WGPUTextureBindingViewDimension CompatBindingDim = WGPU_TEXTURE_BINDING_VIEW_DIMENSION_INIT;
+		if (GWebGPU.bCompatibilityMode && (TextureDesc.usage & WGPUTextureUsage_TextureBinding))
+		{
+			WGPUTextureViewDimension BindingDim = DefaultViewDimension(Desc);
+			if (BindingDim == WGPUTextureViewDimension_CubeArray)
+			{
+				BindingDim = (TextureDesc.size.depthOrArrayLayers == 6u) ? WGPUTextureViewDimension_Cube : WGPUTextureViewDimension_2DArray;
+			}
+			CompatBindingDim.textureBindingViewDimension = BindingDim;
+			CompatBindingDim.chain.next = TextureDesc.nextInChain;
+			TextureDesc.nextInChain = &CompatBindingDim.chain;
+		}
 		Texture->Usage = TextureDesc.usage;
 		Texture->Texture = wgpuDeviceCreateTexture(GWebGPU.Device, &TextureDesc);
 		FSubmitStats::Add(EStat::TexturesCreated);
@@ -827,6 +839,16 @@ WGPUTextureView FWebGPUTexture::GetView(uint32 MipIndex, uint32 NumMips, uint32 
 		ArraySlice = 0;
 	}
 	const uint32 Layers = ArrayLayers(ViewTextureDesc);
+	if (GWebGPU.bCompatibilityMode && Dimension == WGPUTextureViewDimension_CubeArray)
+	{
+		static bool bWarnedCubeArrayCompat = false;
+		if (!bWarnedCubeArrayCompat)
+		{
+			bWarnedCubeArrayCompat = true;
+			UE_LOGF(LogWebGPU, Warning, "WebGPU Compatibility Mode: CubeArray texture views are unsupported; downgrading to Cube/2DArray (first: %ls)", *GetName().ToString());
+		}
+		Dimension = (Layers == 6u) ? WGPUTextureViewDimension_Cube : WGPUTextureViewDimension_2DArray;
+	}
 	NumMips = FMath::Min<uint32>(NumMips, ViewTextureDesc.NumMips - MipIndex);
 	NumSlices = FMath::Min<uint32>(NumSlices, Layers - ArraySlice);
 	// A storage view differs only for an sRGB texture with UAVs
@@ -1514,7 +1536,27 @@ FAnsiStringView FWebGPUShaderData::Wgsl(TArray<ANSICHAR>& Scratch, const TCHAR* 
 
 WGPUShaderModule FWebGPUShaderData::CreateModule(FAnsiStringView Wgsl, const TCHAR* Kind)
 {
-	const FAnsiString Source(Wgsl);
+	FAnsiString Source(Wgsl);
+	if (GWebGPU.bCompatibilityMode)
+	{
+		if (FCStringAnsi::Strstr(*Source, "dpdxFine(") || FCStringAnsi::Strstr(*Source, "dpdyFine(") || FCStringAnsi::Strstr(*Source, "fwidthFine("))
+		{
+			FString Patched = FString(UTF8_TO_TCHAR(*Source));
+			Patched.ReplaceInline(TEXT("dpdxFine("), TEXT("dpdx("), ESearchCase::CaseSensitive);
+			Patched.ReplaceInline(TEXT("dpdyFine("), TEXT("dpdy("), ESearchCase::CaseSensitive);
+			Patched.ReplaceInline(TEXT("fwidthFine("), TEXT("fwidth("), ESearchCase::CaseSensitive);
+			Source = FAnsiString(TCHAR_TO_UTF8(*Patched));
+		}
+		if (FCStringAnsi::Strstr(*Source, "@builtin(sample_mask)") || FCStringAnsi::Strstr(*Source, "@builtin(sample_index)") || FCStringAnsi::Strstr(*Source, "texture_cube_array"))
+		{
+			static TSet<FAnsiString> WarnedCompatShaders;
+			if (!WarnedCompatShaders.Contains(EntryPoint))
+			{
+				WarnedCompatShaders.Add(EntryPoint);
+				UE_LOGF(LogWebGPU, Warning, "WebGPU Compatibility Mode: shader %hs uses a restricted feature (sample_mask/sample_index/texture_cube_array)", *EntryPoint);
+			}
+		}
+	}
 	WGPUShaderSourceWGSL WgslSource = WGPU_SHADER_SOURCE_WGSL_INIT;
 	WgslSource.code = WGPUStringView{ *Source, size_t(Source.Len()) };
 	WGPUShaderModuleDescriptor Desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;

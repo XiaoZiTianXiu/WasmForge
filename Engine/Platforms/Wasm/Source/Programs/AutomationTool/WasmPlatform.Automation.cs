@@ -2755,10 +2755,23 @@ public class WasmPlatform : Platform
 			string DomesticSh = String.Join("\n", new[]
 			{
 				"#!/bin/sh",
-				$"# WasmForge: Plays {Game} on UOS / Kylin / Linux domestic GPUs with Chromium Vulkan WebGPU flags.",
-				"# Pass --prime on dual-GPU laptops/desktops to export DRI_PRIME=1.",
+				$"# WasmForge: Plays {Game} on UOS / Kylin / Linux domestic GPUs with Chromium Vulkan/GLES WebGPU flags.",
+				"# Pass --prime for DRI_PRIME=1, --auto-icd to prefer hardware Vulkan ICD over llvmpipe, --compat-mode for ANGLE GLES.",
 				"case \"$0\" in */*) cd \"${0%/*}\" || exit 1;; esac",
-				"for A in \"$@\"; do [ \"$A\" = \"--prime\" ] && export DRI_PRIME=1; done",
+				"ANGLE_MODE=vulkan",
+				"EXTRA_QUERY=",
+				"for A in \"$@\"; do",
+				"  case \"$A\" in",
+				"    --prime) export DRI_PRIME=1 ;;",
+				"    --compat-mode|--gl) ANGLE_MODE=gl; EXTRA_QUERY=\"&compat-mode=1\" ;;",
+				"    --auto-icd)",
+				"      for ICD in /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json; do",
+				"        [ -f \"$ICD\" ] || continue",
+				"        case \"$ICD\" in *lvp*|*llvmpipe*|*swiftshader*) continue ;; esac",
+				"        export VK_ICD_FILENAMES=\"$ICD\"; break",
+				"      done ;;",
+				"  esac",
+				"done",
 				"SRVCMD=",
 				"if [ -x ./wasmforge-cli ]; then SRVCMD=\"./wasmforge-cli serve\"; else",
 				"  ok() { \"$1\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; }",
@@ -2773,7 +2786,11 @@ public class WasmPlatform : Platform
 				$"  $SRVCMD {ServeNoOpenArgs} &",
 				"  SRV_PID=$!",
 				"  sleep 1",
-				$"  \"$BROWSER\" --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist \"{LocalUrl}\" >/dev/null 2>&1 &",
+				"  if [ \"$ANGLE_MODE\" = \"gl\" ]; then",
+				$"    \"$BROWSER\" --enable-unsafe-webgpu --use-angle=gl-egl --enable-gpu-rasterization --ignore-gpu-blocklist \"{LocalUrl}${{EXTRA_QUERY}}\" >/dev/null 2>&1 &",
+				"  else",
+				$"    \"$BROWSER\" --enable-unsafe-webgpu --enable-features=Vulkan --use-angle=vulkan --enable-gpu-rasterization --enable-zero-copy --ignore-gpu-blocklist \"{LocalUrl}\" >/dev/null 2>&1 &",
+				"  fi",
 				"  wait \"$SRV_PID\"",
 				"else",
 				$"  exec $SRVCMD {ServeArgs}",
@@ -2791,6 +2808,21 @@ public class WasmPlatform : Platform
 				File.SetUnixFileMode(DomesticShFile.FullName, File.GetUnixFileMode(DomesticShFile.FullName) | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
 			}
 			Logger.LogInformation("Wasm: domestic GPU launchers {Bat} and {Sh} written to {Archive}", DomesticBatFile.GetFileName(), DomesticShFile.GetFileName(), ArchiveRoot);
+			DirectoryReference DomesticToolsDir = DirectoryReference.Combine(UnrealBuildBase.Unreal.EngineDirectory, "Platforms", "Wasm", "Build", "Tools", "DomesticGPU");
+			foreach (string KitFile in new[] { "package_xinchuang_kiosk.sh", "harmonyos_arkweb_config.json" })
+			{
+				FileReference KitSrc = FileReference.Combine(DomesticToolsDir, KitFile);
+				if (FileReference.Exists(KitSrc))
+				{
+					FileReference KitDst = FileReference.Combine(ArchiveRoot, KitFile);
+					if (FileReference.Exists(KitDst))
+					{
+						FileReference.MakeWriteable(KitDst);
+					}
+					FileReference.Copy(KitSrc, KitDst, true);
+					FileReference.MakeWriteable(KitDst);
+				}
+			}
 		}
 
 		if (Settings.GetBool("bIncludePrewarmCaptureLauncher", true))
@@ -3698,6 +3730,7 @@ public class WasmPlatform : Platform
 			("bEnableMemoryGuard", "ue-memory-guard", BoolMeta),
 			("bZeroBlackFrame", "ue-zero-black-frame", BoolMeta),
 			("DomesticGpuMode", "ue-domestic-gpu", DomesticGpuMeta),
+			("bEnableCompatibilityModeFallback", "ue-compat-mode-fallback", BoolMeta),
 		};
 
 		/// <summary>The project's CrashReportClient settings ([CrashReportClient] in its Engine config: the section the engine

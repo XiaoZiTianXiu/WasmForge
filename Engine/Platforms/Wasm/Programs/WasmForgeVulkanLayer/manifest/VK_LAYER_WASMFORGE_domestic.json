@@ -1,0 +1,17 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_WASMFORGE_domestic",
+    "type": "GLOBAL",
+    "library_path": "./libVK_LAYER_WASMFORGE_domestic.so",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "WasmForge domestic GPU Vulkan implicit layer: hardware device reordering, extension sanitizer, and persistent VkPipelineCache",
+    "disable_environment": {
+      "DISABLE_VK_LAYER_WASMFORGE_DOMESTIC": "1"
+    },
+    "enable_environment": {
+      "ENABLE_VK_LAYER_WASMFORGE_DOMESTIC": "1"
+    }
+  }
+}

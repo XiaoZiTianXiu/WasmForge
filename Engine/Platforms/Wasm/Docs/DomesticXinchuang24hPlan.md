@@ -24,9 +24,20 @@ This document tracks WasmForge's 6-wave engineering roadmap and execution result
 
 ## Verification Summary
 
-- **Win64 `LyraEditor` Development**: `Result: Succeeded` (5.66 s incremental after `UE_LOGF` `%ls` fix)
-- **Wasm64 `LyraGame` Development**: `Result: Succeeded` (41.13 s incremental after `EM_ASM_INT` `indexOf("Chrome/")` fix)
-- **Rust Cargo Tests & Release**: `WasmNetGateway` **5/5**, `wasmforge-cli` **14/14** (incl. 5 `xinchuang::tests`), `wasmforge-delta-wasm` **1/1**, `wasmforge-cli --release` built cleanly
-- **Node Tests**: `syntax_floor.mjs` ES2020 **all passed**, `domestic_xinchuang_matrix.mjs` **12/12 passed**, `TestMovieCaptureMuxer.js` **WebM + fMP4 PASS**
-- **Python Audits & Self-Tests**: `WasmForgeAudit.py` **0 violations**, `WasmSpatialChunks.py` **5/5**, `WasmStageAnalyzer.py` **4/4 (7 presets)**, `WasmPrewarmCapture.py` **PASS**
-- **Shell Scripts**: LF verified + `bash -n` OK on `launch_chromium_uos_kylin.sh`, `package_xinchuang_kiosk.sh`, and `build_xinchuang_linux.sh` (`--check-env` dry-run OK)
+### Phase 1 (Waves 1–6, `c9167469d` / `2624d70b0`)
+- **Win64 `LyraEditor` Development**: `Result: Succeeded` (5.66 s incremental)
+- **Wasm64 `LyraGame` Development**: `Result: Succeeded` (41.13 s incremental)
+- **GitHub Actions CI**: Run `50622735117` (3/3 jobs `success`)
+
+### Phase 2 — Deep Engine, Driver, Binary Audit & Live Chromium Verification (Waves 7–14)
+
+| Wave | Focus | Key Artifacts | Status | Verified |
+|---|---|---|---|---|
+| **Wave 7** | Real `unorm8x4` BGRA→RGBA (`.zyxw`) vertex color swizzle (struct + direct `@location(N)` inputs, cached per `(VS, PS, BgraColorMask)`) | `WebGPUPipelines.cpp` | **Completed** | Win64 + Wasm64 + live Chromium 3D Lobby colors verified |
+| **Wave 8** | Real WebGPU Compatibility Mode spec compliance (`WGPUCompatibilityModeLimits` chained on `requiredLimits`, `WGPUTextureBindingViewDimension` chaining, `CubeArray` downgrade, `vsStorageBuf==0` `UseGPUScene` guard, `dpdxFine`/`dpdyFine`/`fwidthFine` rewrite) | `WebGPUPrivate.h`, `WebGPUDevice.cpp`, `WebGPUResources.cpp`, `WebGPUBindGroups.cpp` | **Completed** | Live Chromium `?compat-mode=1` 3D Lobby (0 validation errors) |
+| **Wave 9** | Standalone zero-SDK C11 `VK_LAYER_WASMFORGE_domestic` Vulkan Implicit Layer (device reordering, extension sanitizer, persistent `VkPipelineCache`) + 4th CI job | `Programs/WasmForgeVulkanLayer/` (`CMakeLists.txt`, `src/wasmforge_vk_layer.c`, `tests/test_layer_mock_icd.c`, `scripts/*.sh`), `wasmforge-hygiene.yml` | **Completed** | MSVC CMake 0 warnings + CTest PASS (0.04 s) |
+| **Wave 10** | Deep Rust CLI: `wgsl-lint --compat-mode/--domestic` (`naga` AST), new `inspect-wasm` (LLVM `target_features` custom section), upgraded `xinchuang-audit` (passive `<a href>` skip + Check 9 binary caps) | `wasmforge-cli/src/{wgsl.rs,wasm_inspect.rs,xinchuang.rs,main.rs}` | **Completed** | Cargo `25/25` (`PackagedLyraV2`: `83/100 Grade B`, `inspect-wasm` `6/6 PASS`) |
+| **Wave 11** | Editor Settings (`bEnableCompatibilityModeFallback`, `bUseWasmRelaxedSimd`, `DomesticPrewarmBatchLimit`), UAT auto-archiving (`package_xinchuang_kiosk.sh`, `harmonyos_arkweb_config.json`, upgraded `play-*-uos-kylin.sh`), `ue-compat-mode-fallback` meta, localized Chinese no-adapter cards, 14-scenario matrix | `WasmTargetSettings.h`, `WasmTargetRules.cs`, `WasmPlatform.Automation.cs`, `index.html`, `wasm-compat.js`, `domestic_xinchuang_matrix.mjs` | **Completed** | UAT `PackagedLyraV2` archive verified + **14/14** matrix PASS |
+| **Wave 12** | Enterprise custom-browser & intranet deployment kit (CEF, Electron, air-gapped Nginx, systemd kiosk) | `Build/Tools/DomesticGPU/enterprise/*`, `DomesticGPU/README.md` | **Completed** | Audited clean (`0` violations) |
+| **Wave 13** | Live Chromium 152 (NVIDIA Lovelace, DXC) end-to-end verification on freshly re-cooked `PackagedLyraV2` (Brotli q5 `3.99 s`, `-59.7%`) | `?compat=1` (11/11 pass, 0 errors), `?compat-mode=1` (3D Lobby, 0 errors), `?args=-WebGPUNoBgraVertexFormat&domestic=safe` (3D Lobby colors accurate, 0 errors) | **Completed** | Verified live with host screenshot |
+| **Wave 14** | Full gate re-check, docs/Wiki sync, push & 4-job green CI | Docs, Wiki, `wasmforge-hygiene.yml` | **Completed** | See GitHub Actions CI badge |

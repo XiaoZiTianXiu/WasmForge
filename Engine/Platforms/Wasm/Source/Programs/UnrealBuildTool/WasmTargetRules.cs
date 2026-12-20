@@ -76,6 +76,7 @@ namespace UnrealBuildTool
 		/// <summary>Opt-in WebAssembly Relaxed SIMD (-mrelaxed-simd, requires bSimd128). Default false for compatibility with older Chromium/LoongArch64/Safari engines.</summary>
 		[CommandLine("-WasmRelaxedSimd")]
 		[CommandLine("-NoWasmRelaxedSimd", Value = "false")]
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/WasmTargetPlatform.WasmTargetSettings", "bUseWasmRelaxedSimd")]
 		[RequiresUniqueBuildEnvironment]
 		public bool bRelaxedSimd = false;
 

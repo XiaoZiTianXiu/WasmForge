@@ -11,7 +11,10 @@ Standalone, zero-Python single-binary Rust toolchain for **WasmForge** (Unreal E
 | `wasmforge-cli compress` | Sequential C# Brotli packaging | Multi-core `rayon` parallel Brotli (q1–q11) with freshness skip, `wasm-cache.json` `.br` refresh, and **`--skip-containers`** mode wired directly into UAT `WriteBrotliSiblings()` (`~5–10×` faster packaging) |
 | `wasmforge-cli check` | `check_stage.py` | Multi-core parallel SHA-1, size, `.br` sidecar, `wasm-delta.json` / `patches/*.wfdelta`, and unlisted-file stage integrity verifier |
 | `wasmforge-cli analyze` | `WasmStageAnalyzer.py` | Raw vs wire size breakdown, First-Paint transfer time estimates, and lightweighting recommendations |
-| `wasmforge-cli wgsl-lint` | *New* (powered by `naga`) | Static WGSL parser/validator for `.wgsl` files & `WebGPUPrewarm-*.json` shader modules + domestic/mobile GPU portability warnings; invoked automatically after UAT packaging when prewarm packs exist |
+| `wasmforge-cli wgsl-lint` | *New* (powered by `naga`) | Static WGSL parser/validator for `.wgsl` files & `WebGPUPrewarm-*.json` shader modules + `--compat-mode` (`dpdxFine`, `sample_mask`/`sample_index`, `texture_cube_array`, VS storage, `bgra8unorm` storage) and `--domestic` (workgroup `>16 KiB` / `>256` invocations) AST checks |
+| `wasmforge-cli inspect-wasm` | *New* (zero-dep LEB128) | Inspects `.wasm` Memory/Import/Code/Data + LLVM `target_features` custom section (`memory64`/`wasm32`, `shared`, `simd128`, `relaxed-simd`, `atomics`, `bulk-memory`, `exception-handling`) and emits 6-target domestic OS/CPU/browser verdicts |
+| `wasmforge-cli xinchuang-audit` | *New* | Automated domestic OS/CPU/GPU & air-gapped intranet readiness audit (`0–100` score, `A–D` grade, 8 scored checks + advisory `.wasm` binary capability check) |
+| `wasmforge-cli symbolicate` | *New* | Offline crash stack symbolicator using Emscripten `.symbols` / `.psym` debug files |
 | `wasmforge-cli diff` / `patch` | *New* (WFDP v1 rolling-hash) | Generates binary delta patches (`patches/*.wfdelta` + `.br` + `wasm-delta.json`) between two staged builds so returning browsers patch OPFS blobs instead of re-downloading full `.wasm` / `.utoc` files |
 | `wasmforge-cli relayout` | *New* (UE 5.9 IoStore `.utoc`/`.ucas`) | Parses `--log-json` boot byte-range traces, physically reorders hot compressed blocks to offset `0` in `.ucas` (preserving exact `.ucas` byte length) and rewrites `.utoc` offsets for UAT `-WasmRelayoutDir=` |
 
@@ -43,8 +46,14 @@ wasmforge-cli check Saved/StagedBuilds/Wasm
 # One-click WebGPU PSO capture & auto-writeback (with naga-verified WGSL minification)
 wasmforge-cli prewarm capture --stage Saved/StagedBuilds/Wasm --project-dir /path/to/MyGame
 
-# Validate every WGSL shader embedded in a prewarm pack with naga
-wasmforge-cli wgsl-lint Build/Wasm/PipelinePrewarm/WebGPUPrewarm-SF_WEBGPU_SM5.json
+# Validate every WGSL shader embedded in a prewarm pack with Compatibility Mode & domestic GPU checks
+wasmforge-cli wgsl-lint --compat-mode --domestic Build/Wasm/PipelinePrewarm/WebGPUPrewarm-SF_WEBGPU_SM5.json
+
+# Inspect a .wasm binary for Memory64/wasm32, target_features, and domestic browser verdicts
+wasmforge-cli inspect-wasm Saved/StagedBuilds/Wasm/MyGame/Binaries/Wasm/MyGame.wasm
+
+# Audit a staged build for domestic OS/CPU/GPU & air-gapped intranet readiness (0-100 score)
+wasmforge-cli xinchuang-audit Saved/StagedBuilds/Wasm
 
 # Generate WFDP binary delta hot-update patches between v1 and v2 staged builds
 wasmforge-cli diff --old Stage_v1/Wasm --new Stage_v2/Wasm --quality 11

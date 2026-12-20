@@ -96,15 +96,19 @@ fn find_external_html_refs(html: &str) -> Vec<String> {
                 .unwrap_or(rest.len());
             let url = &rest[..end];
             if !is_safe_url(url) {
-                // Only flag URLs that appear inside active attribute / style contexts (href/src/url/fetch)
-                let ctx_start = i.saturating_sub(32);
+                // Only flag active runtime resource fetches (skip passive <a href=...> help links).
+                let ctx_start = i.saturating_sub(48);
                 let ctx = html[ctx_start..i].to_ascii_lowercase();
-                if ctx.contains("src=")
-                    || ctx.contains("href=")
-                    || ctx.contains("url(")
-                    || ctx.contains("fetch(")
-                    || ctx.contains("import(")
-                    || ctx.contains("content=")
+                let is_passive_anchor = ctx.rfind("<a ").is_some_and(|a_pos| {
+                    ctx[a_pos..].contains("href=") && !ctx[a_pos..].contains('>')
+                });
+                if !is_passive_anchor
+                    && (ctx.contains("src=")
+                        || ctx.contains("href=")
+                        || ctx.contains("url(")
+                        || ctx.contains("fetch(")
+                        || ctx.contains("import(")
+                        || ctx.contains("content="))
                 {
                     hits.push(url.to_string());
                 }
@@ -498,6 +502,67 @@ pub fn audit_xinchuang(stage: &Path) -> Result<XinchuangReport, String> {
         "D"
     };
 
+    // Optional advisory check 9: inspect real .wasm binary when present in stage (does not skew 0-100 baseline score).
+    let mut found_wasm: Option<std::path::PathBuf> = None;
+    for entry in WalkDir::new(stage)
+        .max_depth(4)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_file() {
+            let name = entry.file_name().to_string_lossy();
+            if name.ends_with(".wasm") && !name.contains("wasmforge") {
+                found_wasm = Some(entry.path().to_path_buf());
+                break;
+            }
+        }
+    }
+    if let Some(wasm_path) = found_wasm {
+        match crate::wasm_inspect::inspect_wasm_file(&wasm_path) {
+            Ok(info) => {
+                let has_relaxed = info.relaxed_simd == Some(true);
+                let status = if has_relaxed { "warn" } else { "pass" };
+                let remediation = if has_relaxed {
+                    Some("Disable `-WasmRelaxedSimd` for older domestic Chromium/LoongArch64/ArkWeb kernels.".to_string())
+                } else if info.memory64 && !manifest_has_dual && mem64_meta != "dual" {
+                    Some("Binary uses Memory64 without dualArch; pass `-WasmDualArch` for HarmonyOS ArkWeb & LoongArch64 <M134.".to_string())
+                } else {
+                    None
+                };
+                checks.push(XinchuangCheck {
+                    id: "wasm_binary_caps",
+                    title: "Binary capability inspection (.wasm header & target_features)",
+                    status: if remediation.is_some() { "warn" } else { status },
+                    score: 0,
+                    max_score: 0,
+                    detail: format!(
+                        "{}: {}, shared={}, init={:.0} MiB, max={} MiB, simd128={:?}, relaxed_simd={:?}",
+                        wasm_path.file_name().unwrap_or_default().to_string_lossy(),
+                        if info.memory64 { "memory64" } else { "wasm32" },
+                        info.shared_memory,
+                        info.initial_mib,
+                        info.maximum_mib.map(|v| format!("{v:.0}")).unwrap_or_else(|| "inf".to_string()),
+                        info.simd128,
+                        info.relaxed_simd
+                    ),
+                    remediation,
+                });
+            }
+            Err(err) => {
+                checks.push(XinchuangCheck {
+                    id: "wasm_binary_caps",
+                    title: "Binary capability inspection (.wasm header & opcode scan)",
+                    status: "warn",
+                    score: 0,
+                    max_score: 0,
+                    detail: format!("Skipped invalid/synthetic wasm file ({err})."),
+                    remediation: None,
+                });
+            }
+        }
+    }
+
     Ok(XinchuangReport {
         stage: stage.display().to_string(),
         score,
@@ -615,13 +680,14 @@ mod tests {
 <link rel="stylesheet" href="https://fonts.example-cdn.invalid/css2?family=Inter">
 <meta name="ue-memory64" content="dual">
 <meta name="ue-texture-sets" content="bc=texture-compression-bc;astc=texture-compression-astc">
-</head><body><!-- https://ignored-comment.invalid/foo --></body></html>"#,
+</head><body><a href="https://www.google.com/chrome/">Chrome</a><!-- https://ignored-comment.invalid/foo --></body></html>"#,
         );
         let report = audit_xinchuang(&dir).unwrap();
         assert!(!report.air_gap_ready);
         let check = report.checks.iter().find(|c| c.id == "air_gap_clean").unwrap();
         assert_eq!(check.status, "fail");
         assert!(check.detail.contains("fonts.example-cdn.invalid"));
+        assert!(!check.detail.contains("google.com/chrome"));
         assert!(!check.detail.contains("ignored-comment.invalid"));
         let _ = fs::remove_dir_all(&dir);
     }

@@ -546,6 +546,36 @@ const scenarios = [
       assert.equal(oldUnlock.compat.check(), null);
     },
   },
+  {
+    name: '13. Compatibility Mode fallback explicitly disabled via ue-compat-mode-fallback=0',
+    async run() {
+      const { compat, gpuCalls } = createHarness({
+        ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36',
+        metas: { 'ue-compat-mode-fallback': '0' },
+        coreAdapter: null,
+        compatAdapter: makeAdapter({ vendor: 'jingjia', description: 'JM9231' }),
+      });
+      const probed = await compat.probe();
+      assert.equal(probed.adapter, null, 'fallback must be skipped when ue-compat-mode-fallback=0');
+      assert.ok(probed.message, 'must return error message when no adapter and fallback disabled');
+      assert.equal(gpuCalls.filter((o) => o && o.featureLevel === 'compatibility').length, 0);
+    },
+  },
+  {
+    name: '14. UOS/Kylin no-adapter emits localized Chinese Xinchuang launcher guidance',
+    async run() {
+      const { compat } = createHarness({
+        ua: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 UOS UosBrowser/3.0 Chrome/130.0.0.0 Safari/537.36',
+        platform: 'Linux x86_64',
+        coreAdapter: null,
+        compatAdapter: null,
+      });
+      const probed = await compat.probe();
+      assert.equal(probed.adapter, null);
+      assert.ok(probed.message.includes('launch_chromium_uos_kylin.sh'), `expected UOS launcher hint: ${probed.message}`);
+      assert.ok(probed.message.includes('--auto-icd') && probed.message.includes('--compat-mode'), `expected flags in: ${probed.message}`);
+    },
+  },
 ];
 
 let failed = 0;
