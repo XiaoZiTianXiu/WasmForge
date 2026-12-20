@@ -62,6 +62,8 @@ uint2 HistoryScreenCoordDecodeShift;
 uint LumenStochasticSampleMode;
 uint MegaLightsStochasticSampleMode;
 uint OutputDownsampledDepthAndNormal;
+uint SkipWriteEncodedHistoryScreenCoord;
+uint SkipWriteLumenPackedPixelData;
 
 #if TILE_CLASSIFY_LUMEN || TILE_CLASSIFY_MEGALIGHTS || TILE_CLASSIFY_SUBSTRATE
 #if PLATFORM_SUPPORTS_SM6_0_WAVE_OPERATIONS
@@ -815,7 +817,10 @@ void StochasticLightingTileClassificationMarkCS(
 				HistoryScreenCoord = HistoryScreenUV * HistoryBufferSizeAndInvSize.xy - 0.5f;
 
 				uint2 Encoded = EncodeHistoryScreenCoord(HistoryScreenCoord, HistorySubPixelGridSizeAndInvSize.xy);
-				RWEncodedHistoryScreenCoord[ScreenCoord] = Encoded;
+				if (SkipWriteEncodedHistoryScreenCoord == 0)
+				{
+					RWEncodedHistoryScreenCoord[ScreenCoord] = Encoded;
+				}
 				
 				float4 Decoded = DecodeHistoryScreenCoord(Encoded, HistoryScreenCoordDecodeShift, HistorySubPixelGridSizeAndInvSize.zw);
 				HistoryScreenCoord = Decoded.xy;
@@ -1012,7 +1017,10 @@ void StochasticLightingTileClassificationMarkCS(
 			}
 		}
 
-		RWLumenPackedPixelData[uint3(ScreenCoord, Coord.ClosureIndex)] = LumenPackedPixelData.GetPacked();
+		if (SkipWriteLumenPackedPixelData == 0)
+		{
+			RWLumenPackedPixelData[uint3(ScreenCoord, Coord.ClosureIndex)] = LumenPackedPixelData.GetPacked();
+		}
 
 	#if REPROJECT_MEGALIGHTS
 		if (Coord.ClosureIndex == 0)
@@ -1043,7 +1051,10 @@ void StochasticLightingTileClassificationMarkCS(
 			LumenPackedPixelData.SetStochasticSampleOffset(StochasticBilinearOffset, UpsampleWeights.bHasValidSample, UpsampleWeights.bFallback);
 		}
 
-		RWLumenPackedPixelData[uint3(ScreenCoord, Coord.ClosureIndex)] = LumenPackedPixelData.GetPacked();
+		if (SkipWriteLumenPackedPixelData == 0)
+		{
+			RWLumenPackedPixelData[uint3(ScreenCoord, Coord.ClosureIndex)] = LumenPackedPixelData.GetPacked();
+		}
 	}
 #endif
 }

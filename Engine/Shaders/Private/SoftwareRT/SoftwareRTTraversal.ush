@@ -1,0 +1,621 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+/*=============================================================================
+	SoftwareRTTraversal.ush: Pure-compute BVH2 traversal (TLAS -> Local Ray ->
+	BLAS -> Moller-Trumbore) using a 24-entry thread-local stack.
+	Provides TraceSoftwareBVHShadowRay() and TraceSoftwareBVHClosestHit().
+=============================================================================*/
+
+#pragma once
+
+#include "SoftwareRTCommon.ush"
+
+// Bound via SoftwareRT::FSceneParameters (exactly 4 read-only storage buffers)
+ByteAddressBuffer SWRT_BLASNodes;
+ByteAddressBuffer SWRT_BLASTriangles;
+StructuredBuffer<FSWRTTLASNode> SWRT_TLASNodes;
+StructuredBuffer<FSWRTInstance> SWRT_TLASInstances;
+
+uint SWRT_TLASInstanceCount;
+uint SWRT_TLASNodeCount;
+uint SWRT_BLASNodeCount;
+uint SWRT_BLASTriangleCount;
+
+struct FSWRTHitResult
+{
+	bool bHit;
+	float HitT;
+	float3 WorldNormal;
+	float3 GeometryNormal;
+	float2 Barycentrics;
+	uint InstanceIndex;
+	uint TriangleIndex;
+	uint LumenCardId;
+	uint MaterialFlags;
+	float3 FallbackAlbedo;
+	bool bFrontFace;
+};
+
+FSWRTHitResult SWRT_InitMissResult(float TMax)
+{
+	FSWRTHitResult Result;
+	Result.bHit = false;
+	Result.HitT = TMax;
+	Result.WorldNormal = float3(0.0f, 0.0f, 1.0f);
+	Result.GeometryNormal = float3(0.0f, 0.0f, 1.0f);
+	Result.Barycentrics = float2(0.0f, 0.0f);
+	Result.InstanceIndex = SWRT_INVALID_INDEX;
+	Result.TriangleIndex = SWRT_INVALID_INDEX;
+	Result.LumenCardId = SWRT_INVALID_LUMEN_CARD_ID;
+	Result.MaterialFlags = 0u;
+	Result.FallbackAlbedo = float3(0.5f, 0.5f, 0.5f);
+	Result.bFrontFace = true;
+	return Result;
+}
+
+float3 SWRT_TransformPointToLocal(FSWRTInstance Inst, float3 TranslatedWorldPos)
+{
+	return float3(
+		dot(Inst.WorldToLocalRow0.xyz, TranslatedWorldPos) + Inst.WorldToLocalRow0.w,
+		dot(Inst.WorldToLocalRow1.xyz, TranslatedWorldPos) + Inst.WorldToLocalRow1.w,
+		dot(Inst.WorldToLocalRow2.xyz, TranslatedWorldPos) + Inst.WorldToLocalRow2.w
+	);
+}
+
+float3 SWRT_TransformVectorToLocal(FSWRTInstance Inst, float3 WorldDir)
+{
+	return float3(
+		dot(Inst.WorldToLocalRow0.xyz, WorldDir),
+		dot(Inst.WorldToLocalRow1.xyz, WorldDir),
+		dot(Inst.WorldToLocalRow2.xyz, WorldDir)
+	);
+}
+
+float3 SWRT_TransformNormalToWorld(FSWRTInstance Inst, float3 LocalNormal)
+{
+	// Surface normals transform by inverse-transpose of LocalToWorld == transpose(WorldToLocal3x3)
+	float3 WorldN =
+		Inst.WorldToLocalRow0.xyz * LocalNormal.x +
+		Inst.WorldToLocalRow1.xyz * LocalNormal.y +
+		Inst.WorldToLocalRow2.xyz * LocalNormal.z;
+	float LenSq = dot(WorldN, WorldN);
+	return (LenSq > 1e-12f) ? (WorldN * rsqrt(LenSq)) : float3(0.0f, 0.0f, 1.0f);
+}
+
+bool SWRT_TraceBLASShadowRay(
+	FSWRTInstance Inst,
+	float3 LocalOrigin,
+	float3 LocalDir,
+	float TMin,
+	float TMax)
+{
+	if (Inst.BLASNodeOffset >= SWRT_BLASNodeCount)
+	{
+		return false;
+	}
+
+	const float3 InvLocalDir = SWRT_SafeInvRayDir(LocalDir);
+	// Shadow rays treat meshes as two-sided to avoid light leaking through single-sided geometry
+	const bool bTwoSided = true;
+
+	uint Stack[SWRT_TRAVERSAL_STACK_SIZE];
+	uint StackPtr = 0u;
+
+	FSWRTBLASNode RootNode = SWRT_LoadBLASNode(SWRT_BLASNodes, Inst.BLASNodeOffset);
+	float RootTNear = 0.0f;
+	if (!SWRT_IntersectAABB(LocalOrigin, InvLocalDir, RootNode.BoundsMin, RootNode.BoundsMax, TMin, TMax, RootTNear))
+	{
+		return false;
+	}
+
+	Stack[StackPtr++] = 0u;
+
+	uint StepBudget = 0u;
+	const uint MaxSteps = 512u;
+
+	while (StackPtr > 0u && StepBudget < MaxSteps)
+	{
+		++StepBudget;
+		uint LocalNodeIdx = Stack[--StackPtr];
+		uint GlobalNodeIdx = Inst.BLASNodeOffset + LocalNodeIdx;
+		if (GlobalNodeIdx >= SWRT_BLASNodeCount)
+		{
+			continue;
+		}
+
+		FSWRTBLASNode Node = SWRT_LoadBLASNode(SWRT_BLASNodes, GlobalNodeIdx);
+
+		if ((Node.TriCountOrRight & SWRT_LEAF_FLAG) != 0u)
+		{
+			uint TriCount = Node.TriCountOrRight & SWRT_COUNT_MASK;
+			uint FirstTri = Inst.BLASTriOffset + Node.LeftOrFirstTri;
+
+			for (uint TriIt = 0u; TriIt < TriCount; ++TriIt)
+			{
+				uint TriIdx = FirstTri + TriIt;
+				if (TriIdx >= SWRT_BLASTriangleCount)
+				{
+					break;
+				}
+				FSWRTTriangle Tri = SWRT_LoadBLASTriangle(SWRT_BLASTriangles, TriIdx);
+
+				float HitT;
+				float2 HitBary;
+				bool bFrontFace;
+				if (SWRT_IntersectTriangle(LocalOrigin, LocalDir, Tri.P0, Tri.E1, Tri.E2, TMin, TMax, bTwoSided, HitT, HitBary, bFrontFace))
+				{
+					return true;
+				}
+			}
+		}
+		else
+		{
+			uint LeftChild = Node.LeftOrFirstTri;
+			uint RightChild = Node.TriCountOrRight;
+
+			float LeftTNear = 0.0f;
+			float RightTNear = 0.0f;
+			bool bHitLeft = false;
+			bool bHitRight = false;
+
+			if (Inst.BLASNodeOffset + LeftChild < SWRT_BLASNodeCount)
+			{
+				FSWRTBLASNode LeftNode = SWRT_LoadBLASNode(SWRT_BLASNodes, Inst.BLASNodeOffset + LeftChild);
+				bHitLeft = SWRT_IntersectAABB(LocalOrigin, InvLocalDir, LeftNode.BoundsMin, LeftNode.BoundsMax, TMin, TMax, LeftTNear);
+			}
+			if (Inst.BLASNodeOffset + RightChild < SWRT_BLASNodeCount)
+			{
+				FSWRTBLASNode RightNode = SWRT_LoadBLASNode(SWRT_BLASNodes, Inst.BLASNodeOffset + RightChild);
+				bHitRight = SWRT_IntersectAABB(LocalOrigin, InvLocalDir, RightNode.BoundsMin, RightNode.BoundsMax, TMin, TMax, RightTNear);
+			}
+
+			if (bHitLeft && bHitRight)
+			{
+				// Push farther child first so nearer child is popped first
+				uint FirstChild = (LeftTNear <= RightTNear) ? LeftChild : RightChild;
+				uint SecondChild = (LeftTNear <= RightTNear) ? RightChild : LeftChild;
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = SecondChild;
+				}
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = FirstChild;
+				}
+			}
+			else if (bHitLeft)
+			{
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = LeftChild;
+				}
+			}
+			else if (bHitRight)
+			{
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = RightChild;
+				}
+			}
+		}
+	}
+
+	return false;
+}
+
+/**
+ * Any-hit shadow ray query against the compute BVH scene (Translated World Space).
+ * Returns true if any shadow-casting triangle occludes the ray in [TMin, TMax].
+ */
+bool TraceSoftwareBVHShadowRay(
+	float3 TranslatedWorldOrigin,
+	float3 WorldDirection,
+	float TMin,
+	float TMax)
+{
+	if (SWRT_TLASInstanceCount == 0u || SWRT_TLASNodeCount == 0u || TMax <= TMin)
+	{
+		return false;
+	}
+
+	const float3 InvWorldDir = SWRT_SafeInvRayDir(WorldDirection);
+
+	FSWRTTLASNode RootNode = SWRT_TLASNodes[0u];
+	float RootTNear = 0.0f;
+	if (!SWRT_IntersectAABB(TranslatedWorldOrigin, InvWorldDir, RootNode.BoundsMin, RootNode.BoundsMax, TMin, TMax, RootTNear))
+	{
+		return false;
+	}
+
+	uint Stack[SWRT_TRAVERSAL_STACK_SIZE];
+	uint StackPtr = 0u;
+	Stack[StackPtr++] = 0u;
+
+	uint StepBudget = 0u;
+	const uint MaxSteps = 512u;
+
+	while (StackPtr > 0u && StepBudget < MaxSteps)
+	{
+		++StepBudget;
+		uint NodeIdx = Stack[--StackPtr];
+		if (NodeIdx >= SWRT_TLASNodeCount)
+		{
+			continue;
+		}
+
+		FSWRTTLASNode Node = SWRT_TLASNodes[NodeIdx];
+
+		if ((Node.RightOrLeafFlag & SWRT_LEAF_FLAG) != 0u)
+		{
+			uint InstIdx = Node.LeftOrInstanceIndex;
+			if (InstIdx < SWRT_TLASInstanceCount)
+			{
+				FSWRTInstance Inst = SWRT_TLASInstances[InstIdx];
+				if ((Inst.MaterialFlags & SWRT_INSTANCE_FLAG_CAST_SHADOW) != 0u)
+				{
+					float3 LocalOrigin = SWRT_TransformPointToLocal(Inst, TranslatedWorldOrigin);
+					float3 LocalDir = SWRT_TransformVectorToLocal(Inst, WorldDirection);
+					if (SWRT_TraceBLASShadowRay(Inst, LocalOrigin, LocalDir, TMin, TMax))
+					{
+						return true;
+					}
+				}
+			}
+		}
+		else
+		{
+			uint LeftChild = Node.LeftOrInstanceIndex;
+			uint RightChild = Node.RightOrLeafFlag;
+
+			float LeftTNear = 0.0f;
+			float RightTNear = 0.0f;
+			bool bHitLeft = false;
+			bool bHitRight = false;
+
+			if (LeftChild < SWRT_TLASNodeCount)
+			{
+				FSWRTTLASNode LeftNode = SWRT_TLASNodes[LeftChild];
+				bHitLeft = SWRT_IntersectAABB(TranslatedWorldOrigin, InvWorldDir, LeftNode.BoundsMin, LeftNode.BoundsMax, TMin, TMax, LeftTNear);
+			}
+			if (RightChild < SWRT_TLASNodeCount)
+			{
+				FSWRTTLASNode RightNode = SWRT_TLASNodes[RightChild];
+				bHitRight = SWRT_IntersectAABB(TranslatedWorldOrigin, InvWorldDir, RightNode.BoundsMin, RightNode.BoundsMax, TMin, TMax, RightTNear);
+			}
+
+			if (bHitLeft && bHitRight)
+			{
+				uint FirstChild = (LeftTNear <= RightTNear) ? LeftChild : RightChild;
+				uint SecondChild = (LeftTNear <= RightTNear) ? RightChild : LeftChild;
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = SecondChild;
+				}
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = FirstChild;
+				}
+			}
+			else if (bHitLeft)
+			{
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = LeftChild;
+				}
+			}
+			else if (bHitRight)
+			{
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = RightChild;
+				}
+			}
+		}
+	}
+
+	return false;
+}
+
+void SWRT_TraceBLASClosestHit(
+	FSWRTInstance Inst,
+	uint InstanceIndex,
+	float3 LocalOrigin,
+	float3 LocalDir,
+	float TMin,
+	inout float ClosestT,
+	inout bool bFoundHit,
+	inout uint OutBestTriIndex,
+	inout float2 OutBestBary,
+	inout bool bOutFrontFace)
+{
+	if (Inst.BLASNodeOffset >= SWRT_BLASNodeCount)
+	{
+		return;
+	}
+
+	const float3 InvLocalDir = SWRT_SafeInvRayDir(LocalDir);
+	// Always trace two-sided and flip normal to face incoming ray so thin/two-sided meshes shade cleanly
+	const bool bTwoSided = true;
+
+	FSWRTBLASNode RootNode = SWRT_LoadBLASNode(SWRT_BLASNodes, Inst.BLASNodeOffset);
+	float RootTNear = 0.0f;
+	if (!SWRT_IntersectAABB(LocalOrigin, InvLocalDir, RootNode.BoundsMin, RootNode.BoundsMax, TMin, ClosestT, RootTNear))
+	{
+		return;
+	}
+
+	uint Stack[SWRT_TRAVERSAL_STACK_SIZE];
+	uint StackPtr = 0u;
+	Stack[StackPtr++] = 0u;
+
+	uint StepBudget = 0u;
+	const uint MaxSteps = 512u;
+
+	while (StackPtr > 0u && StepBudget < MaxSteps)
+	{
+		++StepBudget;
+		uint LocalNodeIdx = Stack[--StackPtr];
+		uint GlobalNodeIdx = Inst.BLASNodeOffset + LocalNodeIdx;
+		if (GlobalNodeIdx >= SWRT_BLASNodeCount)
+		{
+			continue;
+		}
+
+		FSWRTBLASNode Node = SWRT_LoadBLASNode(SWRT_BLASNodes, GlobalNodeIdx);
+
+		float NodeTNear = 0.0f;
+		if (!SWRT_IntersectAABB(LocalOrigin, InvLocalDir, Node.BoundsMin, Node.BoundsMax, TMin, ClosestT, NodeTNear))
+		{
+			continue;
+		}
+
+		if ((Node.TriCountOrRight & SWRT_LEAF_FLAG) != 0u)
+		{
+			uint TriCount = Node.TriCountOrRight & SWRT_COUNT_MASK;
+			uint FirstTri = Inst.BLASTriOffset + Node.LeftOrFirstTri;
+
+			for (uint TriIt = 0u; TriIt < TriCount; ++TriIt)
+			{
+				uint TriIdx = FirstTri + TriIt;
+				if (TriIdx >= SWRT_BLASTriangleCount)
+				{
+					break;
+				}
+				FSWRTTriangle Tri = SWRT_LoadBLASTriangle(SWRT_BLASTriangles, TriIdx);
+
+				float HitT;
+				float2 HitBary;
+				bool bFrontFace;
+				if (SWRT_IntersectTriangle(LocalOrigin, LocalDir, Tri.P0, Tri.E1, Tri.E2, TMin, ClosestT, bTwoSided, HitT, HitBary, bFrontFace))
+				{
+					ClosestT = HitT;
+					bFoundHit = true;
+					OutBestTriIndex = TriIdx;
+					OutBestBary = HitBary;
+					bOutFrontFace = bFrontFace;
+				}
+			}
+		}
+		else
+		{
+			uint LeftChild = Node.LeftOrFirstTri;
+			uint RightChild = Node.TriCountOrRight;
+
+			float LeftTNear = 0.0f;
+			float RightTNear = 0.0f;
+			bool bHitLeft = false;
+			bool bHitRight = false;
+
+			if (Inst.BLASNodeOffset + LeftChild < SWRT_BLASNodeCount)
+			{
+				FSWRTBLASNode LeftNode = SWRT_LoadBLASNode(SWRT_BLASNodes, Inst.BLASNodeOffset + LeftChild);
+				bHitLeft = SWRT_IntersectAABB(LocalOrigin, InvLocalDir, LeftNode.BoundsMin, LeftNode.BoundsMax, TMin, ClosestT, LeftTNear);
+			}
+			if (Inst.BLASNodeOffset + RightChild < SWRT_BLASNodeCount)
+			{
+				FSWRTBLASNode RightNode = SWRT_LoadBLASNode(SWRT_BLASNodes, Inst.BLASNodeOffset + RightChild);
+				bHitRight = SWRT_IntersectAABB(LocalOrigin, InvLocalDir, RightNode.BoundsMin, RightNode.BoundsMax, TMin, ClosestT, RightTNear);
+			}
+
+			if (bHitLeft && bHitRight)
+			{
+				uint FirstChild = (LeftTNear <= RightTNear) ? LeftChild : RightChild;
+				uint SecondChild = (LeftTNear <= RightTNear) ? RightChild : LeftChild;
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = SecondChild;
+				}
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = FirstChild;
+				}
+			}
+			else if (bHitLeft)
+			{
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = LeftChild;
+				}
+			}
+			else if (bHitRight)
+			{
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = RightChild;
+				}
+			}
+		}
+	}
+}
+
+/**
+ * Closest-hit ray query against the compute BVH scene (Translated World Space).
+ * Returns world-space smooth/geometric normals, barycentrics, InstanceIndex, and LumenCardId.
+ */
+FSWRTHitResult TraceSoftwareBVHClosestHit(
+	float3 TranslatedWorldOrigin,
+	float3 WorldDirection,
+	float TMin,
+	float TMax)
+{
+	FSWRTHitResult Result = SWRT_InitMissResult(TMax);
+
+	if (SWRT_TLASInstanceCount == 0u || SWRT_TLASNodeCount == 0u || TMax <= TMin)
+	{
+		return Result;
+	}
+
+	const float3 InvWorldDir = SWRT_SafeInvRayDir(WorldDirection);
+
+	FSWRTTLASNode RootNode = SWRT_TLASNodes[0u];
+	float RootTNear = 0.0f;
+	if (!SWRT_IntersectAABB(TranslatedWorldOrigin, InvWorldDir, RootNode.BoundsMin, RootNode.BoundsMax, TMin, TMax, RootTNear))
+	{
+		return Result;
+	}
+
+	uint Stack[SWRT_TRAVERSAL_STACK_SIZE];
+	uint StackPtr = 0u;
+	Stack[StackPtr++] = 0u;
+
+	float ClosestT = TMax;
+	uint BestInstanceIndex = SWRT_INVALID_INDEX;
+	uint BestTriangleIndex = SWRT_INVALID_INDEX;
+	float2 BestBary = float2(0.0f, 0.0f);
+	bool bBestFrontFace = true;
+
+	uint StepBudget = 0u;
+	const uint MaxSteps = 512u;
+
+	while (StackPtr > 0u && StepBudget < MaxSteps)
+	{
+		++StepBudget;
+		uint NodeIdx = Stack[--StackPtr];
+		if (NodeIdx >= SWRT_TLASNodeCount)
+		{
+			continue;
+		}
+
+		FSWRTTLASNode Node = SWRT_TLASNodes[NodeIdx];
+
+		float NodeTNear = 0.0f;
+		if (!SWRT_IntersectAABB(TranslatedWorldOrigin, InvWorldDir, Node.BoundsMin, Node.BoundsMax, TMin, ClosestT, NodeTNear))
+		{
+			continue;
+		}
+
+		if ((Node.RightOrLeafFlag & SWRT_LEAF_FLAG) != 0u)
+		{
+			uint InstIdx = Node.LeftOrInstanceIndex;
+			if (InstIdx < SWRT_TLASInstanceCount)
+			{
+				FSWRTInstance Inst = SWRT_TLASInstances[InstIdx];
+				float3 LocalOrigin = SWRT_TransformPointToLocal(Inst, TranslatedWorldOrigin);
+				float3 LocalDir = SWRT_TransformVectorToLocal(Inst, WorldDirection);
+
+				bool bHitInstance = false;
+				uint TriIdx = SWRT_INVALID_INDEX;
+				float2 Bary = float2(0.0f, 0.0f);
+				bool bFrontFace = true;
+
+				SWRT_TraceBLASClosestHit(Inst, InstIdx, LocalOrigin, LocalDir, TMin, ClosestT, bHitInstance, TriIdx, Bary, bFrontFace);
+
+				if (bHitInstance)
+				{
+					BestInstanceIndex = InstIdx;
+					BestTriangleIndex = TriIdx;
+					BestBary = Bary;
+					bBestFrontFace = bFrontFace;
+				}
+			}
+		}
+		else
+		{
+			uint LeftChild = Node.LeftOrInstanceIndex;
+			uint RightChild = Node.RightOrLeafFlag;
+
+			float LeftTNear = 0.0f;
+			float RightTNear = 0.0f;
+			bool bHitLeft = false;
+			bool bHitRight = false;
+
+			if (LeftChild < SWRT_TLASNodeCount)
+			{
+				FSWRTTLASNode LeftNode = SWRT_TLASNodes[LeftChild];
+				bHitLeft = SWRT_IntersectAABB(TranslatedWorldOrigin, InvWorldDir, LeftNode.BoundsMin, LeftNode.BoundsMax, TMin, ClosestT, LeftTNear);
+			}
+			if (RightChild < SWRT_TLASNodeCount)
+			{
+				FSWRTTLASNode RightNode = SWRT_TLASNodes[RightChild];
+				bHitRight = SWRT_IntersectAABB(TranslatedWorldOrigin, InvWorldDir, RightNode.BoundsMin, RightNode.BoundsMax, TMin, ClosestT, RightTNear);
+			}
+
+			if (bHitLeft && bHitRight)
+			{
+				uint FirstChild = (LeftTNear <= RightTNear) ? LeftChild : RightChild;
+				uint SecondChild = (LeftTNear <= RightTNear) ? RightChild : LeftChild;
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = SecondChild;
+				}
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = FirstChild;
+				}
+			}
+			else if (bHitLeft)
+			{
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = LeftChild;
+				}
+			}
+			else if (bHitRight)
+			{
+				if (StackPtr < SWRT_TRAVERSAL_STACK_SIZE)
+				{
+					Stack[StackPtr++] = RightChild;
+				}
+			}
+		}
+	}
+
+	if (BestInstanceIndex != SWRT_INVALID_INDEX && BestTriangleIndex != SWRT_INVALID_INDEX)
+	{
+		FSWRTInstance BestInst = SWRT_TLASInstances[BestInstanceIndex];
+		FSWRTTriangle BestTri = SWRT_LoadBLASTriangle(SWRT_BLASTriangles, BestTriangleIndex);
+
+		float3 N0 = SWRT_UnpackOctNormal16(BestTri.PackedNormal01 & 0xFFFFu);
+		float3 N1 = SWRT_UnpackOctNormal16(BestTri.PackedNormal01 >> 16u);
+		float3 N2 = SWRT_UnpackOctNormal16(BestTri.PackedNormal2Mat & 0xFFFFu);
+		float W = saturate(1.0f - BestBary.x - BestBary.y);
+		float3 LocalSmoothN = N0 * W + N1 * BestBary.x + N2 * BestBary.y;
+		float3 LocalGeoN = cross(BestTri.E1, BestTri.E2);
+
+		float3 WorldGeoN = SWRT_TransformNormalToWorld(BestInst, LocalGeoN);
+		float3 WorldSmoothN = SWRT_TransformNormalToWorld(BestInst, LocalSmoothN);
+
+		if (dot(WorldGeoN, WorldDirection) > 0.0f)
+		{
+			WorldGeoN = -WorldGeoN;
+		}
+		if (dot(WorldSmoothN, WorldGeoN) < 0.0f)
+		{
+			WorldSmoothN = -WorldSmoothN;
+		}
+
+		Result.bHit = true;
+		Result.HitT = ClosestT;
+		Result.WorldNormal = WorldSmoothN;
+		Result.GeometryNormal = WorldGeoN;
+		Result.Barycentrics = BestBary;
+		Result.InstanceIndex = BestInstanceIndex;
+		Result.TriangleIndex = BestTriangleIndex;
+		Result.LumenCardId = BestInst.LumenCardId;
+		Result.MaterialFlags = BestInst.MaterialFlags;
+		Result.FallbackAlbedo = SWRT_UnpackInstanceFallbackAlbedo(BestInst.MaterialFlags);
+		Result.bFrontFace = bBestFrontFace;
+	}
+
+	return Result;
+}

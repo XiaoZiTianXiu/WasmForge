@@ -1,0 +1,235 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+/*=============================================================================
+	SoftwareRTCommon.ush: Shared GPU layouts and packing helpers for the opt-in
+	compute BVH2 software ray tracing scene (Layer 0).
+=============================================================================*/
+
+#pragma once
+
+#define SWRT_LEAF_FLAG                0x80000000u
+#define SWRT_COUNT_MASK               0x7FFFFFFFu
+#define SWRT_INVALID_INDEX            0xFFFFFFFFu
+#define SWRT_INVALID_LUMEN_CARD_ID    0xFFFFFFFFu
+#define SWRT_TRAVERSAL_STACK_SIZE     24u
+
+// Per-instance MaterialFlags bit definitions (low 8 bits = flags, high 24 bits = packed RGB8 fallback albedo)
+#define SWRT_INSTANCE_FLAG_CAST_SHADOW 0x00000001u
+#define SWRT_INSTANCE_FLAG_TWO_SIDED   0x00000002u
+
+// Byte strides in ByteAddressBuffers
+#define SWRT_BLAS_NODE_STRIDE_BYTES   32u
+#define SWRT_BLAS_TRI_STRIDE_BYTES    48u
+
+// 32 bytes/node — matches C++ FSWRTTLASNode exactly (16-byte aligned for WGSL storage layout)
+struct FSWRTTLASNode
+{
+	float3 BoundsMin;
+	uint LeftOrInstanceIndex; // Internal: Left child node index; Leaf: Instance index in SWRT_TLASInstances
+	float3 BoundsMax;
+	uint RightOrLeafFlag;     // Bit 31 == 0: Right child node index; Bit 31 == 1: Leaf (low 31 bits = instance count)
+};
+
+// 64 bytes/instance — matches C++ FSWRTInstance exactly (16-byte aligned for WGSL storage layout)
+struct FSWRTInstance
+{
+	float4 WorldToLocalRow0;  // TranslatedWorld -> Local row 0 (xyz = basis, w = translation)
+	float4 WorldToLocalRow1;  // TranslatedWorld -> Local row 1
+	float4 WorldToLocalRow2;  // TranslatedWorld -> Local row 2
+	uint BLASNodeOffset;      // Base node index inside SWRT_BLASNodes
+	uint BLASTriOffset;       // Base triangle index inside SWRT_BLASTriangles
+	uint LumenCardId;         // Lumen MeshCardsIndex (SWRT_INVALID_LUMEN_CARD_ID if unavailable)
+	uint MaterialFlags;       // Bits 0..7: flags; Bits 8..31: RGB8 linear fallback albedo
+};
+
+// Unpacked 32-byte BLAS node from ByteAddressBuffer
+struct FSWRTBLASNode
+{
+	float3 BoundsMin;
+	uint LeftOrFirstTri;      // Internal: local left child node index; Leaf: local first triangle index
+	float3 BoundsMax;
+	uint TriCountOrRight;     // Bit 31 == 1: Leaf (low 31 bits = tri count); Bit 31 == 0: local right child node index
+};
+
+// Unpacked 48-byte BLAS triangle from ByteAddressBuffer
+struct FSWRTTriangle
+{
+	float3 P0;
+	float3 E1;
+	float3 E2;
+	uint PackedNormal01;      // Low 16: Oct8x2(N0), High 16: Oct8x2(N1)
+	uint PackedNormal2Mat;    // Low 16: Oct8x2(N2), High 16: MaterialSlot
+	uint PackedColorAndFlags; // Bits 0..23: RGB8 vertex/material tint, Bits 24..31: tri flags
+};
+
+// Order-preserving float <-> uint mapping for race-free atomic min/max in WGSL/HLSL
+uint SWRT_FloatToOrderedUint(float Value)
+{
+	uint Bits = asuint(Value);
+	uint Mask = ((Bits & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+	return Bits ^ Mask;
+}
+
+float SWRT_OrderedUintToFloat(uint Ordered)
+{
+	uint Mask = ((Ordered & 0x80000000u) != 0u) ? 0x80000000u : 0xFFFFFFFFu;
+	return asfloat(Ordered ^ Mask);
+}
+
+// 16-bit (8+8) octahedral normal decoding — matches C++ PackOctNormal16
+float3 SWRT_UnpackOctNormal16(uint Packed16)
+{
+	float2 Oct;
+	Oct.x = (float(Packed16 & 0xFFu) * (1.0f / 255.0f)) * 2.0f - 1.0f;
+	Oct.y = (float((Packed16 >> 8u) & 0xFFu) * (1.0f / 255.0f)) * 2.0f - 1.0f;
+
+	float3 N = float3(Oct.x, Oct.y, 1.0f - abs(Oct.x) - abs(Oct.y));
+	if (N.z < 0.0f)
+	{
+		float2 Folded = (1.0f - abs(N.yx)) * float2(N.x >= 0.0f ? 1.0f : -1.0f, N.y >= 0.0f ? 1.0f : -1.0f);
+		N.xy = Folded;
+	}
+	float LenSq = dot(N, N);
+	return (LenSq > 1e-10f) ? (N * rsqrt(LenSq)) : float3(0.0f, 0.0f, 1.0f);
+}
+
+float3 SWRT_UnpackRGB8(uint PackedRGB8)
+{
+	return float3(
+		float((PackedRGB8 >> 0u) & 0xFFu),
+		float((PackedRGB8 >> 8u) & 0xFFu),
+		float((PackedRGB8 >> 16u) & 0xFFu)
+	) * (1.0f / 255.0f);
+}
+
+float3 SWRT_UnpackInstanceFallbackAlbedo(uint MaterialFlags)
+{
+	// Bits 8..31 store sRGB-like 8-bit albedo; convert roughly to linear
+	float3 Color = SWRT_UnpackRGB8(MaterialFlags >> 8u);
+	return Color * Color;
+}
+
+// Safe reciprocal avoiding division by 0.0f (no Inf/NaN generation on WebGPU)
+float3 SWRT_SafeInvRayDir(float3 Dir)
+{
+	const float Eps = 1e-8f;
+	float3 SafeDir;
+	SafeDir.x = (abs(Dir.x) > Eps) ? Dir.x : ((Dir.x >= 0.0f) ? Eps : -Eps);
+	SafeDir.y = (abs(Dir.y) > Eps) ? Dir.y : ((Dir.y >= 0.0f) ? Eps : -Eps);
+	SafeDir.z = (abs(Dir.z) > Eps) ? Dir.z : ((Dir.z >= 0.0f) ? Eps : -Eps);
+	return 1.0f / SafeDir;
+}
+
+// Ray-AABB slab intersection returning entry distance TNear
+bool SWRT_IntersectAABB(
+	float3 RayOrigin,
+	float3 InvRayDir,
+	float3 BoundsMin,
+	float3 BoundsMax,
+	float TMin,
+	float TMax,
+	out float OutTNear)
+{
+	float3 T0 = (BoundsMin - RayOrigin) * InvRayDir;
+	float3 T1 = (BoundsMax - RayOrigin) * InvRayDir;
+	float3 TSmall = min(T0, T1);
+	float3 TBig = max(T0, T1);
+	float TN = max(TMin, max(TSmall.x, max(TSmall.y, TSmall.z)));
+	float TF = min(TMax, min(TBig.x, min(TBig.y, TBig.z)));
+	OutTNear = TN;
+	return TN <= TF;
+}
+
+// Moller-Trumbore ray-triangle intersection (WebGPU-safe: no 0/0, no isinf/isnan)
+bool SWRT_IntersectTriangle(
+	float3 LocalOrigin,
+	float3 LocalDir,
+	float3 P0,
+	float3 E1,
+	float3 E2,
+	float TMin,
+	float TMax,
+	bool bTwoSided,
+	out float OutT,
+	out float2 OutBary,
+	out bool bOutFrontFace)
+{
+	OutT = TMax;
+	OutBary = float2(0.0f, 0.0f);
+	bOutFrontFace = true;
+
+	float3 PVec = cross(LocalDir, E2);
+	float Det = dot(E1, PVec);
+
+	if (bTwoSided)
+	{
+		if (abs(Det) < 1e-9f)
+		{
+			return false;
+		}
+	}
+	else
+	{
+		if (Det < 1e-9f)
+		{
+			return false;
+		}
+	}
+
+	float InvDet = 1.0f / Det;
+	float3 TVec = LocalOrigin - P0;
+	float U = dot(TVec, PVec) * InvDet;
+	if (U < 0.0f || U > 1.0f)
+	{
+		return false;
+	}
+
+	float3 QVec = cross(TVec, E1);
+	float V = dot(LocalDir, QVec) * InvDet;
+	if (V < 0.0f || (U + V) > 1.0f)
+	{
+		return false;
+	}
+
+	float T = dot(E2, QVec) * InvDet;
+	if (T < TMin || T > TMax)
+	{
+		return false;
+	}
+
+	OutT = T;
+	OutBary = float2(U, V);
+	bOutFrontFace = (Det > 0.0f);
+	return true;
+}
+
+FSWRTBLASNode SWRT_LoadBLASNode(ByteAddressBuffer BLASNodes, uint NodeIndex)
+{
+	uint ByteOffset = NodeIndex * SWRT_BLAS_NODE_STRIDE_BYTES;
+	uint4 W0 = BLASNodes.Load4(ByteOffset);
+	uint4 W1 = BLASNodes.Load4(ByteOffset + 16u);
+
+	FSWRTBLASNode Node;
+	Node.BoundsMin = asfloat(W0.xyz);
+	Node.LeftOrFirstTri = W0.w;
+	Node.BoundsMax = asfloat(W1.xyz);
+	Node.TriCountOrRight = W1.w;
+	return Node;
+}
+
+FSWRTTriangle SWRT_LoadBLASTriangle(ByteAddressBuffer BLASTriangles, uint TriIndex)
+{
+	uint ByteOffset = TriIndex * SWRT_BLAS_TRI_STRIDE_BYTES;
+	uint4 W0 = BLASTriangles.Load4(ByteOffset);
+	uint4 W1 = BLASTriangles.Load4(ByteOffset + 16u);
+	uint4 W2 = BLASTriangles.Load4(ByteOffset + 32u);
+
+	FSWRTTriangle Tri;
+	Tri.P0 = asfloat(W0.xyz);
+	Tri.PackedNormal01 = W0.w;
+	Tri.E1 = asfloat(W1.xyz);
+	Tri.PackedNormal2Mat = W1.w;
+	Tri.E2 = asfloat(W2.xyz);
+	Tri.PackedColorAndFlags = W2.w;
+	return Tri;
+}

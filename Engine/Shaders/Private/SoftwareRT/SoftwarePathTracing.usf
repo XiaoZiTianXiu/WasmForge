@@ -1,0 +1,793 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+/*=============================================================================
+	SoftwarePathTracing.usf: Progressive Compute Software Path Tracer (Layer 2).
+	- Threadgroup: 8x8 (0 workgroup barriers -> 100% Tint WGSL uniform-safe)
+	- Storage buffers: 5 (no Lumen) or 8 (with Lumen Surface Cache) <= 12 <= 16
+	- Storage textures: 2 (RWAccumulationTexture + RWSceneColor, both write-only!) <= 2 <= 8
+	- Hybrid primary hit (SceneDepth/GBuffer) OR full BVH primary ray
+	- Multi-bounce (1..4) GGX/Lambert BSDF importance sampling via TraceSoftwareBVHClosestHit()
+	- Direct lighting NEE via TraceSoftwareBVHShadowRay() against Directional/Point/Spot/Rect/Sky
+	- Progressive RGBA32F accumulation (ping-pong SRV->UAV for universal WebGPU compatibility)
+=============================================================================*/
+
+#include "../Common.ush"
+#include "../DeferredShadingCommon.ush"
+#include "../PositionReconstructionCommon.ush"
+#include "../BRDF.ush"
+#include "../ReflectionEnvironmentShared.ush"
+#include "SoftwareRTTraversal.ush"
+
+#if USE_LUMEN_SURFACE_CACHE
+	#include "../Lumen/LumenCardCommon.ush"
+#endif
+
+#define SWRT_LIGHT_TYPE_DIRECTIONAL 0u
+#define SWRT_LIGHT_TYPE_POINT       1u
+#define SWRT_LIGHT_TYPE_SPOT        2u
+#define SWRT_LIGHT_TYPE_RECT        3u
+
+// 80 bytes/light — matches C++ SoftwarePathTracingInternal::FSWRTPathTracingLight exactly
+struct FSWRTPathTracingLight
+{
+	float4 TranslatedPositionAndInvRadius; // xyz = TranslatedWorldPos, w = InvRadius
+	float4 DirectionAndSpotAngleX;         // xyz = -LightForward (surface->light for dir), w = SpotAngles.x (CosOuter) or RectHalfWidth
+	float4 ColorAndSourceRadius;           // xyz = Linear radiometric color, w = SourceRadius / SinHalfAngle / RectHalfHeight
+	float4 TangentAndSpotAngleY;           // xyz = Rect Tangent, w = SpotAngles.y (InvCosDiff) or FalloffExponent
+	uint4 TypeAndFlags;                    // x = LightType, y = bCastShadows, z = bInverseSquared, w = 0
+};
+
+// Storage buffers (1 extra -> 5 total, or 8 total with USE_LUMEN_SURFACE_CACHE)
+StructuredBuffer<FSWRTPathTracingLight> PathTracingLights;
+
+// Sampled history texture (ping-pong SRV so RGBA32F works even without texture-formats-tier2 read-write)
+Texture2D<float4> PrevAccumulationTexture;
+
+// Storage textures (exactly 2 write-only UAVs <= 2 <= 8)
+RWTexture2D<float4> RWAccumulationTexture;
+RWTexture2D<float4> RWSceneColor;
+
+uint2 ViewRectMin;
+uint2 ViewRectSize;
+uint NumPathTracingLights;
+uint SampleIndex;
+uint SamplesPerPixel;
+uint MaxBounces;
+uint PrimaryRayMode;
+uint bResetHistory;
+uint bOutputOnlyConverged;
+float MaxPathIntensity;
+float SkyLightIntensityScale;
+
+// ============================================================================
+// PCG-32 RNG (zero shared state, WebGPU-safe)
+// ============================================================================
+uint PCGHash(uint Value)
+{
+	uint State = Value * 747796405u + 2891336453u;
+	uint Word = ((State >> ((State >> 28u) + 4u)) ^ State) * 277803737u;
+	return (Word >> 22u) ^ Word;
+}
+
+uint InitRandomSeed(uint2 PixelCoord, uint FrameSample)
+{
+	uint Seed = PixelCoord.x * 1973u + PixelCoord.y * 9277u + FrameSample * 26699u + 911733u;
+	return PCGHash(Seed);
+}
+
+float NextRandFloat(inout uint Seed)
+{
+	Seed = PCGHash(Seed);
+	// Multiply by 2^-24 on top 24 bits -> strictly in [0, 1)
+	return float(Seed >> 8u) * (1.0f / 16777216.0f);
+}
+
+float2 NextRandFloat2(inout uint Seed)
+{
+	return float2(NextRandFloat(Seed), NextRandFloat(Seed));
+}
+
+// ============================================================================
+// Safe finite / firefly clamping without isinf() / isnan() builtins (WebGPU-safe)
+// ============================================================================
+float3 SanitizeAndClampRadiance(float3 Color, float MaxIntensity)
+{
+	float Lum = dot(Color, float3(0.2126f, 0.7152f, 0.0722f));
+	// Comparisons with NaN evaluate to false; this catches NaN, +/-Inf, and negatives cleanly.
+	if (!(Lum >= 0.0f && Lum <= 1e12f))
+	{
+		return float3(0.0f, 0.0f, 0.0f);
+	}
+	float3 SafeColor = max(Color, float3(0.0f, 0.0f, 0.0f));
+	if (Lum > MaxIntensity)
+	{
+		SafeColor *= (MaxIntensity / Lum);
+	}
+	return SafeColor;
+}
+
+// ============================================================================
+// Orthonormal Basis & Sampling Helpers
+// ============================================================================
+void BuildOrthonormalBasis(float3 N, out float3 TangentX, out float3 TangentY)
+{
+	float SignZ = (N.z >= 0.0f) ? 1.0f : -1.0f;
+	float A = -1.0f / (SignZ + N.z);
+	float B = N.x * N.y * A;
+	TangentX = float3(1.0f + SignZ * N.x * N.x * A, SignZ * B, -SignZ * N.x);
+	TangentY = float3(B, SignZ + N.y * N.y * A, -N.y);
+}
+
+float3 SampleCosineHemisphere(float3 N, float2 Xi)
+{
+	float Phi = 2.0f * PI * Xi.x;
+	float CosTheta = sqrt(saturate(1.0f - Xi.y));
+	float SinTheta = sqrt(saturate(Xi.y));
+
+	float3 TangentX, TangentY;
+	BuildOrthonormalBasis(N, TangentX, TangentY);
+	return normalize(TangentX * (cos(Phi) * SinTheta) + TangentY * (sin(Phi) * SinTheta) + N * CosTheta);
+}
+
+float3 SampleGGXHalfVector(float3 N, float Roughness, float2 Xi)
+{
+	float Alpha = max(Roughness * Roughness, 0.002f);
+	float Alpha2 = Alpha * Alpha;
+	float Phi = 2.0f * PI * Xi.x;
+	float CosTheta = sqrt(saturate((1.0f - Xi.y) / max(1.0f + (Alpha2 - 1.0f) * Xi.y, 1e-6f)));
+	float SinTheta = sqrt(saturate(1.0f - CosTheta * CosTheta));
+
+	float3 TangentX, TangentY;
+	BuildOrthonormalBasis(N, TangentX, TangentY);
+	return normalize(TangentX * (cos(Phi) * SinTheta) + TangentY * (sin(Phi) * SinTheta) + N * CosTheta);
+}
+
+float3 SampleConeDirection(float3 Axis, float SinHalfAngle, float2 Xi)
+{
+	if (SinHalfAngle <= 1e-5f)
+	{
+		return Axis;
+	}
+	float CosMax = sqrt(saturate(1.0f - SinHalfAngle * SinHalfAngle));
+	float CosTheta = lerp(CosMax, 1.0f, Xi.x);
+	float SinTheta = sqrt(saturate(1.0f - CosTheta * CosTheta));
+	float Phi = 2.0f * PI * Xi.y;
+
+	float3 TangentX, TangentY;
+	BuildOrthonormalBasis(Axis, TangentX, TangentY);
+	return normalize(TangentX * (cos(Phi) * SinTheta) + TangentY * (sin(Phi) * SinTheta) + Axis * CosTheta);
+}
+
+// ============================================================================
+// Physically-Based BSDF Evaluation (Lambert Diffuse + Cook-Torrance GGX)
+// ============================================================================
+float3 EvalFresnelSchlick(float3 F0, float VoH)
+{
+	float F = pow(saturate(1.0f - VoH), 5.0f);
+	return F0 + (1.0f - F0) * F;
+}
+
+float EvalSmithG1(float NoX, float Alpha2)
+{
+	float NoX2 = NoX * NoX;
+	return (2.0f * NoX) / max(NoX + sqrt(Alpha2 + (1.0f - Alpha2) * NoX2), 1e-5f);
+}
+
+float3 EvaluateBSDF(float3 N, float3 V, float3 L, float3 DiffuseColor, float3 SpecularColor, float Roughness)
+{
+	float NoL = dot(N, L);
+	float NoV = dot(N, V);
+	if (NoL <= 1e-5f || NoV <= 1e-5f)
+	{
+		return float3(0.0f, 0.0f, 0.0f);
+	}
+
+	float3 H = normalize(V + L);
+	float NoH = saturate(dot(N, H));
+	float VoH = saturate(dot(V, H));
+
+	float Alpha = max(Roughness * Roughness, 0.002f);
+	float Alpha2 = Alpha * Alpha;
+
+	// GGX NDF
+	float Denom = NoH * NoH * (Alpha2 - 1.0f) + 1.0f;
+	float D = Alpha2 / max(PI * Denom * Denom, 1e-6f);
+
+	// Smith correlated visibility G / (4 * NoV * NoL)
+	float Vis = Vis_SmithJointApprox(Alpha2, NoV, NoL);
+	float3 F = EvalFresnelSchlick(SpecularColor, VoH);
+
+	float3 Specular = (D * Vis) * F;
+	float3 Diffuse = (1.0f - F) * DiffuseColor * (1.0f / PI);
+	return Diffuse + Specular;
+}
+
+// ============================================================================
+// Sky Environment Radiance (SkyLight Cubemap + Fallback Gradient)
+// ============================================================================
+float3 EvaluateSkyEnvironment(float3 WorldDir)
+{
+	float3 SkyRadiance = float3(0.0f, 0.0f, 0.0f);
+
+	if (ReflectionStruct.SkyLightParameters.y > 0.0f)
+	{
+		float SkyAverageBrightness = 1.0f;
+		SkyRadiance = GetSkyLightReflection(WorldDir, 0.0f, SkyAverageBrightness) * SkyLightIntensityScale;
+	}
+	else if (any(View.SkyLightColor.rgb > 0.0f))
+	{
+		float UpFactor = saturate(WorldDir.z * 0.5f + 0.5f);
+		SkyRadiance = View.SkyLightColor.rgb * lerp(0.35f, 1.15f, UpFactor) * SkyLightIntensityScale;
+	}
+	else
+	{
+		// Clean physical sky fallback when no SkyLight actor is in the scene
+		float UpFactor = saturate(WorldDir.z);
+		float3 HorizonColor = float3(0.45f, 0.58f, 0.78f);
+		float3 ZenithColor = float3(0.14f, 0.30f, 0.62f);
+		float3 GroundColor = float3(0.10f, 0.09f, 0.08f);
+		SkyRadiance = (WorldDir.z >= 0.0f) ? lerp(HorizonColor, ZenithColor, pow(UpFactor, 0.6f)) : GroundColor;
+	}
+
+	return SanitizeAndClampRadiance(SkyRadiance, MaxPathIntensity);
+}
+
+// ============================================================================
+// Optional Lumen Surface Cache Hit Lookup (albedo + emissive without SBT!)
+// ============================================================================
+#if USE_LUMEN_SURFACE_CACHE
+bool SampleLumenSurfaceCacheForHit(
+	uint MeshCardsIndex,
+	float3 TranslatedWorldPosition,
+	float3 WorldNormal,
+	out float3 OutAlbedo,
+	out float3 OutEmissive)
+{
+	OutAlbedo = float3(0.5f, 0.5f, 0.5f);
+	OutEmissive = float3(0.0f, 0.0f, 0.0f);
+
+	if (MeshCardsIndex >= LumenCardScene.NumMeshCards)
+	{
+		return false;
+	}
+
+	FLumenMeshCardsData MeshCardsData = GetLumenMeshCardsData(MeshCardsIndex);
+	float3 WorldSpacePosition = TranslatedWorldPosition - DFHackToFloat(PrimaryView.PreViewTranslation);
+
+	float3 MeshCardsSpacePos = mul(WorldSpacePosition - MeshCardsData.WorldOrigin, MeshCardsData.WorldToLocalRotation);
+	float3 MeshCardsSpaceNormal = mul(WorldNormal, MeshCardsData.WorldToLocalRotation);
+
+	float3 AxisWeights = MeshCardsSpaceNormal * MeshCardsSpaceNormal;
+	uint CardMask = 0u;
+	if (AxisWeights.x > 0.01f)
+	{
+		CardMask |= MeshCardsData.CardLookup[MeshCardsSpaceNormal.x < 0.0f ? 0u : 1u];
+	}
+	if (AxisWeights.y > 0.01f)
+	{
+		CardMask |= MeshCardsData.CardLookup[MeshCardsSpaceNormal.y < 0.0f ? 2u : 3u];
+	}
+	if (AxisWeights.z > 0.01f)
+	{
+		CardMask |= MeshCardsData.CardLookup[MeshCardsSpaceNormal.z < 0.0f ? 4u : 5u];
+	}
+
+	float3 AlbedoSum = float3(0.0f, 0.0f, 0.0f);
+	float3 EmissiveSum = float3(0.0f, 0.0f, 0.0f);
+	float WeightSum = 0.0f;
+	const float SurfaceCacheBias = 15.0f;
+
+	uint CardIter = 0u;
+	while (CardMask != 0u && CardIter < 6u)
+	{
+		++CardIter;
+		uint BitIndex = firstbitlow(CardMask);
+		CardMask ^= (1u << BitIndex);
+
+		uint CardIndex = MeshCardsData.CardOffset + BitIndex;
+		if (CardIndex >= LumenCardScene.NumCards)
+		{
+			continue;
+		}
+
+		FLumenCardData Card = GetLumenCardData(CardIndex);
+		if (!Card.bVisible)
+		{
+			continue;
+		}
+
+		float3 CardSpacePos = RotateMeshCardsToCard(MeshCardsSpacePos - Card.MeshCardsOrigin, Card);
+		if (any(abs(CardSpacePos) > Card.LocalExtent + 0.5f * SurfaceCacheBias))
+		{
+			continue;
+		}
+
+		CardSpacePos.xy = clamp(CardSpacePos.xy, -Card.LocalExtent.xy, Card.LocalExtent.xy);
+		float2 CardUV = min(SamplePositonToCardUV(Card, CardSpacePos.xy), 0.999999f);
+
+		uint2 SizeInPages = Card.SizeInPages;
+		uint2 PageCoord = uint2(CardUV * float2(SizeInPages));
+		uint LinearPageCoord = PageCoord.x + PageCoord.y * SizeInPages.x;
+		uint PageTableIndex = Card.PageTableOffset + LinearPageCoord;
+
+		uint2 PageTableValue = LumenCardScene.PageTableBuffer.Load2(8u * PageTableIndex);
+		uint2 ResLevelXY;
+		ResLevelXY.x = (PageTableValue.x >> 24u) & 0xFu;
+		ResLevelXY.y = (PageTableValue.x >> 28u) & 0xFu;
+		if (ResLevelXY.x == 0u || ResLevelXY.y == 0u)
+		{
+			continue;
+		}
+
+		uint2 AtlasBias;
+		AtlasBias.x = ((PageTableValue.x >> 0u) & 0xFFFu) * 8u;
+		AtlasBias.y = ((PageTableValue.x >> 12u) & 0xFFFu) * 8u;
+
+		uint2 MappedPages = uint2(
+			(ResLevelXY.x > 7u) ? (1u << (ResLevelXY.x - 7u)) : 1u,
+			(ResLevelXY.y > 7u) ? (1u << (ResLevelXY.y - 7u)) : 1u);
+		uint2 AtlasScale = uint2(
+			(ResLevelXY.x > 7u) ? 128u : (1u << ResLevelXY.x),
+			(ResLevelXY.y > 7u) ? 128u : (1u << ResLevelXY.y));
+		float2 PageUV = frac(CardUV * float2(MappedPages));
+		float2 CoordInPage = clamp(PageUV * float2(AtlasScale), 0.5f, float2(AtlasScale) - 0.5f);
+		float2 AtlasUV = (CoordInPage + float2(AtlasBias)) * LumenCardScene.InvPhysicalAtlasSize;
+
+		// Use PointClampedSampler for WebGPU compatibility with R16Unorm DepthAtlas
+		float SampleDepth = Texture2DSampleLevel(LumenCardScene.DepthAtlas, GlobalPointClampedSampler, AtlasUV, 0).x;
+		if (SampleDepth >= 1.0f)
+		{
+			continue;
+		}
+
+		float NormalWeight = 1.0f;
+		if (Card.AxisAlignedDirection < 2u)
+		{
+			NormalWeight = AxisWeights.x;
+		}
+		else if (Card.AxisAlignedDirection < 4u)
+		{
+			NormalWeight = AxisWeights.y;
+		}
+		else
+		{
+			NormalWeight = AxisWeights.z;
+		}
+
+		if (NormalWeight > 0.0f)
+		{
+			float3 EncAlbedo = Texture2DSampleLevel(LumenCardScene.AlbedoAtlas, GlobalPointClampedSampler, AtlasUV, 0).xyz;
+			float3 Emissive = Texture2DSampleLevel(LumenCardScene.EmissiveAtlas, GlobalPointClampedSampler, AtlasUV, 0).xyz;
+			AlbedoSum += (EncAlbedo * EncAlbedo) * NormalWeight;
+			EmissiveSum += Emissive * NormalWeight;
+			WeightSum += NormalWeight;
+		}
+	}
+
+	if (WeightSum > 1e-4f)
+	{
+		OutAlbedo = saturate(AlbedoSum / WeightSum);
+		OutEmissive = max(EmissiveSum / WeightSum, float3(0.0f, 0.0f, 0.0f));
+		return true;
+	}
+
+	return false;
+}
+#endif // USE_LUMEN_SURFACE_CACHE
+
+// ============================================================================
+// Direct Light NEE Evaluation with Soft Area Shadow Sampling
+// ============================================================================
+float3 EvaluateDirectLightNEE(
+	FSWRTPathTracingLight Light,
+	float3 ShadingPos,
+	float3 ShadingNormal,
+	float3 GeoNormal,
+	float3 ViewDir,
+	float3 DiffuseColor,
+	float3 SpecularColor,
+	float Roughness,
+	inout uint Seed)
+{
+	uint LightType = Light.TypeAndFlags.x;
+	bool bCastShadows = (Light.TypeAndFlags.y != 0u);
+	bool bInverseSquared = (Light.TypeAndFlags.z != 0u);
+
+	float3 LightDir = float3(0.0f, 0.0f, 1.0f);
+	float ShadowDist = 1e6f;
+	float Attenuation = 1.0f;
+
+	float2 Xi = NextRandFloat2(Seed);
+
+	if (LightType == SWRT_LIGHT_TYPE_DIRECTIONAL)
+	{
+		float3 Axis = normalize(Light.DirectionAndSpotAngleX.xyz);
+		float SinHalfAngle = clamp(Light.ColorAndSourceRadius.w, 0.0f, 0.15f);
+		LightDir = SampleConeDirection(Axis, SinHalfAngle, Xi);
+		ShadowDist = 1e6f;
+		Attenuation = 1.0f;
+	}
+	else
+	{
+		float3 LightCenter = Light.TranslatedPositionAndInvRadius.xyz;
+		float3 SamplePos = LightCenter;
+
+		if (LightType == SWRT_LIGHT_TYPE_RECT)
+		{
+			float HalfW = Light.DirectionAndSpotAngleX.w;
+			float HalfH = Light.ColorAndSourceRadius.w;
+			float3 AxisZ = normalize(Light.DirectionAndSpotAngleX.xyz);
+			float3 AxisX = normalize(Light.TangentAndSpotAngleY.xyz);
+			float3 AxisY = normalize(cross(AxisZ, AxisX));
+			SamplePos = LightCenter + AxisX * ((Xi.x * 2.0f - 1.0f) * HalfW) + AxisY * ((Xi.y * 2.0f - 1.0f) * HalfH);
+		}
+		else if (Light.ColorAndSourceRadius.w > 1e-3f)
+		{
+			// Spherical area light jitter for point/spot lights
+			float3 ToCenter = LightCenter - ShadingPos;
+			float DistToCenter = max(length(ToCenter), 1e-3f);
+			float SinHalf = saturate(Light.ColorAndSourceRadius.w / DistToCenter);
+			float3 JitterDir = SampleConeDirection(ToCenter / DistToCenter, SinHalf, Xi);
+			SamplePos = ShadingPos + JitterDir * max(DistToCenter - Light.ColorAndSourceRadius.w, 1e-2f);
+		}
+
+		float3 ToLight = SamplePos - ShadingPos;
+		float DistSq = dot(ToLight, ToLight);
+		if (DistSq <= 1e-4f)
+		{
+			return float3(0.0f, 0.0f, 0.0f);
+		}
+
+		float Dist = sqrt(DistSq);
+		LightDir = ToLight / Dist;
+		ShadowDist = max(Dist - 1.0f, 0.0f);
+
+		float InvRadius = Light.TranslatedPositionAndInvRadius.w;
+		if (InvRadius > 0.0f)
+		{
+			float DistRatio = Dist * InvRadius;
+			if (DistRatio >= 1.0f)
+			{
+				return float3(0.0f, 0.0f, 0.0f);
+			}
+			float RadialMask = saturate(1.0f - Pow4(DistRatio));
+			RadialMask *= RadialMask;
+
+			if (bInverseSquared)
+			{
+				Attenuation = RadialMask / max(DistSq, 1.0f);
+			}
+			else
+			{
+				float FalloffExp = max(Light.TangentAndSpotAngleY.w, 1.0f);
+				Attenuation = pow(saturate(1.0f - DistRatio * DistRatio), FalloffExp);
+			}
+		}
+		else
+		{
+			Attenuation = 1.0f / max(DistSq, 1.0f);
+		}
+
+		if (LightType == SWRT_LIGHT_TYPE_SPOT)
+		{
+			float CosAngle = dot(LightDir, normalize(Light.DirectionAndSpotAngleX.xyz));
+			float CosOuter = Light.DirectionAndSpotAngleX.w;
+			float InvCosDiff = Light.TangentAndSpotAngleY.w;
+			float SpotMask = saturate((CosAngle - CosOuter) * InvCosDiff);
+			Attenuation *= SpotMask * SpotMask;
+		}
+		else if (LightType == SWRT_LIGHT_TYPE_RECT)
+		{
+			// Rect light emits only into the +LightForward hemisphere (opposite Direction)
+			float RectCos = dot(LightDir, normalize(Light.DirectionAndSpotAngleX.xyz));
+			if (RectCos <= 0.0f)
+			{
+				return float3(0.0f, 0.0f, 0.0f);
+			}
+			Attenuation *= RectCos;
+		}
+	}
+
+	float NoL = dot(ShadingNormal, LightDir);
+	if (NoL <= 1e-5f || Attenuation <= 1e-7f)
+	{
+		return float3(0.0f, 0.0f, 0.0f);
+	}
+
+	if (bCastShadows && ShadowDist > 0.25f)
+	{
+		float3 RayOrigin = ShadingPos + GeoNormal * 0.5f;
+		if (TraceSoftwareBVHShadowRay(RayOrigin, LightDir, 0.25f, ShadowDist))
+		{
+			return float3(0.0f, 0.0f, 0.0f);
+		}
+	}
+
+	float3 BSDF = EvaluateBSDF(ShadingNormal, ViewDir, LightDir, DiffuseColor, SpecularColor, Roughness);
+	return Light.ColorAndSourceRadius.xyz * (Attenuation * NoL) * BSDF;
+}
+
+float3 EvaluateAllDirectLightsNEE(
+	float3 ShadingPos,
+	float3 ShadingNormal,
+	float3 GeoNormal,
+	float3 ViewDir,
+	float3 DiffuseColor,
+	float3 SpecularColor,
+	float Roughness,
+	inout uint Seed)
+{
+	if (NumPathTracingLights == 0u)
+	{
+		return float3(0.0f, 0.0f, 0.0f);
+	}
+
+	float3 DirectSum = float3(0.0f, 0.0f, 0.0f);
+
+	// Evaluate all lights directly when <= 4; otherwise stochastically pick 2 lights with unbiased PDF scaling
+	if (NumPathTracingLights <= 4u)
+	{
+		for (uint LightIdx = 0u; LightIdx < NumPathTracingLights; ++LightIdx)
+		{
+			DirectSum += EvaluateDirectLightNEE(
+				PathTracingLights[LightIdx],
+				ShadingPos, ShadingNormal, GeoNormal, ViewDir,
+				DiffuseColor, SpecularColor, Roughness, Seed);
+		}
+	}
+	else
+	{
+		// Always evaluate light 0 (primary directional sun if present), plus 1 random remaining light
+		DirectSum += EvaluateDirectLightNEE(
+			PathTracingLights[0u],
+			ShadingPos, ShadingNormal, GeoNormal, ViewDir,
+			DiffuseColor, SpecularColor, Roughness, Seed);
+
+		uint RemainingCount = NumPathTracingLights - 1u;
+		uint PickedIdx = 1u + min(uint(NextRandFloat(Seed) * float(RemainingCount)), RemainingCount - 1u);
+		DirectSum += float(RemainingCount) * EvaluateDirectLightNEE(
+			PathTracingLights[PickedIdx],
+			ShadingPos, ShadingNormal, GeoNormal, ViewDir,
+			DiffuseColor, SpecularColor, Roughness, Seed);
+	}
+
+	return DirectSum;
+}
+
+// ============================================================================
+// Single Path Sample Evaluation (Primary Hit + 1..4 Multi-Bounce Integration)
+// ============================================================================
+float3 TraceSinglePath(uint2 PixelCoord, inout uint Seed)
+{
+	float2 SubPixelJitter = (PrimaryRayMode != 0u) ? NextRandFloat2(Seed) : float2(0.5f, 0.5f);
+	float2 SvPosition = float2(PixelCoord) + SubPixelJitter;
+	float2 ScreenUV = SvPosition * View.BufferSizeAndInvSize.zw;
+
+	float4 FarClip = mul(float4(SvPosition, 0.0f, 1.0f), View.SVPositionToTranslatedWorld);
+	float3 FarPos = FarClip.xyz / max(abs(FarClip.w), 1e-6f);
+	float3 CameraOrigin = View.TranslatedWorldCameraOrigin;
+	float3 PrimaryRayDir = normalize(FarPos - CameraOrigin);
+
+	float3 ShadingPos = CameraOrigin;
+	float3 ShadingNormal = -PrimaryRayDir;
+	float3 GeoNormal = -PrimaryRayDir;
+	float3 DiffuseColor = float3(0.5f, 0.5f, 0.5f);
+	float3 SpecularColor = float3(0.04f, 0.04f, 0.04f);
+	float Roughness = 0.5f;
+	float3 Emissive = float3(0.0f, 0.0f, 0.0f);
+	bool bHasPrimaryHit = false;
+
+#if !SUBSTRATE_ENABLED || SUBSTRATE_GBUFFER_FORMAT == 0
+	if (PrimaryRayMode == 0u)
+	{
+		FGBufferData GBuffer = GetGBufferData(ScreenUV);
+		if (GBuffer.ShadingModelID != SHADINGMODELID_UNLIT && GBuffer.Depth > 0.0f && GBuffer.Depth < 1e7f)
+		{
+			ShadingPos = ReconstructTranslatedWorldPositionFromDepth(ScreenUV, GBuffer.Depth);
+			ShadingNormal = normalize(GBuffer.WorldNormal);
+			if (dot(ShadingNormal, PrimaryRayDir) > 0.0f)
+			{
+				ShadingNormal = -ShadingNormal;
+			}
+			GeoNormal = ShadingNormal;
+			DiffuseColor = GBuffer.DiffuseColor;
+			SpecularColor = GBuffer.SpecularColor;
+			Roughness = clamp(GBuffer.Roughness, 0.04f, 1.0f);
+			bHasPrimaryHit = true;
+		}
+	}
+#endif
+
+#if SUBSTRATE_ENABLED && SUBSTRATE_GBUFFER_FORMAT != 0
+	const bool bForceBVHPrimaryRay = true;
+#else
+	const bool bForceBVHPrimaryRay = (PrimaryRayMode != 0u);
+#endif
+
+	if (!bHasPrimaryHit && bForceBVHPrimaryRay)
+	{
+		FSWRTHitResult PrimaryHit = TraceSoftwareBVHClosestHit(CameraOrigin, PrimaryRayDir, 0.1f, 1e7f);
+		if (PrimaryHit.bHit)
+		{
+			ShadingPos = CameraOrigin + PrimaryRayDir * PrimaryHit.HitT;
+			ShadingNormal = PrimaryHit.WorldNormal;
+			GeoNormal = PrimaryHit.GeometryNormal;
+
+			float3 HitAlbedo = PrimaryHit.FallbackAlbedo;
+			#if USE_LUMEN_SURFACE_CACHE
+			{
+				float3 CardAlbedo;
+				float3 CardEmissive;
+				if (SampleLumenSurfaceCacheForHit(PrimaryHit.LumenCardId, ShadingPos, ShadingNormal, CardAlbedo, CardEmissive))
+				{
+					HitAlbedo = CardAlbedo;
+					Emissive = CardEmissive;
+				}
+			}
+			#endif
+
+			DiffuseColor = HitAlbedo;
+			SpecularColor = float3(0.04f, 0.04f, 0.04f);
+			Roughness = 0.55f;
+			bHasPrimaryHit = true;
+		}
+	}
+
+	if (!bHasPrimaryHit)
+	{
+		return EvaluateSkyEnvironment(PrimaryRayDir);
+	}
+
+	float3 Radiance = Emissive;
+	float3 Throughput = float3(1.0f, 1.0f, 1.0f);
+	float3 ViewDir = -PrimaryRayDir;
+
+	const uint ClampedBounces = clamp(MaxBounces, 1u, 4u);
+
+	for (uint Bounce = 0u; Bounce < ClampedBounces; ++Bounce)
+	{
+		// 1. Direct lighting Next Event Estimation (NEE)
+		float3 DirectNEE = EvaluateAllDirectLightsNEE(
+			ShadingPos, ShadingNormal, GeoNormal, ViewDir,
+			DiffuseColor, SpecularColor, Roughness, Seed);
+		Radiance += Throughput * SanitizeAndClampRadiance(DirectNEE, MaxPathIntensity);
+
+		// 2. Importance-sample GGX Specular vs Cosine-Weighted Diffuse continuation lobe
+		float DiffLum = dot(DiffuseColor, float3(0.2126f, 0.7152f, 0.0722f));
+		float SpecLum = dot(SpecularColor, float3(0.2126f, 0.7152f, 0.0722f));
+		float TotalLum = max(DiffLum + SpecLum, 1e-4f);
+		float SpecProb = (Roughness < 0.92f) ? clamp(SpecLum / TotalLum, 0.1f, 0.9f) : 0.0f;
+
+		float LobeRand = NextRandFloat(Seed);
+		float2 Xi = NextRandFloat2(Seed);
+
+		float3 NextDir = float3(0.0f, 0.0f, 1.0f);
+		float3 BounceWeight = float3(0.0f, 0.0f, 0.0f);
+
+		if (LobeRand < SpecProb)
+		{
+			float3 H = SampleGGXHalfVector(ShadingNormal, Roughness, Xi);
+			NextDir = reflect(-ViewDir, H);
+
+			float NoL = dot(ShadingNormal, NextDir);
+			float NoV = max(dot(ShadingNormal, ViewDir), 1e-4f);
+			float NoH = max(dot(ShadingNormal, H), 1e-4f);
+			float VoH = max(dot(ViewDir, H), 1e-4f);
+
+			if (NoL <= 1e-4f)
+			{
+				break;
+			}
+
+			float Alpha = max(Roughness * Roughness, 0.002f);
+			float Alpha2 = Alpha * Alpha;
+			float G = EvalSmithG1(NoV, Alpha2) * EvalSmithG1(NoL, Alpha2);
+			float3 F = EvalFresnelSchlick(SpecularColor, VoH);
+
+			// Exact GGX importance-sample weight: F * G * VoH / (NoV * NoH * SpecProb)
+			BounceWeight = F * clamp((G * VoH) / max(NoV * NoH * SpecProb, 1e-4f), 0.0f, 4.0f);
+		}
+		else
+		{
+			NextDir = SampleCosineHemisphere(ShadingNormal, Xi);
+			float NoL = dot(ShadingNormal, NextDir);
+			if (NoL <= 1e-4f)
+			{
+				break;
+			}
+			float3 H = normalize(ViewDir + NextDir);
+			float VoH = saturate(dot(ViewDir, H));
+			float3 F = EvalFresnelSchlick(SpecularColor, VoH);
+			BounceWeight = (1.0f - F) * DiffuseColor / max(1.0f - SpecProb, 1e-4f);
+		}
+
+		Throughput *= BounceWeight;
+
+		// Russian Roulette on deeper bounces
+		if (Bounce >= 1u)
+		{
+			float MaxComp = max(Throughput.x, max(Throughput.y, Throughput.z));
+			float SurviveProb = clamp(MaxComp, 0.05f, 0.95f);
+			if (NextRandFloat(Seed) > SurviveProb)
+			{
+				break;
+			}
+			Throughput /= SurviveProb;
+		}
+
+		// 3. Trace continuation ray against Compute BVH
+		float3 BounceOrigin = ShadingPos + GeoNormal * 0.5f;
+		FSWRTHitResult Hit = TraceSoftwareBVHClosestHit(BounceOrigin, NextDir, 0.25f, 1e6f);
+		if (!Hit.bHit)
+		{
+			Radiance += Throughput * EvaluateSkyEnvironment(NextDir);
+			break;
+		}
+
+		ShadingPos = BounceOrigin + NextDir * Hit.HitT;
+		ShadingNormal = Hit.WorldNormal;
+		GeoNormal = Hit.GeometryNormal;
+		ViewDir = -NextDir;
+
+		float3 HitAlbedo = Hit.FallbackAlbedo;
+		float3 HitEmissive = float3(0.0f, 0.0f, 0.0f);
+		#if USE_LUMEN_SURFACE_CACHE
+		{
+			float3 CardAlbedo;
+			float3 CardEmissive;
+			if (SampleLumenSurfaceCacheForHit(Hit.LumenCardId, ShadingPos, ShadingNormal, CardAlbedo, CardEmissive))
+			{
+				HitAlbedo = CardAlbedo;
+				HitEmissive = CardEmissive;
+			}
+		}
+		#endif
+
+		Radiance += Throughput * SanitizeAndClampRadiance(HitEmissive, MaxPathIntensity);
+
+		// Bounce surface BSDF parameters (principled dielectric approximation from Surface Cache albedo)
+		DiffuseColor = HitAlbedo;
+		SpecularColor = float3(0.04f, 0.04f, 0.04f);
+		Roughness = 0.65f;
+	}
+
+	return SanitizeAndClampRadiance(Radiance, MaxPathIntensity);
+}
+
+// ============================================================================
+// Main Progressive Path Tracing Compute Entry Point ([numthreads(8, 8, 1)])
+// ============================================================================
+[numthreads(8, 8, 1)]
+void SoftwarePathTracingCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (DispatchThreadId.x >= ViewRectSize.x || DispatchThreadId.y >= ViewRectSize.y)
+	{
+		return;
+	}
+
+	uint2 PixelCoord = ViewRectMin + DispatchThreadId.xy;
+	float4 PrevAccum = (bResetHistory != 0u) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : PrevAccumulationTexture[PixelCoord];
+
+	if (bOutputOnlyConverged != 0u)
+	{
+		RWAccumulationTexture[PixelCoord] = PrevAccum;
+		RWSceneColor[PixelCoord] = float4(PrevAccum.rgb * View.PreExposure, 1.0f);
+		return;
+	}
+
+	float3 FrameSum = float3(0.0f, 0.0f, 0.0f);
+	uint SPP = clamp(SamplesPerPixel, 1u, 4u);
+
+	for (uint SppIt = 0u; SppIt < SPP; ++SppIt)
+	{
+		uint Seed = InitRandomSeed(PixelCoord, SampleIndex + SppIt);
+		FrameSum += TraceSinglePath(PixelCoord, Seed);
+	}
+
+	float PrevCount = (bResetHistory != 0u) ? 0.0f : max(PrevAccum.a, 0.0f);
+	float NewCount = PrevCount + float(SPP);
+	float3 NewMean = (PrevAccum.rgb * PrevCount + FrameSum) / max(NewCount, 1.0f);
+
+	RWAccumulationTexture[PixelCoord] = float4(NewMean, NewCount);
+	RWSceneColor[PixelCoord] = float4(NewMean * View.PreExposure, 1.0f);
+}

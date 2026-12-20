@@ -16,6 +16,19 @@
 #include "MegaLightsRayTracing.ush"
 #include "MegaLightsTileClassification.ush"
 #include "../StochasticLighting/StochasticLightingRayTracing.ush"
+#if HAIR_VOXEL_TRACES
+	#include "../HairStrands/HairStrandsRaytracing.ush"
+#endif
+#if SOFTWARE_BVH_TRACES
+	#include "../SoftwareRT/SoftwareRTTraversal.ush"
+#endif
+#ifdef SoftwareRayTraceLightSamplesCS
+	#if PLATFORM_SUPPORTS_DISTANCE_FIELDS
+		#define DISTANCE_FIELD_IN_VIEW_UB 1
+		#include "../DistanceField/GlobalDistanceFieldShared.ush"
+		#include "../DistanceField/GlobalDistanceFieldUtils.ush"
+	#endif
+#endif
 
 Buffer<uint> CompactedTraceTexelAllocator;
 
@@ -402,6 +415,120 @@ void ScreenSpaceRayTraceLightSamplesCS(
 
 			AddLineTWS(DebugContext, RayStart, RayEnd, RayColor, RayColor);
 			AddCrossTWS(DebugContext, RayEnd, 2.0f, bCompleted ? RayColor : ColorRed);
+		}
+		#endif
+	}
+}
+
+#endif
+
+
+#ifdef SoftwareRayTraceLightSamplesCS
+
+uint UseGlobalSDF;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void SoftwareRayTraceLightSamplesCS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint TraceTexelIndex = DispatchThreadId.x;
+
+	if (TraceTexelIndex < CompactedTraceTexelAllocator[0])
+	{
+		uint2 SampleCoord = UnpackTraceTexel(CompactedTraceTexelData[TraceTexelIndex]);
+		uint2 ScreenCoord = SampleCoordToScreenCoord(SampleCoord);
+		uint2 DownsampledScreenCoord = SampleCoordToDownsampledScreenCoord(SampleCoord);
+
+		FDebugContext DebugContext = InitDebugContext(DownsampledScreenCoord, /*bDownsampled*/ true, float2(0.05, 0.8));
+
+		float2 ScreenUV = (ScreenCoord + 0.5f) * View.BufferSizeAndInvSize.zw;
+		float SceneDepth = DownsampledSceneDepth[DownsampledScreenCoord];
+		float3 TranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(ScreenUV, SceneDepth);
+
+		FLightSample LightSample = UnpackLightSample(RWLightSamples[SampleCoord]);
+		FLightSampleRay LightSampleRay = UnpackLightSampleRay(LightSampleRays[SampleCoord]);
+		FLightSampleTrace LightSampleTrace = GetLightSampleTrace(TranslatedWorldPosition, LightSample.LocalLightIndex, LightSampleRay.UV);
+
+		const FForwardLightData ForwardLightData = GetForwardLightData(LightSample.LocalLightIndex, 0);
+
+		const float RayTMin = LightSampleRay.RayDistance;
+		const float RayTMax = max(RayTMin, LightSampleTrace.Distance - UnpackLightRayEndBias(ForwardLightData));
+
+		bool bHit = false;
+		float HitTime = RayTMax;
+
+		#if SOFTWARE_BVH_TRACES
+		{
+			float3 SceneWorldNormal = normalize(DecodeNormal(DownsampledSceneWorldNormal[DownsampledScreenCoord]));
+			float3 BVHRayOrigin = TranslatedWorldPosition + SceneWorldNormal * 0.5f;
+			float BVHTMin = max(RayTMin, 0.5f);
+			if (RayTMax > BVHTMin)
+			{
+				bHit = TraceSoftwareBVHShadowRay(BVHRayOrigin, LightSampleTrace.Direction, BVHTMin, RayTMax);
+				if (bHit)
+				{
+					HitTime = BVHTMin;
+				}
+			}
+		}
+		#endif
+
+		#if PLATFORM_SUPPORTS_DISTANCE_FIELDS
+		if (!bHit && UseGlobalSDF != 0u)
+		{
+			FGlobalSDFTraceInput TraceInput = SetupGlobalSDFTraceInput(TranslatedWorldPosition, LightSampleTrace.Direction, RayTMin, RayTMax, 1.0f, 1.0f);
+			TraceInput.VoxelSizeRelativeBias = 0.5f;
+			TraceInput.VoxelSizeRelativeRayEndBias = 0.5f;
+			TraceInput.DitherScreenCoord = SampleCoord;
+
+			FGlobalSDFTraceResult SDFResult = RayTraceGlobalDistanceField(TraceInput);
+			if (GlobalSDFTraceResultIsHit(SDFResult))
+			{
+				bHit = true;
+				HitTime = SDFResult.HitTime;
+			}
+		}
+		#endif
+
+		#if HAIR_VOXEL_TRACES
+		if (!bHit)
+		{
+			// #ml_todo: replace with spatiotemporal blue noise
+			// #ml_todo: also check if DownsampledScreenCoord should be used instead to benefit from error-diffusion 
+			FRandomSequence RandSequence = RandomSequenceCreate(uint3(SampleCoord, MegaLightsStateFrameIndex), 0, 1);
+			float HairHitTime = TraverseHair(ScreenCoord, RandSequence, TranslatedWorldPosition, LightSampleTrace.Direction, HitTime, VirtualVoxel.Raytracing_ShadowOcclusionThreshold);
+			if (HairHitTime >= 0.0f && HairHitTime < HitTime)
+			{
+				bHit = true;
+				HitTime = HairHitTime;
+			}
+		}
+		#endif
+
+		if (bHit)
+		{
+			LightSample.bVisible = false;
+			RWLightSamples[SampleCoord] = PackLightSample(LightSample);
+		}
+
+		#if DEBUG_MODE
+		if (DebugContext.bIsActive && DebugVisualizeTraces == DEBUG_VISUALIZE_TRACES_RAYS)
+		{
+			const FDeferredLightData LightData = ConvertToDeferredLight(ForwardLightData);
+
+			float3 RayStart = TranslatedWorldPosition + LightSampleTrace.Direction * RayTMin;
+			float3 RayEnd = TranslatedWorldPosition + LightSampleTrace.Direction * (bHit ? HitTime : RayTMax);
+			float4 RayColor = float4(LightData.Color.xyz / Luminance(LightData.Color.xyz), 1.0f);
+
+			if (bHit)
+			{
+				RayColor.xyz = 0.0f;
+			}
+
+			AddLineTWS(DebugContext, RayStart, RayEnd, RayColor, RayColor);
+			AddCrossTWS(DebugContext, RayEnd, 2.0f, RayColor);
 		}
 		#endif
 	}

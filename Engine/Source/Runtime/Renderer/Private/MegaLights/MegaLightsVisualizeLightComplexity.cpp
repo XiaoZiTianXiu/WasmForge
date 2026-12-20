@@ -3,6 +3,7 @@
 
 #include "MegaLights.h"
 #include "MegaLightsInternal.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "MegaLightsVisualizationData.h"
 #include "PixelShaderUtils.h"
 #include "HAL/IConsoleManager.h"
@@ -195,7 +196,7 @@ class FMegaLightsDebugCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return MegaLights::ShouldCompileShaders(Parameters.Platform);
+		return MegaLights::ShouldCompileShaders(Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -266,7 +267,7 @@ class FMegaLightsSortLightsForDisplayCS : public FGlobalShader
 			return false;
 		}
 
-		return MegaLights::ShouldCompileShaders(Parameters.Platform);
+		return MegaLights::ShouldCompileShaders(Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -309,7 +310,7 @@ class FMegaLightsIntersectDisplayedLightsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return MegaLights::ShouldCompileShaders(Parameters.Platform);
+		return MegaLights::ShouldCompileShaders(Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -377,7 +378,7 @@ class FMegaLightsDisplayLightsCS : public FGlobalShader
 			return false;
 		}
 
-		return MegaLights::ShouldCompileShaders(Parameters.Platform);
+		return MegaLights::ShouldCompileShaders(Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -418,7 +419,7 @@ class FMegaLightsEstimateLightSamplingCostCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return MegaLights::ShouldCompileShaders(Parameters.Platform);
+		return MegaLights::ShouldCompileShaders(Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -461,7 +462,7 @@ class FMegaLightsPostProcessVisualizePS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return MegaLights::ShouldCompileShaders(Parameters.Platform);
+		return MegaLights::ShouldCompileShaders(Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -591,6 +592,10 @@ static void ProcessDumpLightDataReadback(TConstArrayView<uint8> FrozenLightData,
 
 void FMegaLightsViewContext::DispatchDebugTileClassificationPasses(ERDGPassFlags ComputePassFlags)
 {
+	if (IsWebGPUShaderPlatform(View.GetShaderPlatform()))
+	{
+		return;
+	}
 	if (DebugTileClassificationMode != 0 && ((DebugTileClassificationMode - 1) / 2) == (uint32)InputType)
 	{
 		FMegaLightsDebugCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FMegaLightsDebugCS::FParameters>();
@@ -617,6 +622,10 @@ void FMegaLightsViewContext::DispatchDebugTileClassificationPasses(ERDGPassFlags
 
 void FMegaLightsViewContext::DispatchVisualizeLightsPasses(ERDGPassFlags ComputePassFlags)
 {
+	if (IsWebGPUShaderPlatform(View.GetShaderPlatform()))
+	{
+		return;
+	}
 	if (VisualizeLightComplexityTarget != EMegaLightsDebugTarget::None && View.ForwardLightingResources.ForwardLightUniformParameters)
 	{
 		const FForwardLightUniformParameters& ForwardLightUniforms = *View.ForwardLightingResources.ForwardLightUniformParameters;
@@ -782,7 +791,7 @@ void FMegaLightsViewContext::DispatchVisualizeLightsPasses(ERDGPassFlags Compute
 		const uint32 MaxNumLightsToDisplay = FMath::Max(CVarMegaLightsVisualizeLightComplexityMaxLightsToDisplay.GetValueOnRenderThread(), 0);
 		FRDGBufferRef SelectedLightIndexBuffer = CreateStructuredBuffer(GraphBuilder, MEGALIGHTS_RESOURCE_NAME("LightComplexity.SelectedLightIndexBuffer"), TArray<uint32>({ 0 }));
 
-		if (bUseFrozenLightData || bAnyLightInView)
+		if ((bUseFrozenLightData || bAnyLightInView) && !IsWebGPUShaderPlatform(View.GetShaderPlatform()))
 		{
 			FMegaLightsIntersectDisplayedLightsCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FMegaLightsIntersectDisplayedLightsCS::FParameters>();
 			PassParameters->MegaLightsParameters = MegaLightsParameters;
@@ -969,6 +978,10 @@ FScreenPassTexture MegaLights::AddVisualizeLightComplexityPostProcessingPass(
 	FScreenPassTexture InputSceneColor,
 	FScreenPassRenderTarget OverrideOutput)
 {
+	if (IsWebGPUShaderPlatform(View.GetShaderPlatform()))
+	{
+		return InputSceneColor;
+	}
 	FScreenPassRenderTarget OutputSceneColor = OverrideOutput;
 	if (!OutputSceneColor.IsValid())
 	{

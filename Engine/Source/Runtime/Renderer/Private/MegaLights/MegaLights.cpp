@@ -3,6 +3,8 @@
 
 #include "MegaLights.h"
 #include "MegaLightsInternal.h"
+#include "DataDrivenShaderPlatformInfo.h"
+#include "PixelFormat.h"
 #include "MegaLights/MegaLightsViewFamilyConfig.h"
 #include "PixelShaderUtils.h"
 #include "BasePassRendering.h"
@@ -495,6 +497,8 @@ namespace MegaLights
 	constexpr int32 VisibleLightHashSize = 4;
 	constexpr int32 HiddenLightHashSize = 2;
 
+	bool IsSoftwareRayTracingSupported(const FSceneViewFamily& ViewFamily);
+
 	bool ShouldCompileShaders(EShaderPlatform ShaderPlatform)
 	{
 		return ShouldCompileMegaLightsShaders(ShaderPlatform);
@@ -513,7 +517,7 @@ namespace MegaLights
 	{
 		return IsRequested(ViewFamily)
 			&& ShouldCompileShaders(ViewFamily.GetShaderPlatform())
-			&& IsHardwareRayTracingSupported(ViewFamily)
+			&& (IsHardwareRayTracingSupported(ViewFamily) || IsSoftwareRayTracingSupported(ViewFamily))
 			&& !LumenPT::IsEnabledForDirectLighting(ViewFamily);
 	}
 
@@ -536,6 +540,11 @@ namespace MegaLights
 		}
 		else
 		{
+			if (IsWebGPUShaderPlatform(GMaxRHIShaderPlatform)
+				&& !UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::TypedUAVLoad))
+			{
+				return PF_FloatRGBA;
+			}
 			return PF_FloatR11G11B10;
 		}
 	}
@@ -637,7 +646,7 @@ namespace MegaLights
 				return EStochasticLightingMode::EnabledVSM;
 			}
 			// Just check first view, assuming the ray tracing flag is the same for all views.  See comment in the ShouldRenderRayTracingEffect function that accepts a ViewFamily.
-			else if (ViewFamily.Views[0]->IsRayTracingAllowedForView())
+			else if (ViewFamily.Views[0]->IsRayTracingAllowedForView() || IsSoftwareRayTracingSupported(ViewFamily))
 			{
 				return EStochasticLightingMode::EnabledRT;
 			}
@@ -842,6 +851,12 @@ namespace MegaLights
 
 	bool UseFastClear(EMegaLightsInput InputType)
 	{
+		// WebGPU's Tint uniformity analyzer forbids early-return from tile bitmask texture loads before workgroup barriers in denoiser/hash passes.
+		if (IsWebGPUShaderPlatform(GMaxRHIShaderPlatform))
+		{
+			return false;
+		}
+
 		// Partial clear is a bit slower when entire screen is filled with valid tiles, so disable it for opaque (GBuffer) pass
 		switch (InputType)
 		{

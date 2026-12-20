@@ -96,6 +96,7 @@
 #include "OIT/OIT.h"
 #include "OIT/AVBOIT.h"
 #include "PathTracing.h"
+#include "SoftwareRT/SoftwarePathTracing.h"
 #include "PhysicsFieldRendering.h"
 #include "PostProcess/DebugAlphaChannel.h"
 #include "PostProcess/PostProcessEyeAdaptation.h"
@@ -4137,6 +4138,7 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 		}
 
 		FPathTracingResources PathTracingResources;
+		bool bRenderedHardwarePathTracing = false;
 
 #if RHI_RAYTRACING
 		if (FamilyPipelineState[&FFamilyPipelineState::bRayTracing])
@@ -4147,6 +4149,7 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 			if (ViewFamily.EngineShowFlags.PathTracing 
 				&& FDataDrivenShaderPlatformInfo::GetSupportsPathTracing(Scene->GetShaderPlatform()))
 			{
+				bRenderedHardwarePathTracing = true;
 				for (const FViewInfo& View : Views)
 				{
 					RenderPathTracing(GraphBuilder, View, SceneTextures.UniformBuffer, SceneTextures.Color.Target, SceneTextures.Depth.Target,PathTracingResources);
@@ -4173,6 +4176,17 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 			}
 		}
 #endif
+
+		if (!bRenderedHardwarePathTracing && ViewFamily.EngineShowFlags.PathTracing)
+		{
+			for (const FViewInfo& View : Views)
+			{
+				if (SoftwarePathTracing::IsEnabled(View))
+				{
+					SoftwarePathTracing::Render(GraphBuilder, *Scene, View, SceneTextures, LumenFrameTemporaries);
+				}
+			}
+		}
 		RendererModule.RenderOverlayExtensions(GraphBuilder, Views, SceneTextures);
 
 		if (ViewFamily.EngineShowFlags.PhysicsField && Scene->PhysicsField)

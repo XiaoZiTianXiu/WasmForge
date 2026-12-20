@@ -1,0 +1,535 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+/*=============================================================================
+	SoftwareRTBuildTLAS.usf: GPU Compute LBVH (Karras 2012) TLAS builder for
+	Layer 0 SoftwareRT. Strictly <= 8 storage buffers, 0 storage textures, and
+	strictly uniform workgroup barriers (Tint WGSL compliant).
+
+	Passes:
+	  1. ComputeMortonCodesCS     (2 storage buffers, 0 barriers)
+	  2. BitonicSortLocalCS       (1 storage buffer,  uniform barriers only)
+	  3. BitonicSortGlobalStepCS  (1 storage buffer,  0 barriers)
+	  4. BitonicSortLocalMergeCS  (1 storage buffer,  uniform barriers only)
+	  5. BuildTLASHierarchyCS     (5 storage buffers, 0 barriers)
+	  6. RefitTLASBoundsCS        (4 storage buffers, 0 barriers, race-free atomic bounds)
+	  7. FinalizeTLASBoundsCS     (2 storage buffers, 0 barriers)
+=============================================================================*/
+
+#include "../Common.ush"
+#include "SoftwareRTCommon.ush"
+
+// ============================================================================
+// Pass 1: Compute 30-bit Morton codes over scene bounds (2 storage buffers)
+// ============================================================================
+#ifdef ComputeMortonCodesCS
+
+StructuredBuffer<float4> InstanceBoundsBuffer; // 2 float4s per instance: [2*i]=Min, [2*i+1]=Max
+RWStructuredBuffer<uint2> RWMortonCodes;       // .x = 30-bit Morton code, .y = InstanceIndex
+
+float3 SceneBoundsMin;
+float3 SceneBoundsInvExtent;
+uint InstanceCount;
+uint PaddedInstanceCount;
+
+uint ExpandBits10(uint V)
+{
+	V = (V * 0x00010001u) & 0xFF0000FFu;
+	V = (V * 0x00000101u) & 0x0F00F00Fu;
+	V = (V * 0x00000011u) & 0xC30C30C3u;
+	V = (V * 0x00000005u) & 0x49249249u;
+	return V;
+}
+
+uint ComputeMorton3D(float3 NormalizedPos)
+{
+	float3 P = clamp(NormalizedPos * 1024.0f, 0.0f, 1023.0f);
+	uint XX = ExpandBits10(uint(P.x));
+	uint YY = ExpandBits10(uint(P.y));
+	uint ZZ = ExpandBits10(uint(P.z));
+	return (XX << 2u) | (YY << 1u) | ZZ;
+}
+
+[numthreads(64, 1, 1)]
+void ComputeMortonCodesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint Index = DispatchThreadId.x;
+	if (Index >= PaddedInstanceCount)
+	{
+		return;
+	}
+
+	if (Index < InstanceCount)
+	{
+		float3 BoundsMin = InstanceBoundsBuffer[Index * 2u + 0u].xyz;
+		float3 BoundsMax = InstanceBoundsBuffer[Index * 2u + 1u].xyz;
+		float3 Centroid = 0.5f * (BoundsMin + BoundsMax);
+		float3 Normalized = saturate((Centroid - SceneBoundsMin) * SceneBoundsInvExtent);
+		uint Code = ComputeMorton3D(Normalized);
+		RWMortonCodes[Index] = uint2(Code, Index);
+	}
+	else
+	{
+		// Sentinel sorts strictly past all valid 30-bit Morton codes
+		RWMortonCodes[Index] = uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+	}
+}
+
+#endif // ComputeMortonCodesCS
+
+// ============================================================================
+// Helper for Morton key comparison (sort ascending by Morton code, tie-break by InstanceIndex)
+// ============================================================================
+bool MortonKeyGreater(uint2 A, uint2 B)
+{
+	return (A.x > B.x) || (A.x == B.x && A.y > B.y);
+}
+
+// ============================================================================
+// Pass 2: Local 256-element Bitonic Sort (1 storage buffer, uniform barriers)
+// ============================================================================
+#ifdef BitonicSortLocalCS
+
+RWStructuredBuffer<uint2> RWMortonCodes;
+uint PaddedInstanceCount;
+
+#define BITONIC_LOCAL_THREADS 128u
+#define BITONIC_LOCAL_ELEMS   256u
+
+groupshared uint2 SharedSortKeys[BITONIC_LOCAL_ELEMS];
+
+[numthreads(BITONIC_LOCAL_THREADS, 1, 1)]
+void BitonicSortLocalCS(uint3 GroupId : SV_GroupID, uint3 GroupThreadId : SV_GroupThreadID)
+{
+	uint LocalIdx = GroupThreadId.x;
+	uint BaseIdx = GroupId.x * BITONIC_LOCAL_ELEMS;
+
+	uint GlobalIdx0 = BaseIdx + LocalIdx;
+	uint GlobalIdx1 = BaseIdx + LocalIdx + BITONIC_LOCAL_THREADS;
+
+	SharedSortKeys[LocalIdx] = (GlobalIdx0 < PaddedInstanceCount) ? RWMortonCodes[GlobalIdx0] : uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+	SharedSortKeys[LocalIdx + BITONIC_LOCAL_THREADS] = (GlobalIdx1 < PaddedInstanceCount) ? RWMortonCodes[GlobalIdx1] : uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+
+	GroupMemoryBarrierWithGroupSync();
+
+	// Compile-time constant loop bounds -> 100% uniform control flow for Tint WGSL
+	for (uint StageK = 2u; StageK <= BITONIC_LOCAL_ELEMS; StageK <<= 1u)
+	{
+		for (uint SubJ = StageK >> 1u; SubJ > 0u; SubJ >>= 1u)
+		{
+			// Map thread index [0..127] to unique pair (IdxA, IdxB) with (IdxA & SubJ) == 0
+			uint LowMask = SubJ - 1u;
+			uint IdxA = ((LocalIdx & ~LowMask) << 1u) | (LocalIdx & LowMask);
+			uint IdxB = IdxA | SubJ;
+
+			bool bAscending = (((BaseIdx + IdxA) & StageK) == 0u);
+			uint2 ValA = SharedSortKeys[IdxA];
+			uint2 ValB = SharedSortKeys[IdxB];
+
+			bool bSwap = bAscending ? MortonKeyGreater(ValA, ValB) : MortonKeyGreater(ValB, ValA);
+			if (bSwap)
+			{
+				SharedSortKeys[IdxA] = ValB;
+				SharedSortKeys[IdxB] = ValA;
+			}
+
+			GroupMemoryBarrierWithGroupSync();
+		}
+	}
+
+	if (GlobalIdx0 < PaddedInstanceCount)
+	{
+		RWMortonCodes[GlobalIdx0] = SharedSortKeys[LocalIdx];
+	}
+	if (GlobalIdx1 < PaddedInstanceCount)
+	{
+		RWMortonCodes[GlobalIdx1] = SharedSortKeys[LocalIdx + BITONIC_LOCAL_THREADS];
+	}
+}
+
+#endif // BitonicSortLocalCS
+
+// ============================================================================
+// Pass 3: Global Bitonic Step for SubJ >= 256 (1 storage buffer, 0 barriers)
+// ============================================================================
+#ifdef BitonicSortGlobalStepCS
+
+RWStructuredBuffer<uint2> RWMortonCodes;
+uint PaddedInstanceCount;
+uint SortStageK;
+uint SortSubStageJ;
+
+[numthreads(128, 1, 1)]
+void BitonicSortGlobalStepCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint PairIdx = DispatchThreadId.x;
+	uint LowMask = SortSubStageJ - 1u;
+	uint IdxA = ((PairIdx & ~LowMask) << 1u) | (PairIdx & LowMask);
+	uint IdxB = IdxA | SortSubStageJ;
+
+	if (IdxB >= PaddedInstanceCount)
+	{
+		return;
+	}
+
+	bool bAscending = ((IdxA & SortStageK) == 0u);
+	uint2 ValA = RWMortonCodes[IdxA];
+	uint2 ValB = RWMortonCodes[IdxB];
+
+	bool bSwap = bAscending ? MortonKeyGreater(ValA, ValB) : MortonKeyGreater(ValB, ValA);
+	if (bSwap)
+	{
+		RWMortonCodes[IdxA] = ValB;
+		RWMortonCodes[IdxB] = ValA;
+	}
+}
+
+#endif // BitonicSortGlobalStepCS
+
+// ============================================================================
+// Pass 4: Local Bitonic Merge for SubJ = 128..1 within StageK >= 512 (1 storage buffer, uniform barriers)
+// ============================================================================
+#ifdef BitonicSortLocalMergeCS
+
+RWStructuredBuffer<uint2> RWMortonCodes;
+uint PaddedInstanceCount;
+uint SortStageK;
+
+#define BITONIC_MERGE_THREADS 128u
+#define BITONIC_MERGE_ELEMS   256u
+
+groupshared uint2 SharedMergeKeys[BITONIC_MERGE_ELEMS];
+
+[numthreads(BITONIC_MERGE_THREADS, 1, 1)]
+void BitonicSortLocalMergeCS(uint3 GroupId : SV_GroupID, uint3 GroupThreadId : SV_GroupThreadID)
+{
+	uint LocalIdx = GroupThreadId.x;
+	uint BaseIdx = GroupId.x * BITONIC_MERGE_ELEMS;
+
+	uint GlobalIdx0 = BaseIdx + LocalIdx;
+	uint GlobalIdx1 = BaseIdx + LocalIdx + BITONIC_MERGE_THREADS;
+
+	SharedMergeKeys[LocalIdx] = (GlobalIdx0 < PaddedInstanceCount) ? RWMortonCodes[GlobalIdx0] : uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+	SharedMergeKeys[LocalIdx + BITONIC_MERGE_THREADS] = (GlobalIdx1 < PaddedInstanceCount) ? RWMortonCodes[GlobalIdx1] : uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+
+	GroupMemoryBarrierWithGroupSync();
+
+	// Compile-time constant loop bounds -> 100% uniform control flow for Tint WGSL
+	for (uint SubJ = BITONIC_MERGE_THREADS; SubJ > 0u; SubJ >>= 1u)
+	{
+		uint LowMask = SubJ - 1u;
+		uint IdxA = ((LocalIdx & ~LowMask) << 1u) | (LocalIdx & LowMask);
+		uint IdxB = IdxA | SubJ;
+
+		bool bAscending = (((BaseIdx + IdxA) & SortStageK) == 0u);
+		uint2 ValA = SharedMergeKeys[IdxA];
+		uint2 ValB = SharedMergeKeys[IdxB];
+
+		bool bSwap = bAscending ? MortonKeyGreater(ValA, ValB) : MortonKeyGreater(ValB, ValA);
+		if (bSwap)
+		{
+			SharedMergeKeys[IdxA] = ValB;
+			SharedMergeKeys[IdxB] = ValA;
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	if (GlobalIdx0 < PaddedInstanceCount)
+	{
+		RWMortonCodes[GlobalIdx0] = SharedMergeKeys[LocalIdx];
+	}
+	if (GlobalIdx1 < PaddedInstanceCount)
+	{
+		RWMortonCodes[GlobalIdx1] = SharedMergeKeys[LocalIdx + BITONIC_MERGE_THREADS];
+	}
+}
+
+#endif // BitonicSortLocalMergeCS
+
+// ============================================================================
+// Pass 5: Build Karras 2012 LBVH Hierarchy & Leaves (5 storage buffers, 0 barriers)
+// ============================================================================
+#ifdef BuildTLASHierarchyCS
+
+StructuredBuffer<uint2> SortedMortonCodes;
+StructuredBuffer<float4> InstanceBoundsBuffer;
+RWStructuredBuffer<FSWRTTLASNode> RWTLASNodes;
+RWStructuredBuffer<uint> RWNodeParents;
+RWStructuredBuffer<uint> RWAtomicBounds; // 6 uints per node (OrderedMinXYZ, OrderedMaxXYZ)
+
+uint InstanceCount;
+
+int CommonPrefixLength(int IdxI, int IdxJ, int N)
+{
+	if (IdxJ < 0 || IdxJ >= N)
+	{
+		return -1;
+	}
+
+	uint CodeI = SortedMortonCodes[uint(IdxI)].x;
+	uint CodeJ = SortedMortonCodes[uint(IdxJ)].x;
+
+	if (CodeI == CodeJ)
+	{
+		uint XorIdx = uint(IdxI) ^ uint(IdxJ);
+		return 32 + (31 - int(firstbithigh(XorIdx)));
+	}
+
+	uint XorCode = CodeI ^ CodeJ;
+	return 31 - int(firstbithigh(XorCode));
+}
+
+[numthreads(64, 1, 1)]
+void BuildTLASHierarchyCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint Idx = DispatchThreadId.x;
+
+	if (InstanceCount == 0u)
+	{
+		if (Idx == 0u)
+		{
+			FSWRTTLASNode EmptyRoot;
+			EmptyRoot.BoundsMin = float3(1e30f, 1e30f, 1e30f);
+			EmptyRoot.LeftOrInstanceIndex = SWRT_INVALID_INDEX;
+			EmptyRoot.BoundsMax = float3(-1e30f, -1e30f, -1e30f);
+			EmptyRoot.RightOrLeafFlag = SWRT_LEAF_FLAG;
+			RWTLASNodes[0u] = EmptyRoot;
+			RWNodeParents[0u] = SWRT_INVALID_INDEX;
+		}
+		return;
+	}
+
+	if (InstanceCount == 1u)
+	{
+		if (Idx == 0u)
+		{
+			uint InstIdx = SortedMortonCodes[0u].y;
+			float3 BMin = InstanceBoundsBuffer[InstIdx * 2u + 0u].xyz;
+			float3 BMax = InstanceBoundsBuffer[InstIdx * 2u + 1u].xyz;
+
+			FSWRTTLASNode SingleRoot;
+			SingleRoot.BoundsMin = BMin;
+			SingleRoot.LeftOrInstanceIndex = InstIdx;
+			SingleRoot.BoundsMax = BMax;
+			SingleRoot.RightOrLeafFlag = SWRT_LEAF_FLAG | 1u;
+			RWTLASNodes[0u] = SingleRoot;
+			RWNodeParents[0u] = SWRT_INVALID_INDEX;
+
+			RWAtomicBounds[0u] = SWRT_FloatToOrderedUint(BMin.x);
+			RWAtomicBounds[1u] = SWRT_FloatToOrderedUint(BMin.y);
+			RWAtomicBounds[2u] = SWRT_FloatToOrderedUint(BMin.z);
+			RWAtomicBounds[3u] = SWRT_FloatToOrderedUint(BMax.x);
+			RWAtomicBounds[4u] = SWRT_FloatToOrderedUint(BMax.y);
+			RWAtomicBounds[5u] = SWRT_FloatToOrderedUint(BMax.z);
+		}
+		return;
+	}
+
+	const uint LeafOffset = InstanceCount - 1u;
+
+	// Thread Idx in [0, InstanceCount - 1] initializes Leaf (LeafOffset + Idx)
+	if (Idx < InstanceCount)
+	{
+		uint LeafNodeIdx = LeafOffset + Idx;
+		uint InstIdx = SortedMortonCodes[Idx].y;
+		float3 BMin = InstanceBoundsBuffer[InstIdx * 2u + 0u].xyz;
+		float3 BMax = InstanceBoundsBuffer[InstIdx * 2u + 1u].xyz;
+
+		FSWRTTLASNode LeafNode;
+		LeafNode.BoundsMin = BMin;
+		LeafNode.LeftOrInstanceIndex = InstIdx;
+		LeafNode.BoundsMax = BMax;
+		LeafNode.RightOrLeafFlag = SWRT_LEAF_FLAG | 1u;
+		RWTLASNodes[LeafNodeIdx] = LeafNode;
+
+		uint Base = LeafNodeIdx * 6u;
+		RWAtomicBounds[Base + 0u] = SWRT_FloatToOrderedUint(BMin.x);
+		RWAtomicBounds[Base + 1u] = SWRT_FloatToOrderedUint(BMin.y);
+		RWAtomicBounds[Base + 2u] = SWRT_FloatToOrderedUint(BMin.z);
+		RWAtomicBounds[Base + 3u] = SWRT_FloatToOrderedUint(BMax.x);
+		RWAtomicBounds[Base + 4u] = SWRT_FloatToOrderedUint(BMax.y);
+		RWAtomicBounds[Base + 5u] = SWRT_FloatToOrderedUint(BMax.z);
+	}
+
+	// Thread Idx in [0, InstanceCount - 2] builds internal node Idx
+	if (Idx < LeafOffset)
+	{
+		if (Idx == 0u)
+		{
+			RWNodeParents[0u] = SWRT_INVALID_INDEX;
+		}
+
+		// Reset atomic AABB accumulator to empty (+inf min, -inf max)
+		uint Base = Idx * 6u;
+		RWAtomicBounds[Base + 0u] = 0xFFFFFFFFu;
+		RWAtomicBounds[Base + 1u] = 0xFFFFFFFFu;
+		RWAtomicBounds[Base + 2u] = 0xFFFFFFFFu;
+		RWAtomicBounds[Base + 3u] = 0u;
+		RWAtomicBounds[Base + 4u] = 0u;
+		RWAtomicBounds[Base + 5u] = 0u;
+
+		int N = int(InstanceCount);
+		int I = int(Idx);
+
+		int DeltaRight = CommonPrefixLength(I, I + 1, N);
+		int DeltaLeft = CommonPrefixLength(I, I - 1, N);
+		int Dir = (DeltaRight - DeltaLeft >= 0) ? 1 : -1;
+
+		int DeltaMin = CommonPrefixLength(I, I - Dir, N);
+		int LMax = 2;
+		while (CommonPrefixLength(I, I + LMax * Dir, N) > DeltaMin)
+		{
+			LMax <<= 1;
+		}
+
+		int L = 0;
+		for (int Step = LMax >> 1; Step >= 1; Step >>= 1)
+		{
+			if (CommonPrefixLength(I, I + (L + Step) * Dir, N) > DeltaMin)
+			{
+				L += Step;
+			}
+		}
+
+		int J = I + L * Dir;
+		int DeltaNode = CommonPrefixLength(I, J, N);
+
+		int S = 0;
+		int T = L;
+		while (T > 1)
+		{
+			T = (T + 1) >> 1;
+			if (CommonPrefixLength(I, I + (S + T) * Dir, N) > DeltaNode)
+			{
+				S += T;
+			}
+		}
+
+		int Gamma = I + S * Dir + min(Dir, 0);
+		int First = min(I, J);
+		int Last = max(I, J);
+
+		uint LeftChild = (First == Gamma) ? (LeafOffset + uint(Gamma)) : uint(Gamma);
+		uint RightChild = (Last == Gamma + 1) ? (LeafOffset + uint(Gamma + 1)) : uint(Gamma + 1);
+
+		FSWRTTLASNode InternalNode;
+		InternalNode.BoundsMin = float3(1e30f, 1e30f, 1e30f);
+		InternalNode.LeftOrInstanceIndex = LeftChild;
+		InternalNode.BoundsMax = float3(-1e30f, -1e30f, -1e30f);
+		InternalNode.RightOrLeafFlag = RightChild;
+		RWTLASNodes[Idx] = InternalNode;
+
+		RWNodeParents[LeftChild] = Idx;
+		RWNodeParents[RightChild] = Idx;
+	}
+}
+
+#endif // BuildTLASHierarchyCS
+
+// ============================================================================
+// Pass 6: Race-Free Bottom-Up Atomic AABB Refit (4 storage buffers, 0 barriers)
+// Uses commutative/associative atomicMin/atomicMax on order-preserving float bits,
+// which is 100% sound under WGSL's relaxed atomic memory model.
+// ============================================================================
+#ifdef RefitTLASBoundsCS
+
+StructuredBuffer<uint2> SortedMortonCodes;
+StructuredBuffer<float4> InstanceBoundsBuffer;
+StructuredBuffer<uint> NodeParents;
+RWStructuredBuffer<uint> RWAtomicBounds;
+
+uint InstanceCount;
+
+[numthreads(64, 1, 1)]
+void RefitTLASBoundsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint LeafIdx = DispatchThreadId.x;
+	if (InstanceCount <= 1u || LeafIdx >= InstanceCount)
+	{
+		return;
+	}
+
+	uint InstIdx = SortedMortonCodes[LeafIdx].y;
+	float3 BMin = InstanceBoundsBuffer[InstIdx * 2u + 0u].xyz;
+	float3 BMax = InstanceBoundsBuffer[InstIdx * 2u + 1u].xyz;
+
+	uint MinX = SWRT_FloatToOrderedUint(BMin.x);
+	uint MinY = SWRT_FloatToOrderedUint(BMin.y);
+	uint MinZ = SWRT_FloatToOrderedUint(BMin.z);
+	uint MaxX = SWRT_FloatToOrderedUint(BMax.x);
+	uint MaxY = SWRT_FloatToOrderedUint(BMax.y);
+	uint MaxZ = SWRT_FloatToOrderedUint(BMax.z);
+
+	uint LeafOffset = InstanceCount - 1u;
+	uint CurNode = LeafOffset + LeafIdx;
+	uint Parent = NodeParents[CurNode];
+
+	uint StepCount = 0u;
+	const uint MaxSteps = 1024u;
+
+	while (Parent != SWRT_INVALID_INDEX && StepCount < MaxSteps)
+	{
+		++StepCount;
+		uint Base = Parent * 6u;
+
+		uint OldMinX, OldMinY, OldMinZ;
+		uint OldMaxX, OldMaxY, OldMaxZ;
+		InterlockedMin(RWAtomicBounds[Base + 0u], MinX, OldMinX);
+		InterlockedMin(RWAtomicBounds[Base + 1u], MinY, OldMinY);
+		InterlockedMin(RWAtomicBounds[Base + 2u], MinZ, OldMinZ);
+		InterlockedMax(RWAtomicBounds[Base + 3u], MaxX, OldMaxX);
+		InterlockedMax(RWAtomicBounds[Base + 4u], MaxY, OldMaxY);
+		InterlockedMax(RWAtomicBounds[Base + 5u], MaxZ, OldMaxZ);
+
+		// If the parent's AABB already strictly enclosed all 6 faces, an enclosing leaf is
+		// already propagating upward (or has propagated) so we can stop climbing early.
+		bool bAlreadyEnclosed =
+			(OldMinX <= MinX) && (OldMinY <= MinY) && (OldMinZ <= MinZ) &&
+			(OldMaxX >= MaxX) && (OldMaxY >= MaxY) && (OldMaxZ >= MaxZ);
+		if (bAlreadyEnclosed)
+		{
+			break;
+		}
+
+		Parent = NodeParents[Parent];
+	}
+}
+
+#endif // RefitTLASBoundsCS
+
+// ============================================================================
+// Pass 7: Finalize Internal Node Float AABBs from AtomicBounds (2 storage buffers, 0 barriers)
+// ============================================================================
+#ifdef FinalizeTLASBoundsCS
+
+StructuredBuffer<uint> AtomicBounds;
+RWStructuredBuffer<FSWRTTLASNode> RWTLASNodes;
+
+uint InternalNodeCount;
+
+[numthreads(64, 1, 1)]
+void FinalizeTLASBoundsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint NodeIdx = DispatchThreadId.x;
+	if (NodeIdx >= InternalNodeCount)
+	{
+		return;
+	}
+
+	uint Base = NodeIdx * 6u;
+	float3 BMin = float3(
+		SWRT_OrderedUintToFloat(AtomicBounds[Base + 0u]),
+		SWRT_OrderedUintToFloat(AtomicBounds[Base + 1u]),
+		SWRT_OrderedUintToFloat(AtomicBounds[Base + 2u])
+	);
+	float3 BMax = float3(
+		SWRT_OrderedUintToFloat(AtomicBounds[Base + 3u]),
+		SWRT_OrderedUintToFloat(AtomicBounds[Base + 4u]),
+		SWRT_OrderedUintToFloat(AtomicBounds[Base + 5u])
+	);
+
+	RWTLASNodes[NodeIdx].BoundsMin = BMin;
+	RWTLASNodes[NodeIdx].BoundsMax = BMax;
+}
+
+#endif // FinalizeTLASBoundsCS

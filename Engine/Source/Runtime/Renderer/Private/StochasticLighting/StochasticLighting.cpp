@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "StochasticLighting.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "Lumen/LumenScreenProbeGather.h"
 #include "Lumen/LumenShortRangeAO.h"
 #include "Lumen/LumenReflections.h"
@@ -135,6 +136,8 @@ class FStochasticLightingTileClassificationMarkCS : public FGlobalShader
 		SHADER_PARAMETER(uint32, MegaLightsStochasticSampleMode)
 		SHADER_PARAMETER(uint32, StochasticLightingStateFrameIndex)
 		SHADER_PARAMETER(uint32, OutputDownsampledDepthAndNormal)
+		SHADER_PARAMETER(uint32, SkipWriteEncodedHistoryScreenCoord)
+		SHADER_PARAMETER(uint32, SkipWriteLumenPackedPixelData)
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FForwardLightUniformParameters, ForwardLightStruct)
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FHairStrandsViewUniformParameters, HairStrands)
 		SHADER_PARAMETER_STRUCT_REF(FBlueNoise, BlueNoise)
@@ -235,6 +238,71 @@ class FStochasticLightingTileClassificationMarkCS : public FGlobalShader
 		return PermutationVector;
 	}
 
+	static uint32 GetStorageTextureCount(const FPermutationDomain& PermutationVector, EShaderPlatform Platform)
+	{
+		uint32 Count = 0u;
+
+		if (PermutationVector.Get<FCopyDepthAndNormal>())
+		{
+			// RWDepthTexture, RWNormalTexture
+			Count += 2u;
+			if (Substrate::IsSubstrateEnabled() && !Substrate::IsSubstrateBlendableGBufferEnabled(Platform))
+			{
+				// RWClosureTexture
+				Count += 1u;
+			}
+		}
+
+		const StochasticLighting::EStochasticSampleOffset SampleOffset = PermutationVector.Get<FStochasticSampleOffset>();
+		if (SampleOffset == StochasticLighting::EStochasticSampleOffset::Both)
+		{
+			// RWDownsampledSceneDepth2x1/2x2, RWDownsampledWorldNormal2x1/2x2
+			Count += 4u;
+		}
+		else if (SampleOffset != StochasticLighting::EStochasticSampleOffset::None)
+		{
+			Count += 2u;
+		}
+
+		if (PermutationVector.Get<FTileClassifyLumen>())
+		{
+			// RWLumenTileBitmask
+			Count += 1u;
+		}
+
+		if (PermutationVector.Get<FTileClassifyMegaLights>())
+		{
+			// RWMegaLightsTileBitmask
+			Count += 1u;
+		}
+
+		if (PermutationVector.Get<FTileClassifySubstrate>())
+		{
+			// RWSubstrateTileBitmask
+			Count += 1u;
+		}
+
+		const bool bReprojectLumen = PermutationVector.Get<FReprojectLumen>();
+		const bool bReprojectMegaLights = PermutationVector.Get<FReprojectMegaLights>();
+		if (bReprojectLumen || bReprojectMegaLights)
+		{
+			// RWEncodedHistoryScreenCoord
+			Count += 1u;
+		}
+		if (bReprojectLumen || bReprojectMegaLights || SampleOffset == StochasticLighting::EStochasticSampleOffset::DownsampleFactor2x2)
+		{
+			// RWLumenPackedPixelData
+			Count += 1u;
+		}
+		if (bReprojectMegaLights)
+		{
+			// RWMegaLightsPackedPixelData
+			Count += 1u;
+		}
+
+		return Count;
+	}
+
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
@@ -254,11 +322,18 @@ class FStochasticLightingTileClassificationMarkCS : public FGlobalShader
 			return false;
 		}
 
-		// UE 5.9: on WebGPU the 2x1 downsample outputs exist only for MegaLights, which the WebGPU shader
-		// platforms never compile; with both downsample levels the shader holds 9 storage textures (WebGPU allows 8 per stage)
+		// UE 5.9: on WebGPU the 2x1 downsample outputs exist only for MegaLights; skip 2x1/Both when MegaLights shaders are not compiled.
 		if (IsWebGPUShaderPlatform(Parameters.Platform) && !MegaLights::ShouldCompileShaders(Parameters.Platform)
 			&& (PermutationVector.Get<FStochasticSampleOffset>() == StochasticLighting::EStochasticSampleOffset::Both
 				|| PermutationVector.Get<FStochasticSampleOffset>() == StochasticLighting::EStochasticSampleOffset::DownsampleFactor2x1))
+		{
+			return false;
+		}
+
+		// WebGPU allows at most 8 storage textures per stage. Combined Lumen + MegaLights or Both sample offsets
+		// exceed 8 UAV textures and are split into two passes at runtime in StochasticLighting::FContext::Run().
+		if (IsWebGPUShaderPlatform(Parameters.Platform)
+			&& GetStorageTextureCount(PermutationVector, Parameters.Platform) > 8u)
 		{
 			return false;
 		}
@@ -473,11 +548,19 @@ void StochasticLighting::FContext::Validate(const StochasticLighting::FRunConfig
 	}
 }
 
-void StochasticLighting::FContext::Run(const FRunConfig& RunConfig)
+static void RunStochasticLightingMarkPass(
+	const StochasticLighting::FContext& Context,
+	const StochasticLighting::FRunConfig& RunConfig,
+	bool bSkipWriteEncodedHistoryScreenCoord,
+	bool bSkipWriteLumenPackedPixelData)
 {
-	const FViewInfo& View = RunConfig.View;
+	using namespace StochasticLighting;
 
-	Validate(RunConfig);
+	FRDGBuilder& GraphBuilder = Context.GraphBuilder;
+	const FMinimalSceneTextures& SceneTextures = Context.SceneTextures;
+	const FFrontLayerTranslucencyGBufferParameters& FrontLayerTranslucencyGBuffer = Context.FrontLayerTranslucencyGBuffer;
+	const EMaterialSource MaterialSource = Context.MaterialSource;
+	const FViewInfo& View = RunConfig.View;
 
 	checkf((View.ViewRect.Min.X % TileSize) == 0 && (View.ViewRect.Min.Y % TileSize) == 0, TEXT("Viewport rect must be %d-pixel aligned."), TileSize);
 
@@ -636,19 +719,19 @@ void StochasticLighting::FContext::Run(const FRunConfig& RunConfig)
 	PassParameters->NormalAndShadingInfoHistory = NormalAndShadingInfoHistory;
 	PassParameters->ClosureHistory = ClosureHistory;
 	PassParameters->MegaLightsNumFramesAccumulatedHistory = MegaLightsNumFramesAccumulatedHistory;
-	PassParameters->RWDepthTexture = DepthHistoryUAV;
-	PassParameters->RWNormalTexture = NormalHistoryUAV;
-	PassParameters->RWClosureTexture = ClosureHistoryUAV;
-	PassParameters->RWDownsampledSceneDepth2x1 = DownsampledSceneDepth2x1UAV;
-	PassParameters->RWDownsampledSceneDepth2x2 = DownsampledSceneDepth2x2UAV;
-	PassParameters->RWDownsampledWorldNormal2x1 = DownsampledWorldNormal2x1UAV;
-	PassParameters->RWDownsampledWorldNormal2x2 = DownsampledWorldNormal2x2UAV;
-	PassParameters->RWLumenTileBitmask = LumenTileBitmaskUAV;
-	PassParameters->RWMegaLightsTileBitmask = MegaLightsTileBitmaskUAV;
-	PassParameters->RWSubstrateTileBitmask = SubstrateTileBitmaskUAV;
-	PassParameters->RWEncodedHistoryScreenCoord = EncodedHistoryScreenCoordUAV;
-	PassParameters->RWLumenPackedPixelData = LumenPackedPixelDataUAV;
-	PassParameters->RWMegaLightsPackedPixelData = MegaLightsPackedPixelDataUAV;
+	PassParameters->RWDepthTexture = Context.DepthHistoryUAV;
+	PassParameters->RWNormalTexture = Context.NormalHistoryUAV;
+	PassParameters->RWClosureTexture = Context.ClosureHistoryUAV;
+	PassParameters->RWDownsampledSceneDepth2x1 = Context.DownsampledSceneDepth2x1UAV;
+	PassParameters->RWDownsampledSceneDepth2x2 = Context.DownsampledSceneDepth2x2UAV;
+	PassParameters->RWDownsampledWorldNormal2x1 = Context.DownsampledWorldNormal2x1UAV;
+	PassParameters->RWDownsampledWorldNormal2x2 = Context.DownsampledWorldNormal2x2UAV;
+	PassParameters->RWLumenTileBitmask = Context.LumenTileBitmaskUAV;
+	PassParameters->RWMegaLightsTileBitmask = Context.MegaLightsTileBitmaskUAV;
+	PassParameters->RWSubstrateTileBitmask = Context.SubstrateTileBitmaskUAV;
+	PassParameters->RWEncodedHistoryScreenCoord = Context.EncodedHistoryScreenCoordUAV;
+	PassParameters->RWLumenPackedPixelData = Context.LumenPackedPixelDataUAV;
+	PassParameters->RWMegaLightsPackedPixelData = Context.MegaLightsPackedPixelDataUAV;
 	LumenScreenProbeGather::SetupTileClassifyParameters(View, PassParameters->ScreenProbeGatherTileClassifyParameters);
 	LumenReflections::SetupCompositeParameters(View, RunConfig.ReflectionsMethod, PassParameters->ReflectionsCompositeParameters);
 	MegaLights::SetupTileClassifyParameters(View, PassParameters->MegaLightsTileClassifyParameters);
@@ -658,6 +741,8 @@ void StochasticLighting::FContext::Run(const FRunConfig& RunConfig)
 	PassParameters->MegaLightsStochasticSampleMode = MegaLightsStochasticSampleMode;
 	PassParameters->StochasticLightingStateFrameIndex = StateFrameIndex;
 	PassParameters->OutputDownsampledDepthAndNormal = RunConfig.bOutputDownsampledDepthAndNormal ? 1 : 0;
+	PassParameters->SkipWriteEncodedHistoryScreenCoord = bSkipWriteEncodedHistoryScreenCoord ? 1 : 0;
+	PassParameters->SkipWriteLumenPackedPixelData = bSkipWriteLumenPackedPixelData ? 1 : 0;
 	PassParameters->ForwardLightStruct = View.ForwardLightingResources.ForwardLightUniformBuffer;
 	PassParameters->BlueNoise = BlueNoiseUniformBuffer;
 
@@ -696,6 +781,116 @@ void StochasticLighting::FContext::Run(const FRunConfig& RunConfig)
 			PassParameters,
 			FComputeShaderUtils::GetGroupCount(View.ViewRect.Size(), FStochasticLightingTileClassificationMarkCS::GetGroupSize(PermutationVector, View.GetShaderPlatform())));
 	}
+}
+
+void StochasticLighting::FContext::Run(const FRunConfig& RunConfig)
+{
+	const FViewInfo& View = RunConfig.View;
+
+	Validate(RunConfig);
+
+	// On WebGPU (max 8 storage textures per stage), split combined Lumen + MegaLights or Both sample offset
+	// runs into two passes: Pass A (Lumen + Depth/Normal copy + 2x2 + Substrate, <= 8 storage textures) and
+	// Pass B (MegaLights + its 2x1/2x2 offset + MegaLights reproject, <= 6 storage textures).
+	if (IsWebGPUShaderPlatform(View.GetShaderPlatform()))
+	{
+		EStochasticSampleOffset RequestedOffset = EStochasticSampleOffset::None;
+		if (RunConfig.bDownsampleDepthAndNormal2x1 && RunConfig.bDownsampleDepthAndNormal2x2)
+		{
+			RequestedOffset = EStochasticSampleOffset::Both;
+		}
+		else if (RunConfig.bDownsampleDepthAndNormal2x1)
+		{
+			RequestedOffset = EStochasticSampleOffset::DownsampleFactor2x1;
+		}
+		else if (RunConfig.bDownsampleDepthAndNormal2x2)
+		{
+			RequestedOffset = EStochasticSampleOffset::DownsampleFactor2x2;
+		}
+
+		FStochasticLightingTileClassificationMarkCS::FPermutationDomain TestPerm;
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FCopyDepthAndNormal>(RunConfig.bCopyDepthAndNormal);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FStochasticSampleOffset>(RequestedOffset);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FTileClassifyLumen>(RunConfig.bTileClassifyLumen);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FTileClassifyMegaLights>(RunConfig.bTileClassifyMegaLights);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FTileClassifySubstrate>(RunConfig.bTileClassifySubstrate);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FReprojectLumen>(RunConfig.bReprojectLumen);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FReprojectMegaLights>(RunConfig.bReprojectMegaLights);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FHistoryRejectBasedOnNormal>(false);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FMaterialSource>(MaterialSource);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FOverflowTile>(RunConfig.bSubstrateOverflow);
+		TestPerm.Set<FStochasticLightingTileClassificationMarkCS::FTileIndirectDispatch>(RunConfig.TileDispatchParams.TileIndirectArgs != nullptr);
+		TestPerm = FStochasticLightingTileClassificationMarkCS::RemapPermutation(TestPerm, View.GetShaderPlatform());
+
+		if (FStochasticLightingTileClassificationMarkCS::GetStorageTextureCount(TestPerm, View.GetShaderPlatform()) > 8u)
+		{
+			// Pass A: Lumen + Depth/Normal copy + Substrate + 2x2 downsample (<= 8 storage textures)
+			FRunConfig PassAConfig = RunConfig;
+			PassAConfig.bDownsampleDepthAndNormal2x1 = false;
+			PassAConfig.bTileClassifyMegaLights = false;
+			PassAConfig.bReprojectMegaLights = false;
+
+			const bool bRunPassA = PassAConfig.bCopyDepthAndNormal
+				|| PassAConfig.bDownsampleDepthAndNormal2x2
+				|| PassAConfig.bTileClassifyLumen
+				|| PassAConfig.bTileClassifySubstrate
+				|| PassAConfig.bReprojectLumen;
+
+			if (bRunPassA)
+			{
+				RunStochasticLightingMarkPass(*this, PassAConfig, /*bSkipWriteEncodedHistoryScreenCoord*/ false, /*bSkipWriteLumenPackedPixelData*/ false);
+			}
+
+			// Pass B: MegaLights classification + MegaLights downsample (2x1 or 2x2) + MegaLights reproject (<= 6 storage textures)
+			FRunConfig PassBConfig = RunConfig;
+			PassBConfig.bCopyDepthAndNormal = false;
+			PassBConfig.bTileClassifyLumen = false;
+			PassBConfig.bTileClassifySubstrate = false;
+			PassBConfig.bReprojectLumen = false;
+			PassBConfig.bSubstrateOverflow = false;
+
+			bool bMegaLightsNeeds2x1 = RunConfig.bDownsampleDepthAndNormal2x1;
+			bool bMegaLightsNeeds2x2 = false;
+			if (RunConfig.bTileClassifyMegaLights)
+			{
+				const FIntPoint MegaLightsDownsampleFactor = MegaLights::GetDownsampleFactorXY(MaterialSource, View.GetShaderPlatform(), *View.Family);
+				if (MegaLightsDownsampleFactor == FIntPoint(2, 1))
+				{
+					bMegaLightsNeeds2x1 = RunConfig.bDownsampleDepthAndNormal2x1;
+					bMegaLightsNeeds2x2 = false;
+				}
+				else if (MegaLightsDownsampleFactor == FIntPoint(2, 2))
+				{
+					bMegaLightsNeeds2x1 = false;
+					bMegaLightsNeeds2x2 = RunConfig.bDownsampleDepthAndNormal2x2;
+				}
+			}
+
+			PassBConfig.bDownsampleDepthAndNormal2x1 = bMegaLightsNeeds2x1;
+			PassBConfig.bDownsampleDepthAndNormal2x2 = bMegaLightsNeeds2x2;
+			// Avoid writing 2x2 depth/normal twice when Pass A already wrote it
+			if (bRunPassA && PassAConfig.bDownsampleDepthAndNormal2x2 && bMegaLightsNeeds2x2)
+			{
+				PassBConfig.bOutputDownsampledDepthAndNormal = false;
+			}
+
+			const bool bRunPassB = PassBConfig.bDownsampleDepthAndNormal2x1
+				|| PassBConfig.bDownsampleDepthAndNormal2x2
+				|| PassBConfig.bTileClassifyMegaLights
+				|| PassBConfig.bReprojectMegaLights;
+
+			if (bRunPassB)
+			{
+				const bool bSkipHistoryCoordWrite = bRunPassA && PassAConfig.bReprojectLumen;
+				const bool bSkipLumenPackedPixelDataWrite = bRunPassA && (PassAConfig.bReprojectLumen || PassAConfig.bDownsampleDepthAndNormal2x2);
+				RunStochasticLightingMarkPass(*this, PassBConfig, bSkipHistoryCoordWrite, bSkipLumenPackedPixelDataWrite);
+			}
+
+			return;
+		}
+	}
+
+	RunStochasticLightingMarkPass(*this, RunConfig, /*bSkipWriteEncodedHistoryScreenCoord*/ false, /*bSkipWriteLumenPackedPixelData*/ false);
 }
 
 /**
