@@ -305,12 +305,12 @@ void BrowseNeighborhoodBilinearOptimized(
 		
 	bool bStop = false;
 		
-	#if CONFIG_COMPILE_FP16
+	#if CONFIG_COMPILE_FP16 && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 		#define asuintX(x) asuint16(x)
 		const tsr_ushort SignShift = 15;
 		const tsr_ushort SignMask = 0x8000;
 	#else
-		#define asuintX(x) asuint(x)
+		#define asuintX(x) asuint(float2(x))
 		const tsr_ushort SignShift = 31;
 		const tsr_ushort SignMask = 0x80000000;
 	#endif

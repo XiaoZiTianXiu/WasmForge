@@ -1035,7 +1035,8 @@ public:
 
 		void AddHZBBounds(const FHZBBound& HZBBounds)
 		{
-			HZBBounds.TargetHistory->HZBTestIndex = Packet.HZBOcclusionTests.AddBounds(HZBBounds.BoundsOrigin, HZBBounds.BoundsExtent);
+			const uint32 HistoryIndex = Packet.OcclusionFrameCounter % FOcclusionQueryHelpers::MaxBufferedOcclusionFrames;
+			HZBBounds.TargetHistory->HZBTestIndex[HistoryIndex] = Packet.HZBOcclusionTests.AddBounds(HZBBounds.BoundsOrigin, HZBBounds.BoundsExtent);
 		}
 
 		void AddOcclusionQuery(const FOcclusionQuery& Query);

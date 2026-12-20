@@ -9,6 +9,7 @@
 
 #include "Async/Async.h"
 #include "HAL/IConsoleManager.h"
+#include "HAL/LowLevelMemTracker.h"
 #include "HAL/PlatformMemory.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/CommandLine.h"
@@ -246,6 +247,12 @@ namespace UE::WebGPU
 		if (Bytes > 0)
 		{
 			GLiveTextureBytes.fetch_add(Bytes, std::memory_order_relaxed);
+#if ENABLE_LOW_LEVEL_MEM_TRACKER
+			if (FLowLevelMemTracker::IsEnabled())
+			{
+				FLowLevelMemTracker::Get().OnLowLevelChangeInMemoryUse(ELLMTracker::Default, static_cast<int64>(Bytes), ELLMTag::Textures);
+			}
+#endif
 		}
 	}
 
@@ -256,14 +263,22 @@ namespace UE::WebGPU
 			return;
 		}
 		uint64 Current = GLiveTextureBytes.load(std::memory_order_relaxed);
+		uint64 Removed = 0;
 		while (Current > 0)
 		{
 			const uint64 Next = Current > Bytes ? (Current - Bytes) : 0;
 			if (GLiveTextureBytes.compare_exchange_weak(Current, Next, std::memory_order_relaxed))
 			{
+				Removed = Current - Next;
 				break;
 			}
 		}
+#if ENABLE_LOW_LEVEL_MEM_TRACKER
+		if (Removed > 0 && FLowLevelMemTracker::IsEnabled())
+		{
+			FLowLevelMemTracker::Get().OnLowLevelChangeInMemoryUse(ELLMTracker::Default, -static_cast<int64>(Removed), ELLMTag::Textures);
+		}
+#endif
 	}
 
 	void MemoryGuardAddBufferBytes(uint64 Bytes)
@@ -271,6 +286,12 @@ namespace UE::WebGPU
 		if (Bytes > 0)
 		{
 			GLiveBufferBytes.fetch_add(Bytes, std::memory_order_relaxed);
+#if ENABLE_LOW_LEVEL_MEM_TRACKER
+			if (FLowLevelMemTracker::IsEnabled())
+			{
+				FLowLevelMemTracker::Get().OnLowLevelChangeInMemoryUse(ELLMTracker::Default, static_cast<int64>(Bytes), ELLMTag::RHIMisc);
+			}
+#endif
 		}
 	}
 
@@ -281,14 +302,22 @@ namespace UE::WebGPU
 			return;
 		}
 		uint64 Current = GLiveBufferBytes.load(std::memory_order_relaxed);
+		uint64 Removed = 0;
 		while (Current > 0)
 		{
 			const uint64 Next = Current > Bytes ? (Current - Bytes) : 0;
 			if (GLiveBufferBytes.compare_exchange_weak(Current, Next, std::memory_order_relaxed))
 			{
+				Removed = Current - Next;
 				break;
 			}
 		}
+#if ENABLE_LOW_LEVEL_MEM_TRACKER
+		if (Removed > 0 && FLowLevelMemTracker::IsEnabled())
+		{
+			FLowLevelMemTracker::Get().OnLowLevelChangeInMemoryUse(ELLMTracker::Default, -static_cast<int64>(Removed), ELLMTag::RHIMisc);
+		}
+#endif
 	}
 
 	void TickMemoryGuard(uint64 Frame)

@@ -8,10 +8,10 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 #if defined(SHADER_COPY) || defined(SHADER_CONVOLVE)
-	#if PERMUTATION_COMPONENT_COUNT == 3
+	#if PERMUTATION_COMPONENT_COUNT == 3 && !WEBGPU_PROFILE
 		#define SPECULAR_PROFILE_TYPE float3
 		#define SPECULAR_PROFILE_WRITE(RGBValue) RGBValue
-	#elif PERMUTATION_COMPONENT_COUNT == 4
+	#elif PERMUTATION_COMPONENT_COUNT == 4 || WEBGPU_PROFILE
 		#define SPECULAR_PROFILE_TYPE float4
 		#define SPECULAR_PROFILE_WRITE(RGBValue) float4(RGBValue,1)
 	#else

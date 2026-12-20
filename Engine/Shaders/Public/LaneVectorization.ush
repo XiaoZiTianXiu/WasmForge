@@ -59,7 +59,7 @@ uint2 bit_not(uint2 x)
 	return ~x;
 }
 
-#if PLATFORM_SUPPORTS_REAL_TYPES
+#if PLATFORM_SUPPORTS_REAL_TYPES && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 uint16_t bit_not(uint16_t x)
 {
@@ -106,12 +106,20 @@ float2 fast_sign(float2 x)
 
 half fast_sign(half x)
 {
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
     return clamp(x * asfloat16(uint16_t(0x7bff)), half(-1.0), half(1.0));
+#else
+    return clamp(x * half(65504.0), half(-1.0), half(1.0));
+#endif
 }
 
 half2 fast_sign(half2 x)
 {
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
     return clamp(x * asfloat16(uint16_t(0x7bff)), half(-1.0), half(1.0));
+#else
+    return clamp(x * half(65504.0), half(-1.0), half(1.0));
+#endif
 }
 
 #endif
@@ -136,7 +144,7 @@ uint2 bit_or(uint2 a, uint2 b)
     return a | b;
 }
 
-#if PLATFORM_SUPPORTS_REAL_TYPES
+#if PLATFORM_SUPPORTS_REAL_TYPES && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 uint16_t bit_and(uint16_t a, uint16_t b)
 {
@@ -180,7 +188,7 @@ uint2 bit_shift_right(uint2 a, uint2 b)
     return a >> b;
 }
 
-#if PLATFORM_SUPPORTS_REAL_TYPES
+#if PLATFORM_SUPPORTS_REAL_TYPES && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 uint16_t bit_shift_left(uint16_t a, uint16_t b)
 {
@@ -310,6 +318,8 @@ half4 PackRegistersTightly(half4 v)
 	return half4(v_pack_b32_b16(v.x, v.y), v_pack_b32_b16(v.z, v.w));
 }
 
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
+
 uint16_t  PackRegistersTightly(uint16_t v)
 {
 	return v;
@@ -350,6 +360,7 @@ int16_t4 PackRegistersTightly(int16_t4 v)
 	return int16_t4(v_pack_b32_b16(v.x, v.y), v_pack_b32_b16(v.z, v.w));
 }
 
+#endif // PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 #endif // PLATFORM_SUPPORTS_REAL_TYPES
 
@@ -469,6 +480,8 @@ void UnpackDwordsToVector(uint DW[4], out float4 V)
 }
 
 #if PLATFORM_SUPPORTS_REAL_TYPES
+
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 #if COMPILER_SUPPORT_UINT16_BITCAST
 
@@ -625,6 +638,58 @@ void UnpackDwordsToVector(uint DW[2], out half4 V)
 	V.w = asfloat16(UV.w);
 }
 
+#else // !PLATFORM_SUPPORTS_REAL_INT16_TYPES
+
+// half (without int16/uint16 types: use f32tof16 / f16tof32)
+void PackVectorToDwords(half V, out uint DW[1])
+{
+	DW[0] = f32tof16(float(V));
+}
+
+void PackVectorToDwords(half2 V, out uint DW[1])
+{
+	DW[0] = f32tof16(float(V.x)) | (f32tof16(float(V.y)) << 16u);
+}
+
+void PackVectorToDwords(half3 V, out uint DW[2])
+{
+	DW[0] = f32tof16(float(V.x)) | (f32tof16(float(V.y)) << 16u);
+	DW[1] = f32tof16(float(V.z));
+}
+
+void PackVectorToDwords(half4 V, out uint DW[2])
+{
+	DW[0] = f32tof16(float(V.x)) | (f32tof16(float(V.y)) << 16u);
+	DW[1] = f32tof16(float(V.z)) | (f32tof16(float(V.w)) << 16u);
+}
+
+void UnpackDwordsToVector(uint DW[1], out half V)
+{
+	V = half(f16tof32(DW[0] & 0xFFFFu));
+}
+
+void UnpackDwordsToVector(uint DW[1], out half2 V)
+{
+	V.x = half(f16tof32((DW[0] >>  0u) & 0xFFFFu));
+	V.y = half(f16tof32((DW[0] >> 16u) & 0xFFFFu));
+}
+
+void UnpackDwordsToVector(uint DW[2], out half3 V)
+{
+	V.x = half(f16tof32((DW[0] >>  0u) & 0xFFFFu));
+	V.y = half(f16tof32((DW[0] >> 16u) & 0xFFFFu));
+	V.z = half(f16tof32((DW[1] >>  0u) & 0xFFFFu));
+}
+
+void UnpackDwordsToVector(uint DW[2], out half4 V)
+{
+	V.x = half(f16tof32((DW[0] >>  0u) & 0xFFFFu));
+	V.y = half(f16tof32((DW[0] >> 16u) & 0xFFFFu));
+	V.z = half(f16tof32((DW[1] >>  0u) & 0xFFFFu));
+	V.w = half(f16tof32((DW[1] >> 16u) & 0xFFFFu));
+}
+
+#endif // PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 #endif // PLATFORM_SUPPORTS_REAL_TYPES
 

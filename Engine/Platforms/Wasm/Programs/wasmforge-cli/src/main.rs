@@ -7,6 +7,7 @@ mod delta;
 mod prewarm;
 mod relayout;
 mod server;
+mod symbolicate;
 mod util;
 mod wgsl;
 
@@ -168,6 +169,17 @@ enum Commands {
         /// Output directory receiving relaid .ucas/.utoc pairs (pass to UAT as -WasmRelayoutDir=<out>)
         #[arg(long)]
         out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Symbolicate browser Wasm crash stack traces using Emscripten .symbols / .psym debug files (Wasm-Debug/)
+    Symbolicate {
+        /// Path to a .symbols/.psym file or Wasm-Debug directory containing one
+        #[arg(long)]
+        symbols: PathBuf,
+        /// Path to a text file containing the browser stack trace (omit to read from stdin)
+        #[arg(long)]
+        trace: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -611,6 +623,44 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     report.out_dir,
                     report.out_dir
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Symbolicate {
+            symbols,
+            trace,
+            json,
+        } => {
+            use std::io::Read;
+            let map = symbolicate::load_symbols(&symbols)?;
+            let trace_text = match trace {
+                Some(p) => fs::read_to_string(&p)
+                    .map_err(|e| format!("read trace {}: {e}", p.display()))?,
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("read stdin: {e}"))?;
+                    buf
+                }
+            };
+            let report = symbolicate::symbolicate_trace(&trace_text, &map);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                if report.build_id_mismatch {
+                    eprintln!(
+                        "WARNING: Build ID mismatch (symbols={:?}, trace={:?})",
+                        report.symbol_build_id, report.trace_build_id
+                    );
+                }
+                for line in &report.lines {
+                    println!("{line}");
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

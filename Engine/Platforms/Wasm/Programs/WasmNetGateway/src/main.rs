@@ -68,6 +68,14 @@ struct Args {
     #[arg(long, default_value_t = false)]
     allow_beacon: bool,
 
+    /// Enable /v1/trace WebSocket-to-TCP relay for live desktop Unreal Insights profiling.
+    #[arg(long, default_value_t = false)]
+    allow_trace: bool,
+
+    /// Default Unreal Insights TCP collector address for /v1/trace relay.
+    #[arg(long, default_value = "127.0.0.1:1981")]
+    insights_upstream: SocketAddr,
+
     /// Maximum concurrent client relay sessions.
     #[arg(long, default_value_t = 256)]
     max_sessions: usize,
@@ -104,6 +112,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_datagram_bytes: args.max_datagram_bytes,
         allow_beacon: args.allow_beacon,
         beacon_ports: vec![14001],
+        allow_trace: args.allow_trace,
+        insights_upstream: args.insights_upstream,
     };
 
     let tls_material = match (&args.tls_cert, &args.tls_key) {

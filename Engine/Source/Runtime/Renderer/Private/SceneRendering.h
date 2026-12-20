@@ -495,6 +495,12 @@ public:
 
 	void SetValidFrameNumber(uint32 FrameNumber);
 
+	bool IsInvalidFrame() const;
+
+	bool HasValidResults() const { return ActiveReadSlot != INDEX_NONE && !IsInvalidFrame(); }
+
+	uint32 GetValidFrameNumber() const { return ValidFrameNumber; }
+
 	uint64 GetGPUSizeBytes(bool bLogSizes) const;
 
 private:
@@ -503,13 +509,21 @@ private:
 	enum { FrameNumberMask = 0x7fffffff };
 	enum { InvalidFrameNumber = 0xffffffff };
 
+	struct FHZBReadbackSlot
+	{
+		TUniquePtr<FRHIGPUTextureReadback>	Readback;
+		uint32								FrameNumber = InvalidFrameNumber;
+		bool								bSubmitted = false;
+	};
+
 	TArray< FOcclusionPrimitive, SceneRenderingAllocator >	Primitives;
 
 	const uint8*						ResultsBuffer;
 	int32								ResultsBufferRowPitch;
-	TUniquePtr<FRHIGPUTextureReadback>	ResultsReadback;
-
-	bool IsInvalidFrame() const;
+	FHZBReadbackSlot					ReadbackSlots[FOcclusionQueryHelpers::MaxBufferedOcclusionFrames];
+	int32								ActiveReadSlot;
+	uint32								LastMappedFrameNumber;
+	bool								bHasMappedFrame;
 
 	// set ValidFrameNumber to a number that cannot be set by SetValidFrameNumber so IsValidFrame will return false for any frame number
 	void SetInvalidFrameNumber();

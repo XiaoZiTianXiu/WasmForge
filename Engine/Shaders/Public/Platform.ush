@@ -259,6 +259,10 @@
 #define PLATFORM_SUPPORTS_REAL_TYPES 0
 #endif
 
+#ifndef PLATFORM_SUPPORTS_REAL_INT16_TYPES
+#define PLATFORM_SUPPORTS_REAL_INT16_TYPES 1
+#endif
+
 #ifndef PLATFORM_SUPPORTS_RELAXED_PRECISION
 #define PLATFORM_SUPPORTS_RELAXED_PRECISION 0
 #endif
@@ -1183,6 +1187,17 @@ half min3(half a, half b, half c)
 	return min(a, min(b, c));
 }
 
+DECLARE_VECTOR_FUNCTION_OVERLOAD_3_PARAM(min3, half)
+
+half max3(half a, half b, half c)
+{
+	return max(a, max(b, c));
+}
+
+DECLARE_VECTOR_FUNCTION_OVERLOAD_3_PARAM(max3, half)
+
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
+
 int16_t min3(int16_t a, int16_t b, int16_t c)
 {
 	return min(a, min(b, c));
@@ -1193,14 +1208,8 @@ uint16_t min3(uint16_t a, uint16_t b, uint16_t c)
 	return min(a, min(b, c));
 }
 
-DECLARE_VECTOR_FUNCTION_OVERLOAD_3_PARAM(min3, half)
 DECLARE_VECTOR_FUNCTION_OVERLOAD_3_PARAM(min3, int16_t)
 DECLARE_VECTOR_FUNCTION_OVERLOAD_3_PARAM(min3, uint16_t)
-
-half max3(half a, half b, half c)
-{
-	return max(a, max(b, c));
-}
 
 int16_t max3(int16_t a, int16_t b, int16_t c)
 {
@@ -1212,9 +1221,10 @@ uint16_t max3(uint16_t a, uint16_t b, uint16_t c)
 	return max(a, max(b, c));
 }
 
-DECLARE_VECTOR_FUNCTION_OVERLOAD_3_PARAM(max3, half)
 DECLARE_VECTOR_FUNCTION_OVERLOAD_3_PARAM(max3, int16_t)
 DECLARE_VECTOR_FUNCTION_OVERLOAD_3_PARAM(max3, uint16_t)
+
+#endif // PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 #endif // PLATFORM_SUPPORTS_REAL_TYPES
 
@@ -1260,11 +1270,13 @@ DEFINE_SELECT(int)
 DEFINE_SELECT(float)
 #if PLATFORM_SUPPORTS_REAL_TYPES
 DEFINE_SELECT(half)
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
 #if !(COMPILER_HLSL || COMPILER_DXC || COMPILER_HLSLCC)
 // @todo-lh: Ambiguous for DXC and HLSLcc if no suffix is provided for integer literals
 DEFINE_SELECT(uint16_t)
 #endif
 DEFINE_SELECT(int16_t)
+#endif // PLATFORM_SUPPORTS_REAL_INT16_TYPES
 #endif
 #undef DEFINE_SELECT
 
@@ -1291,6 +1303,7 @@ half2 v_pack_b32_b16(half a, half b)
 	return half2(a, b);
 }
 
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
 int16_t2 v_pack_b32_b16(int16_t a, int16_t b)
 {
 	return int16_t2(a, b);
@@ -1300,6 +1313,7 @@ uint16_t2 v_pack_b32_b16(uint16_t a, uint16_t b)
 {
 	return uint16_t2(a, b);
 }
+#endif // PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 #endif
 

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "VirtualTextureSpace.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "VirtualTexturePhysicalSpace.h"
 #include "VirtualTextureSystem.h"
 #include "SpriteIndexBuffer.h"
@@ -410,7 +411,10 @@ bool FVirtualTextureSpace::BeginUpdates(FVirtualTextureSystem* System, FRDGBuild
 	FRDGBufferRef UpdateBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FPageTableUpdate), TotalNumUpdates), TEXT("VirtualTexture_PageTableUpdateBuffer"));
 	GraphBuilder.QueueBufferUpload(UpdateBuffer, StagingMemory, TotalNumUpdates * sizeof(FPageTableUpdate), ERDGInitialDataFlags::NoCopy);
 
-	OutContext.UpdateBufferSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(UpdateBuffer, PF_R16G16B16A16_UINT));
+	const EPixelFormat UpdateBufferFormat = IsWebGPUShaderPlatform(GetFeatureLevelShaderPlatform(GetFeatureLevel()))
+		? PF_R32G32_UINT
+		: PF_R16G16B16A16_UINT;
+	OutContext.UpdateBufferSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(UpdateBuffer, UpdateBufferFormat));
 
 	FRDGTextureAccessArray BatchBarrierTextures;
 	for (uint32 TextureIndex = 0; TextureIndex < GetNumPageTableTextures(); ++TextureIndex)

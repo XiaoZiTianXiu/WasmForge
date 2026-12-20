@@ -62,6 +62,31 @@
 	#define tsr_half3 half3
 	#define tsr_half4 half4
 
+	#define tsr_half2x2 half2x2
+	#define tsr_half3x2 half3x2
+	#define tsr_half4x2 half4x2
+
+	#define tsr_half_resource    half_resource
+	#define tsr_half2_resource   half2_resource
+	#define tsr_half3_resource   half3_resource
+	#define tsr_half4_resource   half4_resource
+#else
+	#define tsr_half  float
+	#define tsr_half2 float2
+	#define tsr_half3 float3
+	#define tsr_half4 float4
+
+	#define tsr_half2x2 float2x2
+	#define tsr_half3x2 float3x2
+	#define tsr_half4x2 float4x2
+
+	#define tsr_half_resource    tsr_half
+	#define tsr_half2_resource   tsr_half2
+	#define tsr_half3_resource   tsr_half3
+	#define tsr_half4_resource   tsr_half4
+#endif
+
+#if CONFIG_COMPILE_FP16 && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 	#define tsr_short  int16_t
 	#define tsr_short2 int16_t2
 	#define tsr_short3 int16_t3
@@ -71,10 +96,6 @@
 	#define tsr_ushort2 uint16_t2
 	#define tsr_ushort3 uint16_t3
 	#define tsr_ushort4 uint16_t4
-
-	#define tsr_half2x2 half2x2
-	#define tsr_half3x2 half3x2
-	#define tsr_half4x2 half4x2
 
 	#define tsr_short2x2 int16_t2x2
 	#define tsr_short3x2 int16_t3x2
@@ -88,19 +109,10 @@
 	#define as_tsr_ushort(x) asuint16(x)
 	#define as_tsr_half(x)   asfloat16(x)
 
-	#define tsr_half_resource    half_resource
-	#define tsr_half2_resource   half2_resource
-	#define tsr_half3_resource   half3_resource
-	#define tsr_half4_resource   half4_resource
 	#define tsr_ushort_resource  ushort_resource
 	#define tsr_ushort2_resource ushort2_resource
 
 #else
-	#define tsr_half  float
-	#define tsr_half2 float2
-	#define tsr_half3 float3
-	#define tsr_half4 float4
-
 	#define tsr_short  int
 	#define tsr_short2 int2
 	#define tsr_short3 int3
@@ -111,10 +123,6 @@
 	#define tsr_ushort3 uint3
 	#define tsr_ushort4 uint4
 
-	#define tsr_half2x2 float2x2
-	#define tsr_half3x2 float3x2
-	#define tsr_half4x2 float4x2
-
 	#define tsr_short2x2 int2x2
 	#define tsr_short3x2 int3x2
 	#define tsr_short4x2 int4x2
@@ -123,14 +131,52 @@
 	#define tsr_ushort3x2 uint3x2
 	#define tsr_ushort4x2 uint4x2
 	
-	#define as_tsr_short(x)  asint(x)
-	#define as_tsr_ushort(x) asuint(x)
-	#define as_tsr_half(x)   asfloat(x)
+	#if CONFIG_COMPILE_FP16
+		// Float16-only platforms without int16/uint16: use f32tof16 / f16tof32 for half bit conversions.
+		half  as_tsr_half_emulated(uint  x) { return half (f16tof32(x)); }
+		half2 as_tsr_half_emulated(uint2 x) { return half2(f16tof32(x)); }
+		half3 as_tsr_half_emulated(uint3 x) { return half3(f16tof32(x)); }
+		half4 as_tsr_half_emulated(uint4 x) { return half4(f16tof32(x)); }
+		half  as_tsr_half_emulated(int   x) { return half (f16tof32(asuint(x))); }
+		half2 as_tsr_half_emulated(int2  x) { return half2(f16tof32(asuint(x))); }
+		half3 as_tsr_half_emulated(int3  x) { return half3(f16tof32(asuint(x))); }
+		half4 as_tsr_half_emulated(int4  x) { return half4(f16tof32(asuint(x))); }
 
-	#define tsr_half_resource    tsr_half
-	#define tsr_half2_resource   tsr_half2
-	#define tsr_half3_resource   tsr_half3
-	#define tsr_half4_resource   tsr_half4
+		uint  as_tsr_ushort_emulated(half  x) { return f32tof16(float (x)); }
+		uint2 as_tsr_ushort_emulated(half2 x) { return f32tof16(float2(x)); }
+		uint3 as_tsr_ushort_emulated(half3 x) { return f32tof16(float3(x)); }
+		uint4 as_tsr_ushort_emulated(half4 x) { return f32tof16(float4(x)); }
+		uint  as_tsr_ushort_emulated(int   x) { return asuint(x); }
+		uint2 as_tsr_ushort_emulated(int2  x) { return asuint(x); }
+		uint3 as_tsr_ushort_emulated(int3  x) { return asuint(x); }
+		uint4 as_tsr_ushort_emulated(int4  x) { return asuint(x); }
+		uint  as_tsr_ushort_emulated(uint  x) { return x; }
+		uint2 as_tsr_ushort_emulated(uint2 x) { return x; }
+		uint3 as_tsr_ushort_emulated(uint3 x) { return x; }
+		uint4 as_tsr_ushort_emulated(uint4 x) { return x; }
+
+		int  as_tsr_short_emulated(half  x) { return asint(f32tof16(float (x))); }
+		int2 as_tsr_short_emulated(half2 x) { return asint(f32tof16(float2(x))); }
+		int3 as_tsr_short_emulated(half3 x) { return asint(f32tof16(float3(x))); }
+		int4 as_tsr_short_emulated(half4 x) { return asint(f32tof16(float4(x))); }
+		int  as_tsr_short_emulated(uint  x) { return asint(x); }
+		int2 as_tsr_short_emulated(uint2 x) { return asint(x); }
+		int3 as_tsr_short_emulated(uint3 x) { return asint(x); }
+		int4 as_tsr_short_emulated(uint4 x) { return asint(x); }
+		int  as_tsr_short_emulated(int   x) { return x; }
+		int2 as_tsr_short_emulated(int2  x) { return x; }
+		int3 as_tsr_short_emulated(int3  x) { return x; }
+		int4 as_tsr_short_emulated(int4  x) { return x; }
+
+		#define as_tsr_short(x)  as_tsr_short_emulated(x)
+		#define as_tsr_ushort(x) as_tsr_ushort_emulated(x)
+		#define as_tsr_half(x)   as_tsr_half_emulated(x)
+	#else
+		#define as_tsr_short(x)  asint(x)
+		#define as_tsr_ushort(x) asuint(x)
+		#define as_tsr_half(x)   asfloat(x)
+	#endif
+
 	#define tsr_ushort_resource  tsr_ushort
 	#define tsr_ushort2_resource tsr_ushort2
 
@@ -232,6 +278,7 @@ uint2 sign_bit(float2 x)
 
 #if PLATFORM_SUPPORTS_REAL_TYPES
 
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
 uint16_t sign_bit(half x)
 {
     return asuint16(x) >> uint16_t(15);
@@ -241,6 +288,17 @@ uint16_t2 sign_bit(half2 x)
 {
     return asuint16(x) >> uint16_t(15);
 }
+#else
+uint sign_bit(half x)
+{
+    return sign_bit(float(x));
+}
+
+uint2 sign_bit(half2 x)
+{
+    return sign_bit(float2(x));
+}
+#endif
 
 #endif
 
@@ -314,7 +372,7 @@ tsr_short2x2 InvalidateOutputPixelPos(tsr_short2x2 PixelPos, uint2 ViewportMax)
 	tsr_short2x2 Subtract = dpv_sub(tsr_short2(ViewportMax - 1), PixelPos);
 	tsr_ushort2 Override = tsr_ushort2(Subtract[0] | Subtract[1]);
 
-	#if CONFIG_COMPILE_FP16
+	#if CONFIG_COMPILE_FP16 && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 		PixelPos[0] |= -tsr_short2((Override & uint16_t(0x8000)) >> 15);
 	#else
 		PixelPos[0] |= -tsr_short2((Override & uint(0x80000000)) >> 31);
@@ -337,7 +395,7 @@ tsr_short2 InvalidateOutputPixelPos(tsr_short2 PixelPos, uint2 ViewportMax)
 	tsr_short2 Subtract = tsr_short2(ViewportMax - 1) - PixelPos;
 	tsr_ushort Override = tsr_ushort(Subtract.x | Subtract.y);
 
-	#if CONFIG_COMPILE_FP16
+	#if CONFIG_COMPILE_FP16 && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 		PixelPos.x |= -tsr_short((Override & uint16_t(0x8000)) >> 15);
 	#else
 		PixelPos.x |= -tsr_short((Override & uint(0x80000000)) >> 31);
@@ -401,7 +459,7 @@ float4 SafeRcp(float4 x)
 
 CALL_SITE_DEBUGLOC
 half SafeRcp(half x)
-#if PLATFORM_GPU_ARCH >= PLATFORM_GPU_ARCH_AMD_RDNA_2 && PLATFORM_GPU_ARCH <= PLATFORM_GPU_ARCH_AMD_LATTEST
+#if PLATFORM_GPU_ARCH >= PLATFORM_GPU_ARCH_AMD_RDNA_2 && PLATFORM_GPU_ARCH <= PLATFORM_GPU_ARCH_AMD_LATTEST && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 {
 	// If x=0.0, then MaxHalfFloat * 0.0 = 0.0
 	return min(rcp(x), half(MaxHalfFloat)) * saturate(x * asfloat16(uint16_t(0x7C00)));
@@ -414,7 +472,7 @@ half SafeRcp(half x)
 
 CALL_SITE_DEBUGLOC
 half2 SafeRcp(half2 x)
-#if PLATFORM_GPU_ARCH >= PLATFORM_GPU_ARCH_AMD_RDNA_2 && PLATFORM_GPU_ARCH <= PLATFORM_GPU_ARCH_AMD_LATTEST
+#if PLATFORM_GPU_ARCH >= PLATFORM_GPU_ARCH_AMD_RDNA_2 && PLATFORM_GPU_ARCH <= PLATFORM_GPU_ARCH_AMD_LATTEST && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 {
 	// If x=0.0, then MaxHalfFloat * 0.0 = 0.0
 	return min(rcp(x), half(MaxHalfFloat)) * saturate(x * asfloat16(uint16_t(0x7C00)));
@@ -427,7 +485,7 @@ half2 SafeRcp(half2 x)
 
 CALL_SITE_DEBUGLOC
 half3 SafeRcp(half3 x)
-#if PLATFORM_GPU_ARCH >= PLATFORM_GPU_ARCH_AMD_RDNA_2 && PLATFORM_GPU_ARCH <= PLATFORM_GPU_ARCH_AMD_LATTEST
+#if PLATFORM_GPU_ARCH >= PLATFORM_GPU_ARCH_AMD_RDNA_2 && PLATFORM_GPU_ARCH <= PLATFORM_GPU_ARCH_AMD_LATTEST && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 {
 	// If x=0.0, then MaxHalfFloat * 0.0 = 0.0
 	return min(rcp(x), half(MaxHalfFloat)) * saturate(x * asfloat16(uint16_t(0x7C00)));
@@ -440,7 +498,7 @@ half3 SafeRcp(half3 x)
 
 CALL_SITE_DEBUGLOC
 half4 SafeRcp(half4 x)
-#if PLATFORM_GPU_ARCH >= PLATFORM_GPU_ARCH_AMD_RDNA_2 && PLATFORM_GPU_ARCH <= PLATFORM_GPU_ARCH_AMD_LATTEST
+#if PLATFORM_GPU_ARCH >= PLATFORM_GPU_ARCH_AMD_RDNA_2 && PLATFORM_GPU_ARCH <= PLATFORM_GPU_ARCH_AMD_LATTEST && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 {
 	// If x=0.0, then MaxHalfFloat * 0.0 = 0.0
 	return min(rcp(x), half(MaxHalfFloat)) * saturate(x * asfloat16(uint16_t(0x7C00)));

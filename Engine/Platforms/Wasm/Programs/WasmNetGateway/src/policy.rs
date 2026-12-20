@@ -16,6 +16,8 @@ pub struct GatewayPolicy {
     pub max_datagram_bytes: usize,
     pub allow_beacon: bool,
     pub beacon_ports: Vec<u16>,
+    pub allow_trace: bool,
+    pub insights_upstream: SocketAddr,
 }
 
 impl Default for GatewayPolicy {
@@ -36,6 +38,8 @@ impl Default for GatewayPolicy {
             max_datagram_bytes: 1500,
             allow_beacon: false,
             beacon_ports: vec![14001],
+            allow_trace: false,
+            insights_upstream: SocketAddr::from((Ipv4Addr::LOCALHOST, 1981)),
         }
     }
 }
@@ -44,6 +48,7 @@ impl Default for GatewayPolicy {
 pub enum RelayTarget {
     Udp(SocketAddr),
     Beacon(u16),
+    Trace(SocketAddr),
 }
 
 impl GatewayPolicy {
@@ -134,7 +139,24 @@ impl GatewayPolicy {
                 }
                 Ok(RelayTarget::Beacon(port))
             }
-            other => Err(format!("unsupported endpoint '{other}' (expected /udp or /beacon)")),
+            "/v1/trace" => {
+                if !self.allow_trace {
+                    return Err("Unreal Insights /v1/trace relay disabled by policy (enable --allow-trace)".to_string());
+                }
+                let target = if let Some(to_param) = parsed.query_pairs().find(|(k, _)| k == "to").map(|(_, v)| v.into_owned()) {
+                    let addr: SocketAddr = to_param
+                        .parse()
+                        .map_err(|_| format!("invalid trace 'to' IP:port '{to_param}'"))?;
+                    if !self.is_udp_target_allowed(addr) {
+                        return Err(format!("trace upstream {addr} denied by gateway CIDR/port allowlist"));
+                    }
+                    addr
+                } else {
+                    self.insights_upstream
+                };
+                Ok(RelayTarget::Trace(target))
+            }
+            other => Err(format!("unsupported endpoint '{other}' (expected /udp, /beacon, or /v1/trace)")),
         }
     }
 }

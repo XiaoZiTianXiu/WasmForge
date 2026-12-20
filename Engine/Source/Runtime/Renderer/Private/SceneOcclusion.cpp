@@ -117,7 +117,7 @@ int32 FOcclusionQueryHelpers::GetNumBufferedFrames(ERHIFeatureLevel::Type Featur
 	{
 		NumExtraMobileFrames++; // the mobile renderer just doesn't do much after the basepass, and hence it will be asking for the query results almost immediately; the results can't possibly be ready in 1 frame.
 		
-		bool bNeedsAnotherExtraMobileFrame = IsVulkanPlatform(ShaderPlatform) || IsMetalPlatform(ShaderPlatform) || IsOpenGLPlatform(ShaderPlatform);
+		bool bNeedsAnotherExtraMobileFrame = IsVulkanPlatform(ShaderPlatform) || IsMetalPlatform(ShaderPlatform) || IsOpenGLPlatform(ShaderPlatform) || IsWebGPUShaderPlatform(ShaderPlatform);
 		bNeedsAnotherExtraMobileFrame = bNeedsAnotherExtraMobileFrame || IsVulkanMobileSM5Platform(ShaderPlatform) || IsMetalMobileSM5Platform(ShaderPlatform);
 		bNeedsAnotherExtraMobileFrame = bNeedsAnotherExtraMobileFrame || FDataDrivenShaderPlatformInfo::GetNeedsExtraMobileFrames(ShaderPlatform);
 		bNeedsAnotherExtraMobileFrame = bNeedsAnotherExtraMobileFrame && IsRunningRHIInSeparateThread();
@@ -789,6 +789,9 @@ static void ExecutePlanarReflectionOcclusionQuery(FRHICommandList& RHICmdList, u
 FHZBOcclusionTester::FHZBOcclusionTester()
 	: ResultsBuffer(nullptr)
 	, ResultsBufferRowPitch(0)
+	, ActiveReadSlot(INDEX_NONE)
+	, LastMappedFrameNumber(0)
+	, bHasMappedFrame(false)
 {
 	SetInvalidFrameNumber();
 }
@@ -822,16 +825,33 @@ void FHZBOcclusionTester::InitRHI(FRHICommandListBase& RHICmdList)
 {
 	if (GetFeatureLevel() >= ERHIFeatureLevel::SM5)
 	{
-		ResultsReadback.Reset(new FRHIGPUTextureReadback(TEXT("HZBGPUReadback")));
+		for (FHZBReadbackSlot& Slot : ReadbackSlots)
+		{
+			Slot.Readback.Reset(new FRHIGPUTextureReadback(TEXT("HZBGPUReadback")));
+			Slot.FrameNumber = InvalidFrameNumber;
+			Slot.bSubmitted = false;
+		}
 	}
+	ActiveReadSlot = INDEX_NONE;
 }
 
 void FHZBOcclusionTester::ReleaseRHI()
 {
 	if (GetFeatureLevel() >= ERHIFeatureLevel::SM5)
 	{
-		ResultsReadback.Reset();
+		for (FHZBReadbackSlot& Slot : ReadbackSlots)
+		{
+			Slot.Readback.Reset();
+			Slot.FrameNumber = InvalidFrameNumber;
+			Slot.bSubmitted = false;
+		}
 	}
+	ActiveReadSlot = INDEX_NONE;
+	ResultsBuffer = nullptr;
+	ResultsBufferRowPitch = 0;
+	LastMappedFrameNumber = 0;
+	bHasMappedFrame = false;
+	SetInvalidFrameNumber();
 }
 
 uint32 FHZBOcclusionTester::AddBounds( const FVector& BoundsCenter, const FVector& BoundsExtent )
@@ -845,42 +865,94 @@ uint32 FHZBOcclusionTester::AddBounds( const FVector& BoundsCenter, const FVecto
 
 void FHZBOcclusionTester::MapResults(FRHICommandListImmediate& RHICmdList)
 {
-	check( !ResultsBuffer );
+	check(!ResultsBuffer);
+	check(ActiveReadSlot == INDEX_NONE);
 
-	if (!IsInvalidFrame() )
+	int32 BestSlot = INDEX_NONE;
+	uint32 BestFrame = 0;
+
+	for (int32 SlotIndex = 0; SlotIndex < UE_ARRAY_COUNT(ReadbackSlots); ++SlotIndex)
 	{
-		// RHIMapStagingSurface will block until the results are ready (from the previous frame) so we need to consider this RT idle time
-		FRenderThreadIdleScope IdleScope(ERenderThreadIdleTypes::WaitingForGPUQuery);
+		FHZBReadbackSlot& Slot = ReadbackSlots[SlotIndex];
+		if (!Slot.bSubmitted || !Slot.Readback.IsValid() || !Slot.Readback->IsReady())
+		{
+			continue;
+		}
 
-		SCOPED_GPU_MASK(RHICmdList, ResultsReadback->GetLastCopyGPUMask());
+		// Only retire slots once ready so in-flight GPU copies are never overwritten prematurely.
+		if (bHasMappedFrame && static_cast<int32>(Slot.FrameNumber - LastMappedFrameNumber) <= 0)
+		{
+			Slot.bSubmitted = false;
+			Slot.FrameNumber = InvalidFrameNumber;
+			continue;
+		}
+
+		if (BestSlot == INDEX_NONE || static_cast<int32>(Slot.FrameNumber - BestFrame) > 0)
+		{
+			BestSlot = SlotIndex;
+			BestFrame = Slot.FrameNumber;
+		}
+	}
+
+	if (BestSlot != INDEX_NONE)
+	{
+		// Retire any older ready slots so subsequent frames never regress backwards.
+		for (int32 SlotIndex = 0; SlotIndex < UE_ARRAY_COUNT(ReadbackSlots); ++SlotIndex)
+		{
+			if (SlotIndex != BestSlot && ReadbackSlots[SlotIndex].bSubmitted && ReadbackSlots[SlotIndex].Readback.IsValid() && ReadbackSlots[SlotIndex].Readback->IsReady() && static_cast<int32>(ReadbackSlots[SlotIndex].FrameNumber - BestFrame) <= 0)
+			{
+				ReadbackSlots[SlotIndex].bSubmitted = false;
+				ReadbackSlots[SlotIndex].FrameNumber = InvalidFrameNumber;
+			}
+		}
+
+		FHZBReadbackSlot& Slot = ReadbackSlots[BestSlot];
+		SCOPED_GPU_MASK(RHICmdList, Slot.Readback->GetLastCopyGPUMask());
 
 		int32 ResultBufferHeight = 0;
 		ResultsBufferRowPitch = 0;
-		ResultsBuffer = reinterpret_cast<const uint8*>(ResultsReadback->Lock(ResultsBufferRowPitch, &ResultBufferHeight));
+		ResultsBuffer = reinterpret_cast<const uint8*>(Slot.Readback->Lock(ResultsBufferRowPitch, &ResultBufferHeight));
 		if (ResultsBuffer)
 		{
 			check(ResultsBufferRowPitch >= SizeX);
 			check(ResultBufferHeight >= SizeY);
+			ActiveReadSlot = BestSlot;
+			LastMappedFrameNumber = BestFrame;
+			bHasMappedFrame = true;
+			SetValidFrameNumber(BestFrame);
+		}
+		else
+		{
+			Slot.bSubmitted = false;
+			Slot.FrameNumber = InvalidFrameNumber;
 		}
 	}
-	
-	// Can happen because of device removed, we might crash later but this occlusion culling system can behave gracefully.
-	// It also happens if Submit has not been called yet, which can occur if there are no primitives in the scene.
-	if( ResultsBuffer == nullptr )
+
+	// Non-blocking fallback when no readback slot is ready yet (or on Lock failure).
+	if (ResultsBuffer == nullptr)
 	{
 		static uint8 FirstFrameBuffer[] = { 255 };
 		ResultsBuffer = FirstFrameBuffer;
+		ResultsBufferRowPitch = 0;
+		ActiveReadSlot = INDEX_NONE;
 		SetInvalidFrameNumber();
 	}
 }
 
 void FHZBOcclusionTester::UnmapResults(FRHICommandListImmediate& RHICmdList)
 {
-	check( ResultsBuffer );
-	if(!IsInvalidFrame())
+	check(ResultsBuffer);
+	if (ActiveReadSlot != INDEX_NONE)
 	{
-		SCOPED_GPU_MASK(RHICmdList, ResultsReadback->GetLastCopyGPUMask());
-		ResultsReadback->Unlock();
+		FHZBReadbackSlot& Slot = ReadbackSlots[ActiveReadSlot];
+		if (Slot.Readback.IsValid())
+		{
+			SCOPED_GPU_MASK(RHICmdList, Slot.Readback->GetLastCopyGPUMask());
+			Slot.Readback->Unlock();
+		}
+		Slot.bSubmitted = false;
+		Slot.FrameNumber = InvalidFrameNumber;
+		ActiveReadSlot = INDEX_NONE;
 	}
 	ResultsBuffer = nullptr;
 }
@@ -954,8 +1026,20 @@ void FHZBOcclusionTester::Submit(FRDGBuilder& GraphBuilder, const FViewInfo& Vie
 	RDG_EVENT_SCOPE(GraphBuilder, "SubmitHZB");
 
 	FSceneViewState* ViewState = (FSceneViewState*)View.State;
-	if( !ViewState )
+	if (!ViewState)
 	{
+		Primitives.Reset();
+		return;
+	}
+
+	const uint32 CurrentFrameNumber = ViewState->OcclusionFrameCounter;
+	const uint32 WriteSlotIndex = CurrentFrameNumber % UE_ARRAY_COUNT(ReadbackSlots);
+	FHZBReadbackSlot& WriteSlot = ReadbackSlots[WriteSlotIndex];
+
+	if (!WriteSlot.Readback.IsValid() || (WriteSlot.bSubmitted && !WriteSlot.Readback->IsReady()))
+	{
+		// Slot is still in-flight on the GPU; skip copy rather than stalling.
+		Primitives.Reset();
 		return;
 	}
 
@@ -1060,7 +1144,9 @@ void FHZBOcclusionTester::Submit(FRDGBuilder& GraphBuilder, const FViewInfo& Vie
 	}
 
 	// Transfer memory GPU -> CPU
-	AddEnqueueCopyPass(GraphBuilder, ResultsReadback.Get(), ResultsTextureGPU);
+	WriteSlot.FrameNumber = CurrentFrameNumber;
+	WriteSlot.bSubmitted = true;
+	AddEnqueueCopyPass(GraphBuilder, WriteSlot.Readback.Get(), ResultsTextureGPU);
 }
 
 static void TrimAllOcclusionHistory(TArrayView<FViewInfo> Views)
@@ -1519,7 +1605,7 @@ void FDeferredShadingSceneRenderer::RenderOcclusion(
 			PassParameters->RenderTargets.NumOcclusionQueries = NumQueriesForBatch;
 		});
 
-		PassParameters->RenderTargets.DepthStencil = FDepthStencilBinding(OcclusionDepthTexture, ERenderTargetLoadAction::ELoad, ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthRead_StencilWrite);
+		PassParameters->RenderTargets.DepthStencil = FDepthStencilBinding(OcclusionDepthTexture, ERenderTargetLoadAction::ELoad, ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthRead_StencilRead);
 
 		RDG_EVENT_SCOPE_STAT(GraphBuilder, BeginOcclusionTests, "BeginOcclusionTests");
 

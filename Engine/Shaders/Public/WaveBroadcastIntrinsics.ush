@@ -301,6 +301,8 @@ bool4 WaveBroadcast(const FWaveBroadcastSettings Settings, bool4 v)
 
 #if PLATFORM_SUPPORTS_REAL_TYPES
 
+#if PLATFORM_SUPPORTS_REAL_INT16_TYPES
+
 CALL_SITE_DEBUGLOC
 uint16_t WaveBroadcast(const FWaveBroadcastSettings Settings, uint16_t x)
 {
@@ -394,6 +396,40 @@ half4 WaveBroadcast(const FWaveBroadcastSettings Settings, half4 v)
 {
 	return asfloat16(WaveBroadcast(Settings, asuint16(v)));
 }
+
+#else // !PLATFORM_SUPPORTS_REAL_INT16_TYPES
+
+CALL_SITE_DEBUGLOC
+half WaveBroadcast(const FWaveBroadcastSettings Settings, half x)
+{
+	return half(f16tof32(WaveBroadcast(Settings, f32tof16(float(x)))));
+}
+
+CALL_SITE_DEBUGLOC
+half2 WaveBroadcast(const FWaveBroadcastSettings Settings, half2 v)
+{
+	uint vu = f32tof16(float(v.x)) | (f32tof16(float(v.y)) << 16u);
+	uint bvu = WaveBroadcast(Settings, vu);
+	return half2(half(f16tof32(bvu)), half(f16tof32(bvu >> 16u)));
+}
+
+CALL_SITE_DEBUGLOC
+half3 WaveBroadcast(const FWaveBroadcastSettings Settings, half3 v)
+{
+	return half3(
+		WaveBroadcast(Settings, v.xy),
+		WaveBroadcast(Settings, v.z));
+}
+
+CALL_SITE_DEBUGLOC
+half4 WaveBroadcast(const FWaveBroadcastSettings Settings, half4 v)
+{
+	return half4(
+		WaveBroadcast(Settings, v.xy),
+		WaveBroadcast(Settings, v.zw));
+}
+
+#endif // PLATFORM_SUPPORTS_REAL_INT16_TYPES
 
 #endif // PLATFORM_SUPPORTS_REAL_TYPES
 

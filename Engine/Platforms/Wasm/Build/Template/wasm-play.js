@@ -310,7 +310,52 @@ function failKind(kind, detail) {
   cardLead = lead && lead.file ? lead.text : '';
   // (a GPU, memory or connection stop has its own cause: a file report that comes later does not lead its card)
   gameStopped = kind !== 'device-lost' && kind !== 'out-of-memory' && kind !== 'network';
+  if (kind === 'out-of-memory' || kind === 'device-lost') {
+    showMemoryRecoveryActions(kind);
+  }
   crashReport(kind, String(detail || ''));
+}
+
+// WasmForge: localized OOM / WebGPU device-lost recovery actions (Safe Mode & Clear OPFS Cache)
+// without triggering unbounded auto-reload loops.
+function showMemoryRecoveryActions(kind) {
+  const text = $('error-text');
+  if (!text || $('wf-recovery-actions')) return;
+  const isZh = typeof navigator !== 'undefined' && /^zh/i.test(navigator.language || '');
+  const row = document.createElement('div');
+  row.className = 'row';
+  row.id = 'wf-recovery-actions';
+  row.style.gap = '8px';
+  row.style.marginTop = '12px';
+
+  const safeBtn = document.createElement('button');
+  safeBtn.type = 'button';
+  safeBtn.className = 'button primary';
+  safeBtn.textContent = isZh ? '安全模式重启（低显存前向渲染）' : T('Restart in Safe Mode (Forward + MemoryGuard)');
+  safeBtn.addEventListener('click', () => {
+    try {
+      const next = new URL(location.href);
+      next.searchParams.set('tier', 'forward');
+      next.searchParams.set('memguard', '1');
+      location.href = next.toString();
+    } catch (e) { location.reload(); }
+  });
+  row.appendChild(safeBtn);
+
+  if (window.ueOpfsCache && typeof window.ueOpfsCache.clear === 'function') {
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'button';
+    clearBtn.textContent = isZh ? '清理 OPFS 缓存并重试' : T('Clear OPFS Cache & Retry');
+    clearBtn.addEventListener('click', async () => {
+      clearBtn.disabled = true;
+      try { await window.ueOpfsCache.clear(); } catch (e) {}
+      location.reload();
+    });
+    row.appendChild(clearBtn);
+  }
+  text.after(row);
+  console.log('PAGE WF_RECOVERY_ACTIONS shown kind=' + kind);
 }
 
 // What the stop card leads with (UE-411936: a missing file stopped the game as "The game ended with code 1." or "native code

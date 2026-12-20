@@ -809,8 +809,11 @@ class FWebGPUViewport : public FRHIViewport
 public:
 	virtual ~FWebGPUViewport() override;
 	virtual void* GetNativeWindow(void** AddParam = nullptr) const override { return WindowHandle; }
+	virtual void SetCustomPresent(FRHICustomPresent* InCustomPresent) override { CustomPresent = InCustomPresent; }
+	virtual FRHICustomPresent* GetCustomPresent() const override { return CustomPresent.GetReference(); }
 
 	void* WindowHandle = nullptr;
+	FCustomPresentRHIRef CustomPresent;
 	uint32 SizeX = 0;
 	uint32 SizeY = 0;
 	WGPUSurface Surface = nullptr;       // executor

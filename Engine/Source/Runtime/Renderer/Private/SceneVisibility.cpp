@@ -765,6 +765,63 @@ static FAutoConsoleVariableRef CVarMinScreenBoundsRadiusRuntimeReflection(
 
 ///////////////////////////////////////////////////////////////////////////////
 
+static int32 GWasmOpaqueFogDistanceCull = PLATFORM_WASM ? 1 : 0;
+static FAutoConsoleVariableRef CVarWasmOpaqueFogDistanceCull(
+	TEXT("r.Wasm.OpaqueFogDistanceCull"),
+	GWasmOpaqueFogDistanceCull,
+	TEXT("Conservatively cull non-background primitives whose closest/highest bounding point lies behind >=99.8% opaque ExponentialHeightFog (optical depth >= 9.0)."),
+	ECVF_RenderThreadSafe
+);
+
+static float ComputeConservativeHeightFogOpticalDepth(
+	const FExponentialHeightFogSceneInfo& FogInfo,
+	const FVector& CameraPos,
+	const FBoxSphereBounds& Bounds,
+	float ClosestDist)
+{
+	const float MaxObserverHeightDiff = 65536.0f;
+	float MaxObserverHeight = FLT_MAX;
+	for (int32 i = 0; i < FExponentialHeightFogSceneInfo::NumFogs; ++i)
+	{
+		if (FogInfo.FogData[i].Density > 0.0f)
+		{
+			MaxObserverHeight = FMath::Min(MaxObserverHeight, FogInfo.FogData[i].Height + MaxObserverHeightDiff);
+		}
+	}
+	const float ObserverZ = FMath::Min(float(CameraPos.Z), MaxObserverHeight);
+	// Use the highest point on the primitive bounds to conservatively underestimate height-fog density.
+	const float TargetZ = float(Bounds.Origin.Z + Bounds.BoxExtent.Z);
+	const float RayLength = FMath::Max(0.0f, ClosestDist - FMath::Max(0.0f, FogInfo.StartDistance));
+	if (RayLength <= 1.0f)
+	{
+		return 0.0f;
+	}
+	const float RayDirZ = TargetZ - ObserverZ;
+	float SharedIntegral = 0.0f;
+	for (int32 i = 0; i < FExponentialHeightFogSceneInfo::NumFogs; ++i)
+	{
+		const float Density = FogInfo.FogData[i].Density;
+		if (Density <= 0.0f)
+		{
+			continue;
+		}
+		const float Falloff = FogInfo.FogData[i].HeightFalloff;
+		const float OriginExp = FMath::Clamp(-Falloff * (ObserverZ - FogInfo.FogData[i].Height), -125.0f, 126.0f);
+		const float OriginTerm = Density * FMath::Pow(2.0f, OriginExp);
+		const float FalloffT = Falloff * RayDirZ;
+		if (FMath::Abs(FalloffT) > 0.01f)
+		{
+			const float ClampedT = FMath::Clamp(FalloffT, -125.0f, 126.0f);
+			SharedIntegral += OriginTerm * (1.0f - FMath::Pow(2.0f, -ClampedT)) / ClampedT;
+		}
+		else
+		{
+			SharedIntegral += OriginTerm;
+		}
+	}
+	return FMath::Max(0.0f, SharedIntegral * RayLength);
+}
+
 inline void ComputeDistances(const FPrimitiveBounds& Bounds, const FVector& ViewOriginForDistanceCulling, float& OutClosestDistSq, float& OutFurthestDistSq)
 {
 	float Dist = (Bounds.BoxSphereBounds.Origin - ViewOriginForDistanceCulling).Length();
@@ -934,6 +991,24 @@ static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFl
 #endif
 
 	const float MinScreenBoundsRadiusSquared = ScreenVisibilityGetMinScreenBoundsRadiusSquared(View);
+	const FExponentialHeightFogSceneInfo* OpaqueFogInfo = nullptr;
+	if (GWasmOpaqueFogDistanceCull != 0
+		&& !View.bIsSceneCapture
+		&& !View.IsRuntimeReflectionCapture()
+		&& View.IsPerspectiveProjection()
+		&& View.Family->EngineShowFlags.Fog
+		&& Scene.ExponentialFogs.Num() > 0)
+	{
+		const FExponentialHeightFogSceneInfo& CandidateFog = Scene.ExponentialFogs[0];
+		if (CandidateFog.bRenderInMainPass
+			&& CandidateFog.FogMaxOpacity >= 0.995f
+			&& CandidateFog.FogCutoffDistance <= 0.0f
+			&& CandidateFog.EndDistance <= 0.0f
+			&& (CandidateFog.FogData[0].Density > 0.0f || CandidateFog.FogData[1].Density > 0.0f))
+		{
+			OpaqueFogInfo = &CandidateFog;
+		}
+	}
 
 	for (int32 WordIndex = TaskWordOffset; WordIndex < TaskWordOffset + int32(TaskConfig.FrustumCull.NumWordsPerTask) && WordIndex * NumBitsPerDWORD < BitArrayNumInner; WordIndex++)
 	{
@@ -1023,6 +1098,20 @@ static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFl
 				if (bIsVisible && IsScreenSizeCullingElligible(View, Bounds.BoxSphereBounds, MinScreenBoundsRadiusSquared))
 				{
 					bIsVisible = !IsScreenSizeCulled(View, Bounds.BoxSphereBounds, MinScreenBoundsRadiusSquared);
+				}
+
+				// Conservative opaque height-fog distance culling (only when >=99.8% opaque fog covers the closest/highest bound point)
+				if (bIsVisible && OpaqueFogInfo != nullptr && Bounds.BoxSphereBounds.SphereRadius < 5000000.0f)
+				{
+					const float DistToCenter = float((Bounds.BoxSphereBounds.Origin - ViewOriginForDistanceCulling).Length());
+					const float ClosestDist = DistToCenter - float(Bounds.BoxSphereBounds.SphereRadius);
+					if (ClosestDist > FMath::Max(50000.0f, OpaqueFogInfo->StartDistance))
+					{
+						if (ComputeConservativeHeightFogOpticalDepth(*OpaqueFogInfo, ViewOriginForDistanceCulling, Bounds.BoxSphereBounds, ClosestDist) >= 9.0f)
+						{
+							bIsVisible = false;
+						}
+					}
 				}
 
 				// Distance cull if frustum cull passed
@@ -2866,10 +2955,14 @@ bool FGPUOcclusionPacket::OcclusionCullPrimitive(VisitorType& Visitor, FOcclusio
 						}
 				else if (OcclusionState.bHZBOcclusion)
 				{
-					if (HZBOcclusionTests.IsValidFrame(PrimitiveOcclusionHistory->LastTestFrameNumber))
+					if (HZBOcclusionTests.HasValidResults())
 					{
-						bIsOccluded = !HZBOcclusionTests.IsVisible(PrimitiveOcclusionHistory->HZBTestIndex);
-						bOcclusionStateIsDefinite = true;
+						const uint32 HistoryIndex = HZBOcclusionTests.GetValidFrameNumber() % FOcclusionQueryHelpers::MaxBufferedOcclusionFrames;
+						if (HZBOcclusionTests.IsValidFrame(PrimitiveOcclusionHistory->LastTestFrameNumber[HistoryIndex]))
+						{
+							bIsOccluded = !HZBOcclusionTests.IsVisible(PrimitiveOcclusionHistory->HZBTestIndex[HistoryIndex]);
+							bOcclusionStateIsDefinite = true;
+						}
 					}
 				}
 				else
@@ -3026,7 +3119,8 @@ bool FGPUOcclusionPacket::OcclusionCullPrimitive(VisitorType& Visitor, FOcclusio
 
 			if (bAllowBoundsTest)
 			{
-				PrimitiveOcclusionHistory->LastTestFrameNumber = OcclusionFrameCounter;
+				const uint32 HistoryIndex = OcclusionFrameCounter % FOcclusionQueryHelpers::MaxBufferedOcclusionFrames;
+				PrimitiveOcclusionHistory->LastTestFrameNumber[HistoryIndex] = OcclusionFrameCounter;
 
 				if (bUseOcclusionFeedback)
 				{

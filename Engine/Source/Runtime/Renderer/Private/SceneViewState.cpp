@@ -94,7 +94,15 @@ static uint64 GetBufferReadbackGPUSizeBytes(const FRHIGPUBufferReadback* BufferR
 
 uint64 FHZBOcclusionTester::GetGPUSizeBytes(bool bLogSizes) const
 {
-	return ResultsReadback.IsValid() ? GetTextureReadbackGPUSizeBytes(ResultsReadback.Get(), bLogSizes) : 0;
+	uint64 TotalSize = 0;
+	for (const FHZBReadbackSlot& Slot : ReadbackSlots)
+	{
+		if (Slot.Readback.IsValid())
+		{
+			TotalSize += GetTextureReadbackGPUSizeBytes(Slot.Readback.Get(), bLogSizes);
+		}
+	}
+	return TotalSize;
 }
 
 uint64 FPersistentSkyAtmosphereData::GetGPUSizeBytes(bool bLogSizes) const

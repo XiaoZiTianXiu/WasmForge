@@ -122,7 +122,7 @@ static EPixelFormat GetUnorderedAccessViewFormat(EPixelFormat InFormat)
 		return GRHISupportsUAVFormatAliasing ? GetBlockCompressedFormatUAVAliasFormat(InFormat) : PF_Unknown;
 	}
 
-	if (InFormat == PF_B5G5R5A1_UNORM || InFormat == PF_R5G6B5_UNORM)
+	if (InFormat == PF_B5G5R5A1_UNORM || InFormat == PF_R5G6B5_UNORM || !UE::PixelFormat::HasCapabilities(InFormat, EPixelFormatCapabilities::UAV))
 	{
 		return PF_Unknown;
 	}
@@ -137,6 +137,12 @@ EPixelFormat RemapVirtualTexturePhysicalSpaceFormat(EPixelFormat InFormat)
 		// FIXME: Mobile/Android OpenGL can't copy data between swizzled formats
 		// Always use RGBA format for both VT intermediate render targets and VT physical texture
 		// This will also make uncompressed streaming VT to have a R and B channel swapped 
+		return PF_R8G8B8A8;
+	}
+
+	if (InFormat == PF_B8G8R8A8 && IsWebGPUShaderPlatform(GMaxRHIShaderPlatform) && !UE::PixelFormat::HasCapabilities(PF_B8G8R8A8, EPixelFormatCapabilities::UAV))
+	{
+		// WebGPU guarantees storage/UAV access on PF_R8G8B8A8, while PF_B8G8R8A8 storage is optional.
 		return PF_R8G8B8A8;
 	}
 

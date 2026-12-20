@@ -270,7 +270,7 @@ tsr_half3x2 QuantizeForFloatRenderTarget(tsr_half3x2 Color, tsr_half E, const fl
 
 	#if 0
 		// NOP
-	#elif CONFIG_COMPILE_FP16
+	#elif CONFIG_COMPILE_FP16 && PLATFORM_SUPPORTS_REAL_INT16_TYPES
 	{
 		Error[0] = asfloat16(asint16(Error[0]) & uint16_t(~0x03FF));
 		Error[1] = asfloat16(asint16(Error[1]) & uint16_t(~0x03FF));
@@ -278,9 +278,9 @@ tsr_half3x2 QuantizeForFloatRenderTarget(tsr_half3x2 Color, tsr_half E, const fl
 	}
 	#else
 	{
-		Error[0] = asfloat(asuint(Error[0]) & ~0x007FFFFF);
-		Error[1] = asfloat(asuint(Error[1]) & ~0x007FFFFF);
-		Error[2] = asfloat(asuint(Error[2]) & ~0x007FFFFF);
+		Error[0] = tsr_half2(asfloat(asuint(float2(Error[0])) & ~0x007FFFFF));
+		Error[1] = tsr_half2(asfloat(asuint(float2(Error[1])) & ~0x007FFFFF));
+		Error[2] = tsr_half2(asfloat(asuint(float2(Error[2])) & ~0x007FFFFF));
 	}
 	#endif
 	

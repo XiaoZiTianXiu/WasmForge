@@ -52,12 +52,57 @@
     deltaSavedBytes: 0,
     lastReconcileMs: 0,
     lastError: '',
+    tabSlot: 0,
+    isPrimaryWriter: true,
+    peerTabs: 1,
   };
 
   let dirsPromise = null;
   let knownHashes = new Set();
   let lastFiles = [];
   let mirrorScheduled = false;
+
+  // Multi-tab lease isolation via SharedWorker (wasm-opfs-broker.js):
+  // Only the primary tab prunes obsolete OPFS hashes or mutates index.json, preventing cross-tab OPFS lock races.
+  const tabId = 'wf-' + Math.random().toString(36).slice(2, 10);
+  let brokerPort = null;
+  let brokerHeartbeat = null;
+  let leaseReadyPromise = Promise.resolve();
+  if (enabled && typeof SharedWorker === 'function') {
+    leaseReadyPromise = new Promise((resolve) => {
+      let settled = false;
+      const done = () => { if (!settled) { settled = true; resolve(); } };
+      const timer = setTimeout(done, 400);
+      try {
+        const worker = new SharedWorker('wasm-opfs-broker.js', { name: 'wasmforge-opfs-broker' });
+        brokerPort = worker.port;
+        brokerPort.onmessage = (ev) => {
+          const msg = ev && ev.data;
+          if (msg && msg.type === 'lease' && msg.scopeHash === scopeHash) {
+            stats.tabSlot = Number(msg.slotId) || 1;
+            stats.isPrimaryWriter = !!msg.isPrimaryWriter;
+            stats.peerTabs = Number(msg.peerCount) || 1;
+            clearTimeout(timer);
+            done();
+          }
+        };
+        brokerPort.start();
+        brokerPort.postMessage({ type: 'register', scopeHash, tabId });
+        brokerHeartbeat = setInterval(() => {
+          try { if (brokerPort) brokerPort.postMessage({ type: 'heartbeat', scopeHash, tabId }); } catch (e) {}
+        }, 15000);
+        window.addEventListener('pagehide', () => {
+          try {
+            if (brokerHeartbeat) clearInterval(brokerHeartbeat);
+            if (brokerPort) brokerPort.postMessage({ type: 'release', scopeHash, tabId });
+          } catch (e) {}
+        });
+      } catch (e) {
+        clearTimeout(timer);
+        done();
+      }
+    });
+  }
 
   async function openDirs() {
     if (!enabled) return null;
@@ -173,6 +218,7 @@
   // 2) Keeps every matching sha1 blob untouched and deletes only obsolete hashes from older builds.
   async function reconcile(files) {
     if (!enabled || !Array.isArray(files)) return stats;
+    await leaseReadyPromise;
     const t0 = performance.now();
     lastFiles = files.slice();
     const dirs = await openDirs();
@@ -233,17 +279,23 @@
 
     const present = new Map();
     let pruned = 0;
-    for (const bad of invalidNames) {
-      try { await dirs.blobsDir.removeEntry(bad); pruned++; } catch (e) {}
+    if (stats.isPrimaryWriter) {
+      for (const bad of invalidNames) {
+        try { await dirs.blobsDir.removeEntry(bad); pruned++; } catch (e) {}
+      }
     }
     for (const [hash, size] of existing.entries()) {
       if (!wanted.has(hash)) {
-        try { await dirs.blobsDir.removeEntry(blobName(hash)); pruned++; } catch (e) {}
+        if (stats.isPrimaryWriter) {
+          try { await dirs.blobsDir.removeEntry(blobName(hash)); pruned++; } catch (e) {}
+        }
         continue;
       }
       const expectedSize = wanted.get(hash).size;
       if (expectedSize > 0 && size !== expectedSize) {
-        try { await dirs.blobsDir.removeEntry(blobName(hash)); pruned++; } catch (e) {}
+        if (stats.isPrimaryWriter) {
+          try { await dirs.blobsDir.removeEntry(blobName(hash)); pruned++; } catch (e) {}
+        }
         continue;
       }
       present.set(hash, size);

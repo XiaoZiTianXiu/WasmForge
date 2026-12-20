@@ -7,7 +7,11 @@ uint2 PageTableSize;
 uint FirstUpdate;
 uint NumUpdates;
 
+#if COMPILER_WGSL
+Buffer<uint2> UpdateBuffer;
+#else
 Buffer<uint4> UpdateBuffer;
+#endif
 
 uint ReverseMortonCode2( uint x )
 {
@@ -39,8 +43,19 @@ void PageTableUpdateVS(
 		return;
 	}
 
+#if COMPILER_WGSL
+	// WebGPU has no hardware typed-buffer 16->32 format conversion; FPageTableUpdate is 8 bytes = 2x uint32 (4x uint16 LE).
+	uint2 UpdateWords = UpdateBuffer[ UpdateIndex ];
+	uint4 UpdatePacked = uint4(
+		UpdateWords.x & 0xffffu,
+		UpdateWords.x >> 16u,
+		UpdateWords.y & 0xffffu,
+		UpdateWords.y >> 16u
+	);
+#else
 	// UpdatePacked is R16G16B16A16_UINT
 	uint4 UpdatePacked = UpdateBuffer[ UpdateIndex ];
+#endif
 
 	uint vLevel = ( UpdatePacked.w >> 0 ) & 0xff;
 	uint vLogSize = ( UpdatePacked.w >> 8 ) & 0xff;

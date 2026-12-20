@@ -317,6 +317,10 @@ void FWebGPUDynamicRHI::RHIResizeViewport(FRHIViewport* ViewportRHI, uint32 Size
 	Viewport->BackBuffer = new FWebGPUTexture(Desc);
 	Viewport->BackBuffer->bIsBackBuffer = true;
 	Viewport->BackBuffer->Viewport = Viewport;
+	if (Viewport->CustomPresent.IsValid())
+	{
+		Viewport->CustomPresent->OnBackBufferResize();
+	}
 }
 
 FTextureRHIRef FWebGPUDynamicRHI::RHIGetViewportBackBuffer(FRHIViewport* ViewportRHI)
@@ -338,10 +342,20 @@ void FWebGPUDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 	// executor, the present could copy the back buffer to the canvas before them (Chrome, the SM5 tier without a script: the HUD
 	// pass came after the present, so the canvas never showed the HUD, and the next frame's tonemap cleared it).
 	// The back buffer is captured here: RHIResizeViewport replaces Viewport->BackBuffer on the calling thread
-	RHICmdList.EnqueueLambda(TEXT("WebGPU present"), [this, Keep = TRefCountPtr<FWebGPUViewport>(Viewport), BackBuffer = Viewport->BackBuffer, Frame](FRHICommandListBase&)
+	// WasmForge: honor FRHICustomPresent (required by WebXR / stereo HMD plugins) before presenting the default canvas surface.
+	FCustomPresentRHIRef CustomPresent = Viewport->CustomPresent;
+	const bool bLockToVsync = PresentArgs.bLockToVsync != 0;
+
+	RHICmdList.EnqueueLambda(TEXT("WebGPU present"), [this, Keep = TRefCountPtr<FWebGPUViewport>(Viewport), BackBuffer = Viewport->BackBuffer, CustomPresent, bLockToVsync, Frame](FRHICommandListBase&)
 	{
+		bool bPresentDefaultSurface = true;
+		if (CustomPresent.IsValid())
+		{
+			int32 SyncInterval = bLockToVsync ? 1 : 0;
+			bPresentDefaultSurface = CustomPresent->Present(Keep.GetReference(), *Context, SyncInterval);
+		}
 		Context->Flush();
-		GWebGPUExecutor.Enqueue([Target = Keep.GetReference(), BackBuffer, Frame]() mutable   // no reference: see ~FWebGPUViewport
+		GWebGPUExecutor.Enqueue([Target = Keep.GetReference(), BackBuffer, bPresentDefaultSurface, Frame]() mutable   // no reference: see ~FWebGPUViewport
 		{
 			// the back buffer can be the last reference (RHIResizeViewport replaces Viewport->BackBuffer): handed back although
 			// exception 1 of DeferReleaseResource's rule (WebGPUBindGroups.h) would allow dropping it
@@ -350,19 +364,22 @@ void FWebGPUDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 			{
 				UE_LOG(LogWebGPU, Display, TEXT("present frame %llu (%ux%u)"), Frame, Target->SizeX, Target->SizeY);
 			}
-#if PLATFORM_WASM
-			Target->PresentOffscreen(); // the browser presents the canvas texture when this main-thread task returns
-#endif
-			if (Target->CurrentTexture)
+			if (bPresentDefaultSurface)
 			{
-				wgpuSurfacePresent(Target->Surface);
-				if (BackBuffer && BackBuffer->DefaultView)
+#if PLATFORM_WASM
+				Target->PresentOffscreen(); // the browser presents the canvas texture when this main-thread task returns
+#endif
+				if (Target->CurrentTexture)
 				{
-					wgpuTextureViewRelease(BackBuffer->DefaultView);
-					BackBuffer->DefaultView = nullptr;
+					wgpuSurfacePresent(Target->Surface);
+					if (BackBuffer && BackBuffer->DefaultView)
+					{
+						wgpuTextureViewRelease(BackBuffer->DefaultView);
+						BackBuffer->DefaultView = nullptr;
+					}
+					wgpuTextureRelease(Target->CurrentTexture);
+					Target->CurrentTexture = nullptr;
 				}
-				wgpuTextureRelease(Target->CurrentTexture);
-				Target->CurrentTexture = nullptr;
 			}
 			Target->FramesPresented.store(Frame);
 			UE::WebGPU::OnFramePresented(Frame);   // timestamp sets carry the executor's frame
@@ -397,6 +414,10 @@ void FWebGPUDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 			wgpuQueueOnSubmittedWorkDone(GWebGPU.Queue, Callback);
 			GWebGPUExecutor.YieldAfterCurrent();
 		});
+		if (CustomPresent.IsValid())
+		{
+			CustomPresent->PostPresent();
+		}
 	});
 	// At most two frames in flight: presented and, unless -WebGPUNoGpuPacing (the old bound, for A/B runs), GPU-complete.
 	// (A measured run on an NVIDIA L4: Chrome on Linux fires onSubmittedWorkDone 50-67 ms after a

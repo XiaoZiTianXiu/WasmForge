@@ -73,9 +73,9 @@ public:
 	FRHIRenderQuery* PendingOcclusionQuery[FOcclusionQueryHelpers::MaxBufferedOcclusionFrames];
 	uint32 PendingOcclusionQueryFrames[FOcclusionQueryHelpers::MaxBufferedOcclusionFrames]; 
 
-	uint32 LastTestFrameNumber;
+	uint32 LastTestFrameNumber[FOcclusionQueryHelpers::MaxBufferedOcclusionFrames];
 	uint32 LastConsideredFrameNumber;
-	uint32 HZBTestIndex;
+	uint32 HZBTestIndex[FOcclusionQueryHelpers::MaxBufferedOcclusionFrames];
 
 	/** The last time the primitive was visible. */
 	float LastProvenVisibleTime;
@@ -139,9 +139,7 @@ public:
 	/** Initialization constructor. */
 	inline FPrimitiveOcclusionHistory(FPrimitiveComponentId InPrimitiveId, int32 SubQuery)
 		: PrimitiveId(InPrimitiveId)
-		, LastTestFrameNumber(~0u)
 		, LastConsideredFrameNumber(~0u)
-		, HZBTestIndex(0)
 		, LastProvenVisibleTime(0.0f)
 		, LastConsideredTime(0.0f)
 		, LastPixelsPercentage(0.0f)
@@ -155,14 +153,14 @@ public:
 		{
 			PendingOcclusionQuery[Index] = nullptr;
 			PendingOcclusionQueryFrames[Index] = 0;
+			LastTestFrameNumber[Index] = ~0u;
+			HZBTestIndex[Index] = 0;
 			bGroupedQuery[Index] = false;
 		}
 	}
 
 	inline FPrimitiveOcclusionHistory()
-		: LastTestFrameNumber(~0u)
-		, LastConsideredFrameNumber(~0u)
-		, HZBTestIndex(0)
+		: LastConsideredFrameNumber(~0u)
 		, LastProvenVisibleTime(0.0f)
 		, LastConsideredTime(0.0f)
 		, LastPixelsPercentage(0.0f)
@@ -176,6 +174,8 @@ public:
 		{
 			PendingOcclusionQuery[Index] = nullptr;
 			PendingOcclusionQueryFrames[Index] = 0;
+			LastTestFrameNumber[Index] = ~0u;
+			HZBTestIndex[Index] = 0;
 			bGroupedQuery[Index] = false;
 		}
 	}

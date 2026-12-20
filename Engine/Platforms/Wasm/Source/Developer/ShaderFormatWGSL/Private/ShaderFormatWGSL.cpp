@@ -3962,6 +3962,7 @@ void ModifyWGSLCompilerInput(FShaderCompilerInput& Input)
 	Input.Environment.SetDefine(TEXT("OVERRIDE_PLATFORMCOMMON_USH"), 1);
 	Input.Environment.SetDefine(TEXT("row_major"), TEXT(""));
 	Input.Environment.SetDefine(TEXT("COMPILER_SUPPORTS_ATTRIBUTES"), 1);
+	Input.Environment.SetDefine(TEXT("PLATFORM_SUPPORTS_REAL_INT16_TYPES"), 0);
 	Input.Environment.SetDefine(TEXT("PLATFORM_SUPPORTS_ROV"), 0);
 	if (Input.Environment.FullPrecisionInPS || (Input.SharedEnvironment.IsValid() && Input.SharedEnvironment->FullPrecisionInPS))
 	{
