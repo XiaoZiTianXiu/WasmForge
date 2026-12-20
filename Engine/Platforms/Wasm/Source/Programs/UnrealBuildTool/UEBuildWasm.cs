@@ -359,6 +359,10 @@ namespace UnrealBuildTool
 		{
 			return IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".js")
 				|| IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".wasm")
+				|| IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".wasm32.js")
+				|| IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".wasm32.wasm")
+				|| IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".wasm64.js")
+				|| IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".wasm64.wasm")
 				|| IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".wasm.map")
 				|| IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".symbols")
 				|| IsBuildProductName(FileName, NamePrefixes, NameSuffixes, ".a");
@@ -492,8 +496,13 @@ namespace UnrealBuildTool
 			CompileEnvironment.Definitions.Add("PRESERVE_LOG_BACKUPS_IN_SHIPPING=0");
 			CompileEnvironment.Definitions.Add("UE_ARCH_NAME=wasm64");
 			// UE_TRACE_ENABLED follows bEnableTrace (ResetTarget). A page cannot listen, so no trace control channel; LLM goes off
-			// in WasmPlatform.h (PLATFORM_SUPPORTS_LLM 0)
+			// in WasmPlatform.h (PLATFORM_SUPPORTS_LLM 0) unless -WasmLLM (WasmPlatform.bEnableLLM) opts in.
 			CompileEnvironment.Definitions.Add("UE_TRACE_ALLOW_TCP_CONTROL=0");
+			if (Target.WasmPlatform.bEnableLLM)
+			{
+				CompileEnvironment.Definitions.Add("PLATFORM_SUPPORTS_LLM=1");
+				CompileEnvironment.Definitions.Add("LLM_ENABLED_IN_CONFIG=1");
+			}
 			// No VFS mapping in the trace session event: it names the local workspace root, which would ship in the .wasm
 			CompileEnvironment.Definitions.Add("UE_TRACEAUX_VFS_PATHS=0");
 			CompileEnvironment.Definitions.Add("WASM_SSE_EMULATION=" + (Target.WasmPlatform.bSseEmulation && Target.WasmPlatform.bSimd128 ? "1" : "0"));

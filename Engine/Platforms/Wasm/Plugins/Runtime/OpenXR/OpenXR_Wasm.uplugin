@@ -1,0 +1,30 @@
+{
+	"FileVersion": 3,
+	"bIsPluginExtension": true,
+	"Modules": [
+		{
+			"Name": "OpenXRHMD",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit",
+			"PlatformDenyList": [
+				"Wasm"
+			]
+		},
+		{
+			"Name": "OpenXRInput",
+			"Type": "Runtime",
+			"LoadingPhase": "PostEngineInit",
+			"PlatformDenyList": [
+				"Wasm"
+			]
+		},
+		{
+			"Name": "OpenXRAR",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit",
+			"PlatformDenyList": [
+				"Wasm"
+			]
+		}
+	]
+}

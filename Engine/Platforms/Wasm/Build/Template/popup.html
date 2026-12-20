@@ -1,0 +1,278 @@
+<!doctype html>
+<!-- Copyright Epic Games, Inc. All Rights Reserved. -->
+<!-- Same-origin COOP/COEP-compatible secondary window shell for Wasm Multi-Window WebGPU rendering. -->
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+	<meta name="theme-color" content="#0d1117">
+	<title>%UE_TITLE%</title>
+	<style>
+		html, body { margin: 0; width: 100%; height: 100%; background: #0d1117; color: #c8c8c8; overflow: hidden; }
+		#subcanvas { display: block; width: 100vw; height: 100vh; outline: none; touch-action: none; }
+		#status { position: fixed; left: 8px; bottom: 8px; padding: 4px 8px; border-radius: 4px; background: rgba(0, 0, 0, 0.72); font: 12px/1.4 system-ui, sans-serif; color: #f0f6fc; pointer-events: none; }
+		#status[hidden] { display: none; }
+	</style>
+</head>
+<body>
+	<canvas id="subcanvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+	<div id="status" hidden></div>
+	<script>
+		(function () {
+			var params = new URLSearchParams(window.location.search || '');
+			var winId = parseInt(params.get('winId') || '0', 10);
+			var initialTitle = params.get('title') || ('Unreal Engine Window #' + winId);
+			document.title = initialTitle;
+
+			var canvas = document.getElementById('subcanvas');
+			var statusEl = document.getElementById('status');
+			if (!canvas || !(winId >= 1)) {
+				if (statusEl) {
+					statusEl.hidden = false;
+					statusEl.textContent = 'Invalid secondary window ID.';
+				}
+				return;
+			}
+
+			var channelName = 'ue-wasm-win-' + winId;
+			var channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(channelName) : null;
+			var closingFromOpener = false;
+			var closedNotified = false;
+
+			function post(msg) {
+				if (channel) {
+					try { channel.postMessage(msg); } catch (_) {}
+				}
+			}
+
+			function measureRect() {
+				var rect = typeof canvas.getBoundingClientRect === 'function'
+					? canvas.getBoundingClientRect()
+					: { left: 0, top: 0, width: window.innerWidth || 800, height: window.innerHeight || 600 };
+				var w = rect.width >= 1 ? rect.width : (window.innerWidth || 800);
+				var h = rect.height >= 1 ? rect.height : (window.innerHeight || 600);
+				var dpr = Number(window.devicePixelRatio) > 0 ? Number(window.devicePixelRatio) : 1;
+				return {
+					left: Number(rect.left) || 0,
+					top: Number(rect.top) || 0,
+					width: w,
+					height: h,
+					dpr: dpr
+				};
+			}
+
+			var initialMetrics = measureRect();
+			var initPhysW = Math.max(1, Math.min(8192, Math.round(initialMetrics.width * Math.min(4, Math.max(0.5, initialMetrics.dpr)))));
+			var initPhysH = Math.max(1, Math.min(8192, Math.round(initialMetrics.height * Math.min(4, Math.max(0.5, initialMetrics.dpr)))));
+			canvas.width = initPhysW;
+			canvas.height = initPhysH;
+
+			if (typeof canvas.transferControlToOffscreen !== 'function') {
+				if (statusEl) {
+					statusEl.hidden = false;
+					statusEl.textContent = 'OffscreenCanvas is unsupported in this browser.';
+				}
+				post({ 'type': 'error', 'id': winId, 'message': 'OffscreenCanvas unsupported' });
+				return;
+			}
+
+			var offscreen = canvas.transferControlToOffscreen();
+			if (window.opener && !window.opener.closed && typeof window.opener.postMessage === 'function') {
+				var targetOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
+					? window.location.origin
+					: '*';
+				window.opener.postMessage({
+					'type': 'ue-popup-canvas',
+					'id': winId,
+					'offscreen': offscreen,
+					'width': initialMetrics.width,
+					'height': initialMetrics.height,
+					'dpr': initialMetrics.dpr,
+					'left': initialMetrics.left,
+					'top': initialMetrics.top
+				}, targetOrigin, [offscreen]);
+			}
+
+			post({
+				'type': 'ready',
+				'id': winId,
+				'width': initialMetrics.width,
+				'height': initialMetrics.height,
+				'dpr': initialMetrics.dpr,
+				'left': initialMetrics.left,
+				'top': initialMetrics.top,
+				'focused': typeof document.hasFocus === 'function' ? !!document.hasFocus() : true
+			});
+
+			function emitResize() {
+				var m = measureRect();
+				post({
+					'type': 'resize',
+					'id': winId,
+					'width': m.width,
+					'height': m.height,
+					'dpr': m.dpr,
+					'left': m.left,
+					'top': m.top
+				});
+			}
+
+			if (typeof ResizeObserver === 'function') {
+				try {
+					var ro = new ResizeObserver(emitResize);
+					ro.observe(canvas);
+				} catch (_) {}
+			}
+			window.addEventListener('resize', emitResize);
+
+			var dprMediaQuery = null;
+			function watchDpr() {
+				if (typeof window.matchMedia !== 'function') { return; }
+				try {
+					if (dprMediaQuery && typeof dprMediaQuery.removeEventListener === 'function') {
+						dprMediaQuery.removeEventListener('change', onDprChange);
+					}
+					dprMediaQuery = window.matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)');
+					if (dprMediaQuery && typeof dprMediaQuery.addEventListener === 'function') {
+						dprMediaQuery.addEventListener('change', onDprChange);
+					}
+				} catch (_) {}
+			}
+			function onDprChange() {
+				emitResize();
+				watchDpr();
+			}
+			watchDpr();
+
+			function onFocusChanged(focused) {
+				post({
+					'type': 'focus',
+					'id': winId,
+					'focused': !!focused
+				});
+			}
+			window.addEventListener('focus', function () { onFocusChanged(true); });
+			window.addEventListener('blur', function () { onFocusChanged(false); });
+
+			['mousedown', 'mouseup', 'mousemove', 'dblclick'].forEach(function (evName) {
+				var target = (evName === 'mouseup' || evName === 'mousemove') ? window : canvas;
+				target.addEventListener(evName, function (e) {
+					if (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) { return; }
+					if (evName === 'mousedown' && document.activeElement !== canvas) {
+						try { canvas.focus({ preventScroll: true }); } catch (_) {}
+					}
+					post({
+						'type': 'mouse',
+						'id': winId,
+						'event': evName,
+						'clientX': Number(e.clientX) || 0,
+						'clientY': Number(e.clientY) || 0,
+						'button': Number(e.button) || 0,
+						'buttons': Number(e.buttons) || 0,
+						'movementX': Number(e.movementX) || 0,
+						'movementY': Number(e.movementY) || 0
+					});
+				});
+			});
+
+			canvas.addEventListener('wheel', function (e) {
+				if (typeof e.preventDefault === 'function') { e.preventDefault(); }
+				if (document.activeElement !== canvas) {
+					try { canvas.focus({ preventScroll: true }); } catch (_) {}
+				}
+				post({
+					'type': 'wheel',
+					'id': winId,
+					'clientX': Number(e.clientX) || 0,
+					'clientY': Number(e.clientY) || 0,
+					'deltaX': Number(e.deltaX) || 0,
+					'deltaY': Number(e.deltaY) || 0,
+					'deltaMode': Number(e.deltaMode) || 0
+				});
+			}, { passive: false });
+
+			canvas.addEventListener('keydown', function (e) {
+				if (e.isComposing) { return; }
+				if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key !== 'Escape' && !/^F[0-9]+$/.test(e.key || '')) {
+					if (typeof e.preventDefault === 'function') { e.preventDefault(); }
+				}
+				post({
+					'type': 'key',
+					'id': winId,
+					'event': 'keydown',
+					'keyCode': Number(e.keyCode) || 0,
+					'location': Number(e.location) || 0,
+					'code': String(e.code || ''),
+					'key': String(e.key || ''),
+					'repeat': !!e.repeat,
+					'ctrlKey': !!e.ctrlKey,
+					'shiftKey': !!e.shiftKey,
+					'altKey': !!e.altKey,
+					'metaKey': !!e.metaKey
+				});
+			});
+
+			canvas.addEventListener('keyup', function (e) {
+				post({
+					'type': 'key',
+					'id': winId,
+					'event': 'keyup',
+					'keyCode': Number(e.keyCode) || 0,
+					'location': Number(e.location) || 0,
+					'code': String(e.code || ''),
+					'key': String(e.key || ''),
+					'repeat': false,
+					'ctrlKey': !!e.ctrlKey,
+					'shiftKey': !!e.shiftKey,
+					'altKey': !!e.altKey,
+					'metaKey': !!e.metaKey
+				});
+			});
+
+			if (channel) {
+				channel.onmessage = function (ev) {
+					var msg = ev && ev.data;
+					if (!msg || typeof msg !== 'object') { return; }
+					if (msg['type'] === 'close') {
+						closingFromOpener = true;
+						try { window.close(); } catch (_) {}
+					} else if (msg['type'] === 'focus') {
+						try { window.focus(); canvas.focus({ preventScroll: true }); } catch (_) {}
+					} else if (msg['type'] === 'cursor') {
+						canvas.style.cursor = String(msg['cursor'] || 'default');
+					} else if (msg['type'] === 'title' && typeof msg['title'] === 'string') {
+						document.title = msg['title'];
+					} else if (msg['type'] === 'reshape') {
+						try {
+							var rw = Number(msg['width']);
+							var rh = Number(msg['height']);
+							if (Number.isFinite(rw) && Number.isFinite(rh) && rw > 0 && rh > 0 && typeof window.resizeTo === 'function') {
+								window.resizeTo(Math.round(rw), Math.round(rh));
+							}
+							var rx = Number(msg['x']);
+							var ry = Number(msg['y']);
+							if (Number.isFinite(rx) && Number.isFinite(ry) && typeof window.moveTo === 'function') {
+								window.moveTo(Math.round(rx), Math.round(ry));
+							}
+						} catch (_) {}
+					}
+				};
+			}
+
+			function notifyUnload() {
+				if (closedNotified) { return; }
+				closedNotified = true;
+				if (!closingFromOpener) {
+					post({ 'type': 'close', 'id': winId });
+				}
+				if (channel && typeof channel.close === 'function') {
+					try { channel.close(); } catch (_) {}
+				}
+			}
+			window.addEventListener('beforeunload', notifyUnload);
+			window.addEventListener('pagehide', notifyUnload);
+			try { canvas.focus({ preventScroll: true }); } catch (_) {}
+		})();
+	</script>
+</body>
+</html>

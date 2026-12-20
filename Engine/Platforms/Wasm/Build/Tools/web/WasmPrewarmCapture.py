@@ -301,7 +301,7 @@ def run_self_test() -> int:
             assert result["ok"] is True, result
             assert result["format"] == "SF_WEBGPU_SM5", result
             assert result["pipelines"] == 1, result
-            assert auto_exit.is_set(), "auto_exit event was not signaled"
+            assert auto_exit.wait(timeout=5.0), "auto_exit event was not signaled"
 
             staged_pack = stage / "MockGame" / "Content" / "WebGPUPrewarm-SF_WEBGPU_SM5.json"
             project_pack = project / "Build" / "Wasm" / "PipelinePrewarm" / "WebGPUPrewarm-SF_WEBGPU_SM5.json"

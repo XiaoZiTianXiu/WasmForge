@@ -716,6 +716,15 @@ namespace UnrealBuildTool
 		}
 
 		/// <summary>
+		/// Complementary Memory64 sibling executable for -WasmDualArch:
+		/// &lt;Target&gt;.wasm64.js when primary is lowered (-sMEMORY64=2), or &lt;Target&gt;.wasm32.js when primary is native Memory64 (-sMEMORY64=1).
+		/// </summary>
+		static FileReference GetDualArchSiblingJs(FileReference PrimaryJs, ReadOnlyTargetRules Rules)
+		{
+			return PrimaryJs.ChangeExtension(Rules.WasmPlatform.bLowerMemory64 ? ".wasm64.js" : ".wasm32.js");
+		}
+
+		/// <summary>
 		/// The receipt lists the .wasm em++ writes beside the game's .js, which the .js loads. A receipt is what an installed build
 		/// tags and copies (the engine's prebuilt UnrealGame, which a content-only project runs) and what UAT stages from; with only
 		/// the .js in it, an installed engine would ship UnrealGame without its .wasm. The symbol map (&lt;Game&gt;.js.symbols, every
@@ -738,6 +747,17 @@ namespace UnrealBuildTool
 				{
 					BuildProducts[OutputFile.ChangeExtension(".wasm.psym")] = BuildProductType.SymbolFile;
 				}
+				if (Target.WasmPlatform.bDualArchWasm)
+				{
+					FileReference SiblingJs = GetDualArchSiblingJs(OutputFile, Target);
+					BuildProducts[SiblingJs] = BuildProductType.RequiredResource;
+					BuildProducts[SiblingJs.ChangeExtension(".wasm")] = BuildProductType.RequiredResource;
+					BuildProducts[SiblingJs.ChangeExtension(".js.symbols")] = BuildProductType.SymbolFile;
+					if (WritesPsym(Target))
+					{
+						BuildProducts[SiblingJs.ChangeExtension(".wasm.psym")] = BuildProductType.SymbolFile;
+					}
+				}
 			}
 		}
 
@@ -749,41 +769,61 @@ namespace UnrealBuildTool
 		/// &lt;Game&gt;.wasm.psym beside the .js, written by Build/Tools/deploy/wasm_psym.py from the linked .wasm, its symbol map
 		/// and, with bPsymLines, the link's debug .wasm. Staging copies the .wasm unchanged (same name, same bytes), so the MODULE
 		/// id (the .wasm's SHA-256) and the addresses (its file offsets) are those of the file the page loads; UAT checks the id
-		/// before it stages the .psym
+		/// before it stages the .psym. Also registers dual-arch sibling outputs when -WasmDualArch is enabled so UBT executes the
+		/// sibling link action.
 		/// </summary>
 		public override ICollection<FileItem> PostBuild(ReadOnlyTargetRules Target, FileItem Executable, LinkEnvironment ExecutableLinkEnvironment, IActionGraphBuilder Graph)
 		{
 			List<FileItem> Outputs = [.. base.PostBuild(Target, Executable, ExecutableLinkEnvironment, Graph)];
-			if (!WritesPsym(Target) || !Executable.Location.HasExtension(".js"))
+			if (!Executable.Location.HasExtension(".js"))
 			{
 				return Outputs;
 			}
-			FileReference Wasm = Executable.Location.ChangeExtension(".wasm");
-			FileReference Symbols = Executable.Location.ChangeExtension(".js.symbols");
-			FileReference DebugWasm = Executable.Location.ChangeExtension(".wasm.debug.wasm");
-			FileItem Psym = FileItem.GetItemByFileReference(Executable.Location.ChangeExtension(".wasm.psym"));
 
-			Action PsymAction = Graph.CreateAction(ActionType.PostBuildStep);
-			PsymAction.WorkingDirectory = Unreal.EngineDirectory;
-			PsymAction.CommandPath = GetLinkPython();
-			PsymAction.CommandArguments = $"-I -B \"{PsymScript.FullName}\" --wasm \"{Wasm.FullName}\" --symbols \"{Symbols.FullName}\""
-				+ (bPsymLines ? $" --debug-wasm \"{DebugWasm.FullName}\"" : "") + $" -o \"{Psym.AbsolutePath}\"";
-			PsymAction.CommandDescription = "Psym";
-			PsymAction.StatusDescription = Psym.Location.GetFileName();
-			PsymAction.bCanExecuteRemotely = false;
-			PsymAction.bCanExecuteInUBA = false;
-			PsymAction.PrerequisiteItems.Add(Executable);
-			PsymAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(Wasm));
-			PsymAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(Symbols));
-			PsymAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(PsymScript));
-			if (bPsymLines)
+			void AddPsymAction(FileItem JsTarget)
 			{
-				PsymAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(DebugWasm));
+				FileReference Wasm = JsTarget.Location.ChangeExtension(".wasm");
+				FileReference Symbols = JsTarget.Location.ChangeExtension(".js.symbols");
+				FileReference DebugWasm = JsTarget.Location.ChangeExtension(".wasm.debug.wasm");
+				FileItem Psym = FileItem.GetItemByFileReference(JsTarget.Location.ChangeExtension(".wasm.psym"));
+
+				Action PsymAction = Graph.CreateAction(ActionType.PostBuildStep);
+				PsymAction.WorkingDirectory = Unreal.EngineDirectory;
+				PsymAction.CommandPath = GetLinkPython();
+				PsymAction.CommandArguments = $"-I -B \"{PsymScript.FullName}\" --wasm \"{Wasm.FullName}\" --symbols \"{Symbols.FullName}\""
+					+ (bPsymLines ? $" --debug-wasm \"{DebugWasm.FullName}\"" : "") + $" -o \"{Psym.AbsolutePath}\"";
+				PsymAction.CommandDescription = "Psym";
+				PsymAction.StatusDescription = Psym.Location.GetFileName();
+				PsymAction.bCanExecuteRemotely = false;
+				PsymAction.bCanExecuteInUBA = false;
+				PsymAction.PrerequisiteItems.Add(JsTarget);
+				PsymAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(Wasm));
+				PsymAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(Symbols));
+				PsymAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(PsymScript));
+				if (bPsymLines)
+				{
+					PsymAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(DebugWasm));
+				}
+				PsymAction.ProducedItems.Add(Psym);
+				// A failed run leaves no .psym of an older link to be found up to date
+				PsymAction.DeleteItems.Add(Psym);
+				Outputs.Add(Psym);
 			}
-			PsymAction.ProducedItems.Add(Psym);
-			// A failed run leaves no .psym of an older link to be found up to date
-			PsymAction.DeleteItems.Add(Psym);
-			Outputs.Add(Psym);
+
+			if (WritesPsym(Target))
+			{
+				AddPsymAction(Executable);
+			}
+			if (Target.WasmPlatform.bDualArchWasm)
+			{
+				FileItem SiblingJs = FileItem.GetItemByFileReference(GetDualArchSiblingJs(Executable.Location, Target));
+				Outputs.Add(SiblingJs);
+				Outputs.Add(FileItem.GetItemByFileReference(SiblingJs.Location.ChangeExtension(".wasm")));
+				if (WritesPsym(Target))
+				{
+					AddPsymAction(SiblingJs);
+				}
+			}
 			return Outputs;
 		}
 
@@ -798,84 +838,38 @@ namespace UnrealBuildTool
 				throw new BuildException("Wasm links monolithic binaries only");
 			}
 
-			Action LinkAction = Graph.CreateAction(ActionType.Link);
-			LinkAction.RootPaths = LinkEnvironment.RootPaths;
-			LinkAction.WorkingDirectory = LinkWorkingDirectory;
-			LinkAction.CommandPath = GetEmxx();
-			LinkAction.CommandDescription = "Link";
-			LinkAction.CommandVersion = Info.ClangVersionString;
-			LinkAction.bCanExecuteRemotely = false;
-			// Local only (em++ is a Python driver that spawns clang, wasm-ld, Binaryen and node), and outside UBA's detoured
-			// file system: em++ rewrites the linked .wasm in place (wasm-ld writes it, then the Binaryen passes read and rewrite
-			// the same path), and under UBA a later pass read a truncated file for a large output ("Section extends beyond end
-			// of input"). With UBA object compression on, the compiles stay out of UBA too (CompileCPPFile), so every input is a
-			// plain file.
-			LinkAction.bCanExecuteInUBA = false;
-			LinkAction.Weight = 4.0f;
-
 			FileItem OutputFile = FileItem.GetItemByFileReference(LinkEnvironment.OutputFilePath);
-			LinkAction.ProducedItems.Add(OutputFile);
-			LinkAction.ProducedItems.Add(FileItem.GetItemByFileReference(LinkEnvironment.OutputFilePath.ChangeExtension(".wasm")));
-			// The symbol map (--emit-symbol-map, every configuration: GetEmscriptenLinkArguments) is deleted before the link, so one an
-			// older link wrote is never staged beside this link's .wasm, whose crash reports it would misname. A produced item
-			// only for the .psym step: otherwise whether em++ writes it may also depend on ExtraLinkArgs (emscripten's -g levels)
-			FileItem SymbolMap = FileItem.GetItemByFileReference(LinkEnvironment.OutputFilePath.ChangeExtension(".js.symbols"));
-			LinkAction.DeleteItems.Add(SymbolMap);
-			// (a produced item when the .psym step reads it, so a map deleted after the link links again)
-			if (WritesPsym(Target))
-			{
-				LinkAction.ProducedItems.Add(SymbolMap);
-			}
-			else
-			{
-				// (a .psym of an earlier link with the setting on would stay beside this link's .wasm)
-				LinkAction.DeleteItems.Add(FileItem.GetItemByFileReference(LinkEnvironment.OutputFilePath.ChangeExtension(".wasm.psym")));
-			}
-			if (Target.bWriteSizeReport)
-			{
-				// <Target>.wasm-ld.map (not .wasm.map, emscripten's source-map name), a produced item so it is never stale
-				LinkAction.ProducedItems.Add(FileItem.GetItemByFileReference(GetSizeReportMapFile(LinkEnvironment)));
-			}
-			FileReference DebugWasm = LinkEnvironment.OutputFilePath.ChangeExtension(".wasm.debug.wasm");
-			bool bEmitSeparateDwarf = !Target.WasmPlatform.bStripLinkDebugInfo && (Target.WasmPlatform.bSeparateDwarf || bPsymLines);
-			if (bEmitSeparateDwarf)
-			{
-				LinkAction.ProducedItems.Add(FileItem.GetItemByFileReference(DebugWasm));
-			}
-			else
-			{
-				// One an earlier link wrote would be staged with this link's .wasm (and its .psym refused)
-				LinkAction.DeleteItems.Add(FileItem.GetItemByFileReference(DebugWasm));
-			}
-			LinkAction.StatusDescription = OutputFile.Location.GetFileName();
-			// An outdated link's outputs are deleted before the build runs (as CreateArchive and MacToolChain do): a relink that only
-			// the command version records (the ports' file lists, the emsdk version) is recorded in the action history before the link
-			// runs, so a failed link must leave no outputs to be found up to date on the next build
-			LinkAction.DeleteItems.UnionWith(LinkAction.ProducedItems);
 
-			List<string> ResponseLines = [];
-			ResponseLines.AddRange(GetEmscriptenLinkArguments(LinkEnvironment));
-			ResponseLines.Add($"-o {QuoteForResponseFile(ToToolPath(OutputFile.AbsolutePath))}");
+			List<string> SharedInputLines = [];
+			List<FileItem> SharedPrerequisites = [];
 
 			foreach (FileItem InputFile in LinkEnvironment.InputFiles)
 			{
-				ResponseLines.Add(QuoteForResponseFile(ToToolPath(InputFile.AbsolutePath)));
-				LinkAction.PrerequisiteItems.Add(InputFile);
+				SharedInputLines.Add(QuoteForResponseFile(ToToolPath(InputFile.AbsolutePath)));
+				SharedPrerequisites.Add(InputFile);
 			}
 
 			foreach (DirectoryReference LibraryPath in LinkEnvironment.SystemLibraryPaths)
 			{
-				ResponseLines.Add($"-L{QuoteForResponseFile(ToToolPath(LibraryPath.FullName))}");
+				SharedInputLines.Add($"-L{QuoteForResponseFile(ToToolPath(LibraryPath.FullName))}");
 			}
 
-			// Static libraries go in one group: module order is not dependency order
-			ResponseLines.Add("-Wl,--start-group");
+			List<string> PassThrough = [];
+			// Static libraries go in one group: module order is not dependency order.
+			// Emscripten JS libraries (.js in PublicAdditionalLibraries) route to --js-library= outside the archive group.
+			SharedInputLines.Add("-Wl,--start-group");
 			foreach (FileReference Library in LinkEnvironment.Libraries)
 			{
-				ResponseLines.Add(QuoteForResponseFile(ToToolPath(Library.FullName)));
-				LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(Library));
+				SharedPrerequisites.Add(FileItem.GetItemByFileReference(Library));
+				if (Library.HasExtension(".js"))
+				{
+					PassThrough.Add($"--js-library={QuoteForResponseFile(ToToolPath(Library.FullName))}");
+				}
+				else
+				{
+					SharedInputLines.Add(QuoteForResponseFile(ToToolPath(Library.FullName)));
+				}
 			}
-			List<string> PassThrough = [];
 			List<string> PortFingerprints = [];
 			foreach (string SystemLibrary in LinkEnvironment.SystemLibraries.Distinct())
 			{
@@ -906,7 +900,7 @@ namespace UnrealBuildTool
 						foreach (FileReference PackageFile in PackageFiles)
 						{
 							FileItem PackageItem = FileItem.GetItemByFileReference(PackageFile);
-							LinkAction.PrerequisiteItems.Add(PackageItem);
+							SharedPrerequisites.Add(PackageItem);
 							lock (PortPackageFilesLock)
 							{
 								PortPackageFiles.Add(PackageItem);
@@ -916,48 +910,127 @@ namespace UnrealBuildTool
 				}
 				else if (Path.IsPathRooted(SystemLibrary))
 				{
-					ResponseLines.Add(QuoteForResponseFile(ToToolPath(SystemLibrary)));
+					SharedInputLines.Add(QuoteForResponseFile(ToToolPath(SystemLibrary)));
 				}
 				else if (SystemLibrary != "pthread" && SystemLibrary != "dl" && SystemLibrary != "rt" && SystemLibrary != "m")
 				{
-					ResponseLines.Add($"-l{SystemLibrary}");
+					SharedInputLines.Add($"-l{SystemLibrary}");
 				}
 			}
-			ResponseLines.Add("-Wl,--end-group");
-			ResponseLines.AddRange(PassThrough.Distinct());
+			SharedInputLines.Add("-Wl,--end-group");
+			SharedInputLines.AddRange(PassThrough.Distinct());
 
 			if (!String.IsNullOrWhiteSpace(LinkEnvironment.AdditionalArguments))
 			{
-				ResponseLines.Add(LinkEnvironment.AdditionalArguments);
+				SharedInputLines.Add(LinkEnvironment.AdditionalArguments);
 			}
 
-			FileReference ResponseFileName = GetResponseFileName(LinkEnvironment, OutputFile);
-			LinkAction.ResponseFileContents = [.. ResponseLines];
-			FileItem ResponseFileItem = Graph.CreateIntermediateTextFile(ResponseFileName, LinkAction.ResponseFileContents);
-			LinkAction.PrerequisiteItems.Add(ResponseFileItem);
-			LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(WasmFsFetchLibrary));
-			LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(WasmCrashLibrary));
-			LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(UnsignedHeapOffsetsPort));
-			if (PortFingerprints.Count > 0)
+			void EmitLinkAction(FileItem JsOutput, bool bLowerMemory64, int MaximumMemoryMB, bool bExplicitMemory64Flag, string CommandDescription)
 			{
-				LinkAction.CommandVersion = $"{Info.ClangVersionString} ports {String.Join(',', PortFingerprints)}";
+				Action LinkAction = Graph.CreateAction(ActionType.Link);
+				LinkAction.RootPaths = LinkEnvironment.RootPaths;
+				LinkAction.WorkingDirectory = LinkWorkingDirectory;
+				LinkAction.CommandPath = GetEmxx();
+				LinkAction.CommandDescription = CommandDescription;
+				LinkAction.CommandVersion = Info.ClangVersionString;
+				LinkAction.bCanExecuteRemotely = false;
+				// Local only (em++ is a Python driver that spawns clang, wasm-ld, Binaryen and node), and outside UBA's detoured
+				// file system: em++ rewrites the linked .wasm in place (wasm-ld writes it, then the Binaryen passes read and rewrite
+				// the same path), and under UBA a later pass read a truncated file for a large output ("Section extends beyond end
+				// of input"). With UBA object compression on, the compiles stay out of UBA too (CompileCPPFile), so every input is a
+				// plain file.
+				LinkAction.bCanExecuteInUBA = false;
+				LinkAction.Weight = 4.0f;
+
+				LinkAction.ProducedItems.Add(JsOutput);
+				LinkAction.ProducedItems.Add(FileItem.GetItemByFileReference(JsOutput.Location.ChangeExtension(".wasm")));
+				// The symbol map (--emit-symbol-map, every configuration: GetEmscriptenLinkArguments) is deleted before the link, so one an
+				// older link wrote is never staged beside this link's .wasm, whose crash reports it would misname. A produced item
+				// only for the .psym step: otherwise whether em++ writes it may also depend on ExtraLinkArgs (emscripten's -g levels)
+				FileItem SymbolMap = FileItem.GetItemByFileReference(JsOutput.Location.ChangeExtension(".js.symbols"));
+				LinkAction.DeleteItems.Add(SymbolMap);
+				// (a produced item when the .psym step reads it, so a map deleted after the link links again)
+				if (WritesPsym(Target))
+				{
+					LinkAction.ProducedItems.Add(SymbolMap);
+				}
+				else
+				{
+					// (a .psym of an earlier link with the setting on would stay beside this link's .wasm)
+					LinkAction.DeleteItems.Add(FileItem.GetItemByFileReference(JsOutput.Location.ChangeExtension(".wasm.psym")));
+				}
+				if (Target.bWriteSizeReport)
+				{
+					// <Target>.wasm-ld.map (not .wasm.map, emscripten's source-map name), a produced item so it is never stale
+					LinkAction.ProducedItems.Add(FileItem.GetItemByFileReference(GetSizeReportMapFile(JsOutput.Location)));
+				}
+				FileReference DebugWasm = JsOutput.Location.ChangeExtension(".wasm.debug.wasm");
+				bool bEmitSeparateDwarf = !Target.WasmPlatform.bStripLinkDebugInfo && (Target.WasmPlatform.bSeparateDwarf || bPsymLines);
+				if (bEmitSeparateDwarf)
+				{
+					LinkAction.ProducedItems.Add(FileItem.GetItemByFileReference(DebugWasm));
+				}
+				else
+				{
+					// One an earlier link wrote would be staged with this link's .wasm (and its .psym refused)
+					LinkAction.DeleteItems.Add(FileItem.GetItemByFileReference(DebugWasm));
+				}
+				LinkAction.StatusDescription = JsOutput.Location.GetFileName();
+				// An outdated link's outputs are deleted before the build runs (as CreateArchive and MacToolChain do): a relink that only
+				// the command version records (the ports' file lists, the emsdk version) is recorded in the action history before the link
+				// runs, so a failed link must leave no outputs to be found up to date on the next build
+				LinkAction.DeleteItems.UnionWith(LinkAction.ProducedItems);
+
+				List<string> ResponseLines = [];
+				ResponseLines.AddRange(GetEmscriptenLinkArguments(LinkEnvironment, JsOutput.Location, bLowerMemory64, MaximumMemoryMB, bExplicitMemory64Flag));
+				ResponseLines.Add($"-o {QuoteForResponseFile(ToToolPath(JsOutput.AbsolutePath))}");
+				ResponseLines.AddRange(SharedInputLines);
+				LinkAction.PrerequisiteItems.UnionWith(SharedPrerequisites);
+
+				FileReference ResponseFileName = GetResponseFileName(LinkEnvironment, JsOutput);
+				LinkAction.ResponseFileContents = [.. ResponseLines];
+				FileItem ResponseFileItem = Graph.CreateIntermediateTextFile(ResponseFileName, LinkAction.ResponseFileContents);
+				LinkAction.PrerequisiteItems.Add(ResponseFileItem);
+				LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(WasmFsFetchLibrary));
+				LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(WasmCrashLibrary));
+				LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(UnsignedHeapOffsetsPort));
+				if (PortFingerprints.Count > 0)
+				{
+					LinkAction.CommandVersion = $"{Info.ClangVersionString} ports {String.Join(',', PortFingerprints)}";
+				}
+				LinkAction.CommandArguments = $"@\"{ToToolPath(ResponseFileName.FullName)}\"";
+				// The .psym's DWARF (bPsymLines): em++ through Build/Link/dwarf_post_link.py, which gives the shipped .wasm the code bytes
+				// of the link without DWARF once em++ is done (see the script). Not with -WasmSeparateDwarf, whose .wasm keeps the debug
+				// file's name for the browser's debugger and the code that DWARF describes
+				if (bPsymLines && !Target.WasmPlatform.bSeparateDwarf)
+				{
+					// The name section stays when -WasmKeepNames asks for it, or when ExtraLinkArgs does (--profiling-funcs, --profiling, -g)
+					bool bLinkKeepsNames = Target.WasmPlatform.bKeepNames
+						|| System.Text.RegularExpressions.Regex.IsMatch(Target.WasmPlatform.ExtraLinkArgs ?? "", @"(^|\s)(--profiling-funcs|--profiling|-g[1-3]?)(\s|$)");
+					FileReference WasmOpt = FileReference.Combine(WasmPlatformSDK.GetLlvmBinDir(), "wasm-opt" + ExeSuffix);
+					LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(DwarfPostLinkScript));
+					LinkAction.CommandPath = GetLinkPython();
+					LinkAction.CommandArguments = $"-I -B \"{DwarfPostLinkScript.FullName}\" --wasm \"{JsOutput.Location.ChangeExtension(".wasm").FullName}\" "
+						+ $"--debug-wasm \"{DebugWasm.FullName}\" --wasm-opt \"{WasmOpt.FullName}\"{(bLinkKeepsNames ? " --keep-names" : "")} "
+						+ $"-- \"{GetEmxx().FullName}\" {LinkAction.CommandArguments}";
+				}
 			}
-			LinkAction.CommandArguments = $"@\"{ToToolPath(ResponseFileName.FullName)}\"";
-			// The .psym's DWARF (bPsymLines): em++ through Build/Link/dwarf_post_link.py, which gives the shipped .wasm the code bytes
-			// of the link without DWARF once em++ is done (see the script). Not with -WasmSeparateDwarf, whose .wasm keeps the debug
-			// file's name for the browser's debugger and the code that DWARF describes
-			if (bPsymLines && !Target.WasmPlatform.bSeparateDwarf)
+
+			bool bDualArch = Target.WasmPlatform.bDualArchWasm && OutputFile.Location.HasExtension(".js");
+			if (!bDualArch)
 			{
-				// The name section stays when -WasmKeepNames asks for it, or when ExtraLinkArgs does (--profiling-funcs, --profiling, -g)
-				bool bLinkKeepsNames = Target.WasmPlatform.bKeepNames
-					|| System.Text.RegularExpressions.Regex.IsMatch(Target.WasmPlatform.ExtraLinkArgs ?? "", @"(^|\s)(--profiling-funcs|--profiling|-g[1-3]?)(\s|$)");
-				FileReference WasmOpt = FileReference.Combine(WasmPlatformSDK.GetLlvmBinDir(), "wasm-opt" + ExeSuffix);
-				LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(DwarfPostLinkScript));
-				LinkAction.CommandPath = GetLinkPython();
-				LinkAction.CommandArguments = $"-I -B \"{DwarfPostLinkScript.FullName}\" --wasm \"{OutputFile.Location.ChangeExtension(".wasm").FullName}\" "
-					+ $"--debug-wasm \"{DebugWasm.FullName}\" --wasm-opt \"{WasmOpt.FullName}\"{(bLinkKeepsNames ? " --keep-names" : "")} "
-					+ $"-- \"{GetEmxx().FullName}\" {LinkAction.CommandArguments}";
+				EmitLinkAction(OutputFile, Target.WasmPlatform.bLowerMemory64, Target.WasmPlatform.MaximumMemoryMB, bExplicitMemory64Flag: false, CommandDescription: "Link");
+				return OutputFile;
 			}
+
+			bool bPrimaryLowered = Target.WasmPlatform.bLowerMemory64;
+			int PrimaryMaxMB = bPrimaryLowered ? Math.Min(Target.WasmPlatform.MaximumMemoryMB, 4096) : Target.WasmPlatform.MaximumMemoryMB;
+			EmitLinkAction(OutputFile, bPrimaryLowered, PrimaryMaxMB, bExplicitMemory64Flag: true, CommandDescription: "Link");
+
+			FileItem SiblingOutput = FileItem.GetItemByFileReference(GetDualArchSiblingJs(OutputFile.Location, Target));
+			bool bSiblingLowered = !bPrimaryLowered;
+			int SiblingMaxMB = bSiblingLowered ? Math.Min(Target.WasmPlatform.MaximumMemoryMB, 4096) : Target.WasmPlatform.MaximumMemoryMB;
+			EmitLinkAction(SiblingOutput, bSiblingLowered, SiblingMaxMB, bExplicitMemory64Flag: true, CommandDescription: bSiblingLowered ? "Link-wasm32" : "Link-wasm64");
 
 			return OutputFile;
 		}
@@ -965,17 +1038,18 @@ namespace UnrealBuildTool
 		/// <summary>
 		/// em++ settings for the final link
 		/// </summary>
-		List<string> GetEmscriptenLinkArguments(LinkEnvironment LinkEnvironment)
+		List<string> GetEmscriptenLinkArguments(LinkEnvironment LinkEnvironment, FileReference OutputFilePath, bool bLowerMemory64, int MaximumMemoryMB, bool bExplicitMemory64Flag)
 		{
 			ReadOnlyWasmTargetRules Rules = Target.WasmPlatform;
-			if (Rules.bLowerMemory64 && Rules.MaximumMemoryMB > 4096)
+			if (bLowerMemory64 && MaximumMemoryMB > 4096)
 			{
-				throw new BuildException($"Wasm MaximumMemoryMB={Rules.MaximumMemoryMB} exceeds the 4096 MB limit of lowered Memory64 (-WasmLowerMemory64). Pass -NoWasmLowerMemory64 for native Memory64 heaps up to 16384 MB.");
+				throw new BuildException($"Wasm MaximumMemoryMB={MaximumMemoryMB} exceeds the 4096 MB limit of lowered Memory64 (-WasmLowerMemory64). Pass -NoWasmLowerMemory64 for native Memory64 heaps up to 16384 MB.");
 			}
-			if (Rules.MaximumMemoryMB > 16384)
+			if (MaximumMemoryMB > 16384)
 			{
-				throw new BuildException($"Wasm MaximumMemoryMB={Rules.MaximumMemoryMB} exceeds the supported 16384 MB ceiling.");
+				throw new BuildException($"Wasm MaximumMemoryMB={MaximumMemoryMB} exceeds the supported 16384 MB ceiling.");
 			}
+			int InitialMemoryMB = bLowerMemory64 ? Math.Min(Rules.InitialMemoryMB, MaximumMemoryMB) : Rules.InitialMemoryMB;
 			bool bShipping = LinkEnvironment.Configuration == CppConfiguration.Shipping;
 			List<string> Arguments =
 			[
@@ -983,8 +1057,8 @@ namespace UnrealBuildTool
 				"-sPROXY_TO_PTHREAD",
 				$"-sPTHREAD_POOL_SIZE={QuoteForResponseFile(Rules.PthreadPoolSize)}",
 				"-sALLOW_MEMORY_GROWTH=1",
-				$"-sINITIAL_MEMORY={Rules.InitialMemoryMB}MB",
-				$"-sMAXIMUM_MEMORY={Rules.MaximumMemoryMB}MB",
+				$"-sINITIAL_MEMORY={InitialMemoryMB}MB",
+				$"-sMAXIMUM_MEMORY={MaximumMemoryMB}MB",
 				$"-sSTACK_SIZE={Rules.StackSizeKB}KB",
 				$"-sDEFAULT_PTHREAD_STACK_SIZE={Rules.DefaultPthreadStackKB}KB",
 				$"-sMALLOC={Rules.Malloc}",
@@ -1037,9 +1111,13 @@ namespace UnrealBuildTool
 				Arguments.Add("-sSUPPORT_LONGJMP=wasm");
 			}
 			// Binaryen's memory64/table64 lowering; em++ applies -s settings after -m64, so this wins
-			if (Rules.bLowerMemory64)
+			if (bLowerMemory64)
 			{
 				Arguments.Add("-sMEMORY64=2");
+			}
+			else if (bExplicitMemory64Flag)
+			{
+				Arguments.Add("-sMEMORY64=1");
 			}
 			// -WasmLinkOpt= picks em++'s link level (Binaryen's wasm-opt passes, LTO's code
 			// generation level); empty keeps -O3 for Shipping (and Test) and -O1 otherwise
@@ -1079,7 +1157,7 @@ namespace UnrealBuildTool
 			{
 				// -Xlinker hands wasm-ld the next argument whole: em++ splits a -Wl, list at every ',', which a path may hold
 				Arguments.Add("-Xlinker");
-				Arguments.Add($"-Map={QuoteForResponseFile(ToToolPath(GetSizeReportMapFile(LinkEnvironment).FullName))}");
+				Arguments.Add($"-Map={QuoteForResponseFile(ToToolPath(GetSizeReportMapFile(OutputFilePath).FullName))}");
 			}
 			// Lower-memory link mode strips DWARF in wasm-ld before Binaryen runs and omits separate DWARF sidecars.
 			if (Rules.bStripLinkDebugInfo)
@@ -1104,9 +1182,9 @@ namespace UnrealBuildTool
 			return Arguments;
 		}
 
-		static FileReference GetSizeReportMapFile(LinkEnvironment LinkEnvironment)
+		static FileReference GetSizeReportMapFile(FileReference OutputFilePath)
 		{
-			return LinkEnvironment.OutputFilePath.ChangeExtension(".wasm-ld.map");
+			return OutputFilePath.ChangeExtension(".wasm-ld.map");
 		}
 
 		FileItem CreateArchive(LinkEnvironment LinkEnvironment, IActionGraphBuilder Graph)

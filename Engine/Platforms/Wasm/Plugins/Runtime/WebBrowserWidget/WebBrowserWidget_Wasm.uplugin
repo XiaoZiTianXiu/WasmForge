@@ -1,0 +1,8 @@
+{
+	"FileVersion": 3,
+	"bIsPluginExtension": true,
+	"Modules": [
+		{ "Name": "WebBrowserWidget", "Type": "Runtime", "LoadingPhase": "PreDefault", "PlatformAllowList": ["Wasm"] },
+		{ "Name": "WasmWebBrowser", "Type": "Runtime", "LoadingPhase": "PreDefault", "PlatformAllowList": ["Wasm"], "TargetDenyList": ["Server"] }
+	]
+}

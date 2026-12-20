@@ -49,7 +49,9 @@ typedef FWasmPlatformTypes FPlatformTypes;
 #define PLATFORM_USE_PTHREADS							1
 #define PLATFORM_MAX_FILEPATH_LENGTH_DEPRECATED			WASM_MAX_PATH
 #define PLATFORM_HAS_NO_EPROCLIM						1
+#ifndef PLATFORM_SUPPORTS_STACK_SYMBOLS
 #define PLATFORM_SUPPORTS_STACK_SYMBOLS					0
+#endif
 #define PLATFORM_IS_ANSI_MALLOC_THREADSAFE				1
 #define PLATFORM_USE_ANSI_POSIX_MALLOC					1
 #define PLATFORM_SUPPORTS_BINDLESS_RENDERING			0
@@ -59,7 +61,9 @@ typedef FWasmPlatformTypes FPlatformTypes;
 // needs this cap (and sets r.Occlusion.ResetHoldsBufferedFrames=1): with 4, every query would be reused before its result
 // arrived
 #define PLATFORM_MAX_BUFFERED_OCCLUSION_FRAMES			8
+#ifndef PLATFORM_SUPPORTS_LLM
 #define PLATFORM_SUPPORTS_LLM							0
+#endif
 // No sockets in the browser
 #define PLATFORM_HAS_BSD_SOCKETS						0
 // GuardedMain from Launch.cpp (LaunchWasm.cpp's main calls it)

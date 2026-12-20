@@ -8,6 +8,8 @@
 #include "WebBrowser.generated.h"
 
 enum class EWebBrowserConsoleLogSeverity;
+class IWebBrowserWindow;
+class UTexture;
 
 /**
  * 
@@ -61,6 +63,18 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Web Browser")
 	FString GetUrl() const;
 
+	/**
+	 * Enable or disable 3D GPU texture capture for this browser instance (Wasm).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Web Browser")
+	void SetCaptureToTextureFor3D(bool bEnable);
+
+	/**
+	 * Gets a UTexture backed directly by the browser surface (Wasm TextureCapture3D mode).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Web Browser")
+	UTexture* GetBrowserTexture() const;
+
 	/** Called when the Url changes. */
 	UPROPERTY(BlueprintAssignable, Category = "Web Browser|Event")
 	FOnUrlChanged OnUrlChanged;
@@ -94,8 +108,17 @@ protected:
 	UPROPERTY(EditAnywhere, Category=Appearance)
 	bool bSupportsTransparency;
 
+	/** Force 3D GPU texture capture mode on Wasm even when hosted in a 2D viewport. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category=Appearance)
+	bool bCaptureToTextureFor3D;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UTexture> BrowserTexture;
+
 protected:
 	TSharedPtr<class SWebBrowser> WebBrowserWidget;
+	TWeakPtr<IWebBrowserWindow> WasmInnerBrowserWindow;
+	bool bWasmForced3DMode = false;
 	
 	UMaterialInterface* DefaultMaterial;
 	UMaterialInterface* DefaultTranslucentMaterial;

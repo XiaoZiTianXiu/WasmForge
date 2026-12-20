@@ -3,6 +3,7 @@
 // Viewports, the back buffer and present.
 
 #include "WebGPUViewport.h"
+#include "WebGPURHI.h"
 #include "RHICommandList.h"
 #include "Misc/CommandLine.h"
 #include "WebGPUQueries.h"
@@ -56,6 +57,127 @@ namespace
 			return Out;
 		}();
 		return Format;
+	}
+
+	static FCriticalSection GWindowSelectorMutex;
+	static TMap<void*, FString> GWindowCanvasSelectors;
+	static std::atomic<bool> GOfflineCaptureNoRAF{ false };
+	static FCriticalSection GPostPresentCallbackMutex;
+	static TFunction<void(FRHIViewport*, void*, uint32, uint32)> GPostPresentCallback;
+
+	static FString ResolveWindowCanvasSelector(void* InWindowHandle)
+	{
+		if (InWindowHandle != nullptr)
+		{
+			FScopeLock Lock(&GWindowSelectorMutex);
+			if (const FString* Found = GWindowCanvasSelectors.Find(InWindowHandle))
+			{
+				if (!Found->IsEmpty())
+				{
+					return *Found;
+				}
+			}
+		}
+		return TEXT("#canvas");
+	}
+}
+
+namespace UE::WebGPU
+{
+	void* GetNativeDeviceHandle()
+	{
+		return GWebGPU.Device;
+	}
+
+	void* GetNativeQueueHandle()
+	{
+		return GWebGPU.Queue;
+	}
+
+	void* GetNativeTextureHandle(FRHITexture* Texture)
+	{
+		if (!Texture)
+		{
+			return nullptr;
+		}
+		FWebGPUTexture* WebGPUTex = static_cast<FWebGPUTexture*>(Texture->GetTextureBaseRHI());
+		return WebGPUTex ? WebGPUTex->Texture : nullptr;
+	}
+
+	void* GetNativeBufferHandle(FRHIBuffer* Buffer)
+	{
+		if (!Buffer)
+		{
+			return nullptr;
+		}
+		FWebGPUBuffer* WebGPUBuf = static_cast<FWebGPUBuffer*>(Buffer);
+		return WebGPUBuf ? WebGPUBuf->Buffer : nullptr;
+	}
+
+	void* GetViewportOffscreenTextureHandle(FRHIViewport* Viewport, uint32& OutWidth, uint32& OutHeight)
+	{
+		OutWidth = 0;
+		OutHeight = 0;
+#if PLATFORM_WASM
+		FWebGPUViewport* WgpuViewport = static_cast<FWebGPUViewport*>(Viewport);
+		if (WgpuViewport && WgpuViewport->Offscreen)
+		{
+			OutWidth = WgpuViewport->OffscreenX;
+			OutHeight = WgpuViewport->OffscreenY;
+			return WgpuViewport->Offscreen;
+		}
+#endif
+		return nullptr;
+	}
+
+	void FlushAndRunOnExecutor(TFunction<void()>&& Work)
+	{
+		if (GWebGPURHI && GWebGPURHI->Context)
+		{
+			GWebGPURHI->Context->Flush();
+		}
+		GWebGPUExecutor.Enqueue(MoveTemp(Work));
+	}
+
+	void RunOnExecutorAndWait(TFunction<void()>&& Work)
+	{
+		if (GWebGPUExecutor.IsExecutorThread())
+		{
+			Work();
+			return;
+		}
+		GWebGPUExecutor.EnqueueAndWait(MoveTemp(Work));
+	}
+
+	void RegisterWindowCanvasSelector(void* WindowHandle, const FString& Selector)
+	{
+		if (!WindowHandle)
+		{
+			return;
+		}
+		FScopeLock Lock(&GWindowSelectorMutex);
+		GWindowCanvasSelectors.Add(WindowHandle, Selector);
+	}
+
+	void UnregisterWindowCanvasSelector(void* WindowHandle)
+	{
+		if (!WindowHandle)
+		{
+			return;
+		}
+		FScopeLock Lock(&GWindowSelectorMutex);
+		GWindowCanvasSelectors.Remove(WindowHandle);
+	}
+
+	void SetOfflineCaptureNoRAF(bool bEnable)
+	{
+		GOfflineCaptureNoRAF.store(bEnable, std::memory_order_release);
+	}
+
+	void SetPostPresentCallback(TFunction<void(FRHIViewport*, void*, uint32, uint32)>&& Callback)
+	{
+		FScopeLock Lock(&GPostPresentCallbackMutex);
+		GPostPresentCallback = MoveTemp(Callback);
 	}
 }
 
@@ -117,8 +239,9 @@ void FWebGPUViewport::ConfigureSurface()
 		Source.hwnd = WindowHandle;
 		Desc.nextInChain = &Source.chain;
 #elif PLATFORM_WASM
+		const FTCHARToUTF8 SelectorUtf8(*ResolveWindowCanvasSelector(WindowHandle));
 		WGPUEmscriptenSurfaceSourceCanvasHTMLSelector Source = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
-		Source.selector = WebGPUString("#canvas");
+		Source.selector = WebGPUString(SelectorUtf8.Get());
 		Desc.nextInChain = &Source.chain;
 #endif
 		Surface = wgpuInstanceCreateSurface(GWebGPUExecutor.Instance, &Desc);
@@ -367,7 +490,10 @@ void FWebGPUDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 			if (bPresentDefaultSurface)
 			{
 #if PLATFORM_WASM
-				Target->PresentOffscreen(); // the browser presents the canvas texture when this main-thread task returns
+				if (!GOfflineCaptureNoRAF.load(std::memory_order_acquire))
+				{
+					Target->PresentOffscreen(); // the browser presents the canvas texture when this main-thread task returns
+				}
 #endif
 				if (Target->CurrentTexture)
 				{
@@ -381,6 +507,20 @@ void FWebGPUDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 					Target->CurrentTexture = nullptr;
 				}
 			}
+#if PLATFORM_WASM
+			if (Target->Offscreen)
+			{
+				TFunction<void(FRHIViewport*, void*, uint32, uint32)> CallbackCopy;
+				{
+					FScopeLock Lock(&GPostPresentCallbackMutex);
+					CallbackCopy = GPostPresentCallback;
+				}
+				if (CallbackCopy)
+				{
+					CallbackCopy(Target, Target->Offscreen, Target->OffscreenX, Target->OffscreenY);
+				}
+			}
+#endif
 			Target->FramesPresented.store(Frame);
 			UE::WebGPU::OnFramePresented(Frame);   // timestamp sets carry the executor's frame
 			UE::WebGPU::TickMemoryGuard(Frame);    // WasmForge: 1 Hz VRAM & Wasm linear heap watermark guard

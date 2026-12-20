@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "Containers/Map.h"
 #include "GenericPlatform/GenericApplication.h"
 #include "GenericPlatform/GenericWindow.h"
 #include "GenericPlatform/GenericWindowDefinition.h"
@@ -16,33 +17,63 @@
 
 class FWasmTextInputMethodSystem;
 
-class FWasmWindow : public FGenericWindow
+class FWasmWindow : public FGenericWindow, public TSharedFromThis<FWasmWindow>
 {
 public:
-	void Initialize(const TSharedRef<FGenericWindowDefinition>& InDefinition, bool bShowImmediately);
+	virtual ~FWasmWindow() override;
 
-	virtual void ReshapeWindow(int32 X, int32 Y, int32 Width, int32 Height) override;
-	/** Marks the window destroyed: it is no longer the canvas's window (its SWindow may hold it a little longer) */
-	virtual void Destroy() override { bDestroyed = true; }
+	void Initialize(const TSharedRef<FGenericWindowDefinition>& InDefinition, bool bShowImmediately);
+	void Initialize(uint32 InWindowId, bool bInIsPopupWindow, const TSharedRef<FGenericWindowDefinition>& InDefinition, bool bShowImmediately);
+	void SetMessageHandler(const TSharedRef<FGenericApplicationMessageHandler>& InHandler) { MessageHandler = InHandler; }
+
+	uint32 GetWindowId() const { return WindowId; }
+	const FString& GetCanvasSelector() const { return CanvasSelector; }
+	bool IsPopupWindow() const { return bIsPopupWindow; }
+	FIntPoint GetScreenOrigin() const { return FIntPoint(PosX, PosY); }
+	void UpdatePopupMetrics(int32 InLeft, int32 InTop, double InCssWidth, double InCssHeight, float InDpr, bool bNotifySlate);
+	void SetPopupFocused(bool bInFocused) { bIsFocused = bInFocused; }
+
+	virtual void ReshapeWindow(int32 X, int32 Y, int32 InWidth, int32 InHeight) override;
+	virtual void MoveWindowTo(int32 X, int32 Y) override;
+	/** Marks the window destroyed and releases any secondary popup and WebGPU selector registration */
+	virtual void Destroy() override;
 	virtual bool GetFullScreenInfo(int32& X, int32& Y, int32& Width, int32& Height) const override;
-	virtual void Show() override { bIsVisible = true; }
-	virtual void Hide() override { bIsVisible = false; }
+	virtual bool GetRestoredDimensions(int32& X, int32& Y, int32& OutWidth, int32& OutHeight) override { return GetFullScreenInfo(X, Y, OutWidth, OutHeight); }
+	virtual void Show() override;
+	virtual void Hide() override;
+	virtual void SetWindowFocus() override;
+	virtual void SetText(const TCHAR* const Text) override;
 	virtual bool IsVisible() const override { return bIsVisible; }
 	virtual void SetWindowMode(EWindowMode::Type InNewWindowMode) override { WindowMode = InNewWindowMode; }
 	virtual EWindowMode::Type GetWindowMode() const override { return WindowMode; }
 	virtual bool IsPointInWindow(int32 X, int32 Y) const override { return X >= 0 && Y >= 0 && X < Width && Y < Height; }
-	/** The RHI ignores the handle on Wasm (its surface is the #canvas element); Slate only needs it to be non-null */
+	/** The RHI maps this window handle to its canvas selector (#canvas or #ue-win-<id>) */
 	virtual void* GetOSWindowHandle() const override { return const_cast<FWasmWindow*>(this); }
-	virtual bool IsForegroundWindow() const override { return true; }
-	virtual bool IsFullscreenSupported() const override { return true; }
+	virtual bool IsForegroundWindow() const override { return bIsVisible && (!bIsPopupWindow || bIsFocused); }
+	virtual bool IsFullscreenSupported() const override { return !bIsPopupWindow; }
 	virtual bool IsRenderingOffScreen() const override { return false; }
+	virtual float GetDPIScaleFactor() const override { return DPIScaleFactor; }
 
 	int32 Width = 0;
 	int32 Height = 0;
 	bool bDestroyed = false;
 
 private:
+	void EnsurePopupOpened();
+	void RegisterSelector();
+	void UnregisterSelector();
+
+	TSharedPtr<FGenericApplicationMessageHandler> MessageHandler;
+	uint32 WindowId = 0;
+	FString CanvasSelector = TEXT("#canvas");
+	bool bIsPopupWindow = false;
+	bool bPopupOpened = false;
+	bool bSelectorRegistered = false;
 	bool bIsVisible = false;
+	bool bIsFocused = true;
+	int32 PosX = 0;
+	int32 PosY = 0;
+	float DPIScaleFactor = 1.0f;
 	EWindowMode::Type WindowMode = EWindowMode::Windowed;
 };
 
@@ -58,21 +89,25 @@ public:
 	virtual void Show(bool bShow) override { bShown = bShow; Apply(); }
 	virtual void Lock(const RECT* const Bounds) override {}
 	virtual void SetTypeShape(EMouseCursor::Type InCursorType, void* CursorHandle) override {}
+	void SetTargetWindowId(uint32 InWindowId);
 
 private:
-	/** Sets the canvas's CSS cursor on the browser main thread when it changes */
+	/** Sets the target window canvas's CSS cursor on the browser main thread when it changes */
 	void Apply();
 
 	FVector2D Position = FVector2D::ZeroVector;
 	EMouseCursor::Type Type = EMouseCursor::Default;
 	bool bShown = true;
+	uint32 TargetWindowId = 0;
 	const char* AppliedCss = nullptr;
+	uint32 AppliedWindowId = MAX_uint32;
 };
 
 class FWasmApplication : public GenericApplication
 {
 public:
 	FWasmApplication();
+	virtual ~FWasmApplication() override;
 
 	virtual TSharedRef<FGenericWindow> MakeWindow() override;
 	virtual void InitializeWindow(const TSharedRef<FGenericWindow>& Window, const TSharedRef<FGenericWindowDefinition>& InDefinition,
@@ -86,9 +121,8 @@ public:
 	 *  high-precision mode Slate gets only raw movement, and only while the canvas holds pointer lock (see PumpMessages) */
 	virtual void SetHighPrecisionMouseMode(const bool Enable, const TSharedPtr<FGenericWindow>& InWindow) override;
 	virtual bool IsUsingHighPrecisionMouseMode() const override { return bHighPrecisionMouse; }
-	/** None: every window draws into the one canvas and only Slate knows where each is and which is on top, so Slate finds
-	 *  the window under the pointer itself (a native window named here would be the only one Slate hit-tests) */
-	virtual TSharedPtr<FGenericWindow> GetWindowUnderCursor() override { return nullptr; }
+	/** Returns the hovered secondary popup window when active, else nullptr so Slate hit-tests windows sharing #canvas */
+	virtual TSharedPtr<FGenericWindow> GetWindowUnderCursor() override;
 	virtual FModifierKeysState GetModifierKeys() const override;
 	virtual EWindowTransparency GetWindowTransparencySupport() const override { return EWindowTransparency::None; }
 	virtual void SetMessageHandler(const TSharedRef<FGenericApplicationMessageHandler>& InMessageHandler) override;
@@ -97,6 +131,14 @@ public:
 	virtual void PollGameDeviceState(const float TimeDelta) override;
 	virtual bool IsGamepadAttached() const override;
 	virtual ITextInputMethodSystem* GetTextInputMethodSystem() override;
+	virtual void DestroyApplication() override;
+
+	/** Called by secondary FWasmWindow::Destroy() to clean up tracking maps and hover/focus state. */
+	void OnWindowDestroyed(uint32 InWindowId);
+	/** Called before opening an external browser modal (e.g. File System Access picker) to release pointer lock and held keys. */
+	void NotifyExternalModalOpening();
+	/** Looks up a tracked window by ID (0 = primary #canvas, >= 1 = popup #ue-win-<id>). */
+	TSharedPtr<FWasmWindow> GetWindowById(uint32 InWindowId) const;
 
 	/** An input event as the browser reported it (filled by the Wasm callbacks, on the game thread) */
 	struct FEvent
@@ -129,14 +171,24 @@ private:
 	bool IsPageTextFieldKey(const FEvent& Event) const;
 	/** The browser window resized (a rotation): sizes the canvas to its CSS size and tells Slate the window's new size */
 	void HandleResize(const TSharedPtr<FGenericWindow>& Window);
+	/** Drains forwarded mouse, wheel, keyboard, resize, focus, and close events from secondary popup windows. */
+	void PumpSubWindowEvents();
 	/** Whether a window of this definition can be the canvas's window: a Normal, regular window (no menu, tooltip, notification,
 	 *  cursor decorator or other popup) */
 	static bool IsCanvasWindowDefinition(const FGenericWindowDefinition& Definition);
+	/** Whether a secondary window should spawn an independent same-origin popup window. */
+	static bool IsSecondaryPopupDefinition(const FGenericWindowDefinition& Definition);
 	/** The canvas's window (CanvasWindow while it is not destroyed), or none */
 	TSharedPtr<FGenericWindow> GetCanvasWindow() const;
 	/** The canvas's window: the first Normal, regular window this application made; a window made while it lives never
 	 *  replaces it, and only after it is destroyed does the next such window take over (a game window made again) */
 	TWeakPtr<FWasmWindow> CanvasWindow;
+	/** Multi-window map: WindowId 0 -> primary #canvas, WindowId >= 1 -> secondary popup #ue-win-<id>. */
+	TMap<uint32, TSharedPtr<FWasmWindow>> Windows;
+	uint32 NextSubWindowId = 1;
+	uint32 HoveredWindowId = 0;
+	uint32 FocusedWindowId = 0;
+	bool bDestroyed = false;
 
 	TSharedPtr<class FWasmGamepad> Gamepad;
 	TArray<TSharedPtr<class IInputDevice>> ExternalInputDevices;

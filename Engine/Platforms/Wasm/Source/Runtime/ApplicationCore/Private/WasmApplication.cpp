@@ -5,6 +5,7 @@
 #include "WasmClipboard.h"
 #include "WasmGamepad.h"
 #include "WasmTextInputMethodSystem.h"
+#include "Containers/StringConv.h"
 #include "Features/IModularFeatures.h"
 #include "GenericPlatform/GenericWindowDefinition.h"
 #include "GenericPlatform/GenericApplicationMessageHandler.h"
@@ -14,12 +15,24 @@
 #include "IInputDeviceModule.h"
 #include "Logging/LogMacros.h"
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <emscripten/emscripten.h>
 #include <emscripten/html5.h>
 #include <emscripten/proxying.h>
 #include <emscripten/threading.h>
 
 DEFINE_LOG_CATEGORY_STATIC(LogWasmInput, Log, All);
+
+#if PLATFORM_WASM
+namespace UE::WebGPU
+{
+	// Weakly linked into WebGPURHI when present (monolithic build) without introducing a circular Build.cs dependency
+	// between ApplicationCore and WebGPURHI (RHI depends on ApplicationCore).
+	extern void RegisterWindowCanvasSelector(void* WindowHandle, const FString& Selector) __attribute__((weak));
+	extern void UnregisterWindowCanvasSelector(void* WindowHandle) __attribute__((weak));
+}
+#endif
 
 static TAutoConsoleVariable<int32> CVarWasmInputLog(TEXT("Wasm.InputLog"), 0,
 	TEXT("1: log every keyboard, mouse and wheel event the Wasm application hands to Slate (P5.6 verification)"));
@@ -370,6 +383,165 @@ namespace
 	int32 TouchIds[MaxTouches];
 	bool bTouchIdsInitialized = false;
 
+	/** Lock-free pending count of popup sub-window events waiting on the browser main thread */
+	alignas(4) std::atomic<int32> GSubWindowPendingCount{ 0 };
+	static_assert(sizeof(std::atomic<int32>) == sizeof(int32) && std::atomic<int32>::is_always_lock_free, "atomic int32 required for Atomics.store");
+
+	enum class EWasmSubWindowEventKind : uint8
+	{
+		MouseMove = 0,
+		MouseDown = 1,
+		MouseUp = 2,
+		MouseDoubleClick = 3,
+		Wheel = 4,
+		KeyDown = 5,
+		KeyUp = 6,
+		Focus = 7,
+		Close = 8,
+		Resize = 9
+	};
+
+	struct FWasmSubWindowEvent
+	{
+		EWasmSubWindowEventKind Kind = EWasmSubWindowEventKind::MouseMove;
+		uint32 WindowId = 0;
+		double ClientX = 0.0;
+		double ClientY = 0.0;
+		double Width = 0.0;
+		double Height = 0.0;
+		double DeltaY = 0.0;
+		double Dpr = 1.0;
+		int32 Button = 0;
+		int32 DeltaMode = 0;
+		int32 KeyCode = 0;
+		int32 Location = 0;
+		bool bFocused = false;
+		bool bRepeat = false;
+		bool bCtrl = false;
+		bool bShift = false;
+		bool bAlt = false;
+		bool bMeta = false;
+		FString Key;
+	};
+
+	bool ParseSignedIntToken(const ANSICHAR*& Cursor, const ANSICHAR* End, int32& OutValue)
+	{
+		while (Cursor < End && *Cursor == ' ') { ++Cursor; }
+		if (Cursor >= End) { return false; }
+		bool bNegative = false;
+		if (*Cursor == '-') { bNegative = true; ++Cursor; }
+		if (Cursor >= End || *Cursor < '0' || *Cursor > '9') { return false; }
+		int64 Acc = 0;
+		while (Cursor < End && *Cursor >= '0' && *Cursor <= '9')
+		{
+			Acc = Acc * 10 + static_cast<int64>(*Cursor - '0');
+			if (Acc > static_cast<int64>(MAX_int32)) { Acc = static_cast<int64>(MAX_int32); }
+			++Cursor;
+		}
+		OutValue = bNegative ? static_cast<int32>(-Acc) : static_cast<int32>(Acc);
+		return true;
+	}
+
+	bool ParseDoubleToken(const ANSICHAR*& Cursor, const ANSICHAR* End, double& OutValue)
+	{
+		while (Cursor < End && *Cursor == ' ') { ++Cursor; }
+		if (Cursor >= End) { return false; }
+		const ANSICHAR* Start = Cursor;
+		while (Cursor < End && *Cursor != ' ' && *Cursor != '\n') { ++Cursor; }
+		if (Cursor == Start) { return false; }
+		ANSICHAR Buf[64];
+		const size_t Len = FMath::Min<size_t>(static_cast<size_t>(Cursor - Start), sizeof(Buf) - 1);
+		std::memcpy(Buf, Start, Len);
+		Buf[Len] = '\0';
+		OutValue = std::strtod(Buf, nullptr);
+		return true;
+	}
+
+	void ParseSerializedSubWindowEvents(const ANSICHAR* Buffer, TArray<FWasmSubWindowEvent>& OutEvents)
+	{
+		if (!Buffer || !*Buffer) { return; }
+		const size_t TotalBytes = std::strlen(Buffer);
+		const ANSICHAR* Cursor = Buffer;
+		const ANSICHAR* const End = Buffer + TotalBytes;
+		while (Cursor < End)
+		{
+			int32 KindRaw = 0;
+			int32 WinIdRaw = 0;
+			double ClientX = 0.0;
+			double ClientY = 0.0;
+			double Width = 0.0;
+			double Height = 0.0;
+			double DeltaY = 0.0;
+			double Dpr = 1.0;
+			int32 Button = 0;
+			int32 DeltaMode = 0;
+			int32 KeyCode = 0;
+			int32 Location = 0;
+			int32 Flags = 0;
+			int32 KeyByteLen = 0;
+			if (!ParseSignedIntToken(Cursor, End, KindRaw) ||
+				!ParseSignedIntToken(Cursor, End, WinIdRaw) ||
+				!ParseDoubleToken(Cursor, End, ClientX) ||
+				!ParseDoubleToken(Cursor, End, ClientY) ||
+				!ParseDoubleToken(Cursor, End, Width) ||
+				!ParseDoubleToken(Cursor, End, Height) ||
+				!ParseDoubleToken(Cursor, End, DeltaY) ||
+				!ParseDoubleToken(Cursor, End, Dpr) ||
+				!ParseSignedIntToken(Cursor, End, Button) ||
+				!ParseSignedIntToken(Cursor, End, DeltaMode) ||
+				!ParseSignedIntToken(Cursor, End, KeyCode) ||
+				!ParseSignedIntToken(Cursor, End, Location) ||
+				!ParseSignedIntToken(Cursor, End, Flags) ||
+				!ParseSignedIntToken(Cursor, End, KeyByteLen))
+			{
+				break;
+			}
+			if (Cursor >= End || *Cursor != '\n') { break; }
+			++Cursor;
+			if (KeyByteLen < 0 || static_cast<size_t>(KeyByteLen) > static_cast<size_t>(End - Cursor)) { break; }
+			FWasmSubWindowEvent& Ev = OutEvents.AddDefaulted_GetRef();
+			Ev.Kind = (KindRaw >= 0 && KindRaw <= static_cast<int32>(EWasmSubWindowEventKind::Resize))
+				? static_cast<EWasmSubWindowEventKind>(KindRaw)
+				: EWasmSubWindowEventKind::MouseMove;
+			Ev.WindowId = WinIdRaw > 0 ? static_cast<uint32>(WinIdRaw) : 0u;
+			Ev.ClientX = ClientX;
+			Ev.ClientY = ClientY;
+			Ev.Width = Width;
+			Ev.Height = Height;
+			Ev.DeltaY = DeltaY;
+			Ev.Dpr = Dpr > 0.0 ? Dpr : 1.0;
+			Ev.Button = Button;
+			Ev.DeltaMode = DeltaMode;
+			Ev.KeyCode = KeyCode;
+			Ev.Location = Location;
+			Ev.bFocused = (Flags & 1) != 0;
+			Ev.bRepeat = (Flags & 2) != 0;
+			Ev.bCtrl = (Flags & 4) != 0;
+			Ev.bShift = (Flags & 8) != 0;
+			Ev.bAlt = (Flags & 16) != 0;
+			Ev.bMeta = (Flags & 32) != 0;
+			if (KeyByteLen > 0)
+			{
+				FUTF8ToTCHAR KeyConv(Cursor, KeyByteLen);
+				Ev.Key = FString(KeyConv.Length(), KeyConv.Get());
+			}
+			Cursor += KeyByteLen;
+			if (Cursor < End && *Cursor == '\n') { ++Cursor; }
+		}
+	}
+
+	int32 SidedKeyCodeFromParts(int32 RawKeyCode, int32 Location)
+	{
+		const bool bRight = Location == DOM_KEY_LOCATION_RIGHT;
+		switch (RawKeyCode)
+		{
+		case 16: return bRight ? 161 : 160;
+		case 17: return bRight ? 163 : 162;
+		case 18: return bRight ? 165 : 164;
+		default: return RawKeyCode;
+		}
+	}
+
 	int32 TouchIndex(int32 DomId, bool bAllocate)
 	{
 		if (!bTouchIdsInitialized)
@@ -451,24 +623,727 @@ namespace
 	}
 }
 
+/** Main thread: mirrors window handle -> CSS selector into Module["wasmWindowSelectors"] for JS diagnostics & RHI interop. */
+EM_JS(void, WasmApplication_RegisterWindowSelectorJS, (double HandleAddr, double SelectorPtr), {
+	if (typeof Module === "undefined") { return; }
+	Module["wasmWindowSelectors"] = Module["wasmWindowSelectors"] || ({});
+	Module["wasmWindowSelectors"][String(Number(HandleAddr))] = UTF8ToString(Number(SelectorPtr));
+});
+
+EM_JS(void, WasmApplication_UnregisterWindowSelectorJS, (double HandleAddr), {
+	if (typeof Module === "undefined" || !Module["wasmWindowSelectors"]) { return; }
+	delete Module["wasmWindowSelectors"][String(Number(HandleAddr))];
+});
+
+/**
+ * Main thread: installs the same-origin Multi-Window popup bridge (popup.html + OffscreenCanvas transfer + BroadcastChannel('ue-wasm-win-<id>')).
+ */
+EM_JS(void, WasmApplication_InitMultiWindowBridge, (double PendingCountAddr), {
+	if (typeof Module === "undefined" || typeof window === "undefined" || Module["ueWasmMultiWindow"]) { return; }
+	var getI32 = function() {
+		return (typeof wasmMemory !== "undefined" && wasmMemory.buffer !== HEAP32.buffer) ? new Int32Array(wasmMemory.buffer) : HEAP32;
+	};
+	var State = Module["ueWasmMultiWindow"] = ({
+		"pendingIndex": Number(PendingCountAddr) / 4,
+		"subWindows": new Map(),
+		"queue": [],
+		"onMessage": null
+	});
+	Module["ueSubWindows"] = Module["ueSubWindows"] || ({});
+
+	State["pushEvent"] = function(Ev) {
+		if (State["queue"].length >= 512) { State["queue"].shift(); }
+		State["queue"].push(Ev);
+		Atomics.store(getI32(), State["pendingIndex"], State["queue"].length);
+	};
+
+	State["closeSubWindow"] = function(Wid) {
+		var Entry = State["subWindows"].get(Wid);
+		if (!Entry) { return; }
+		State["subWindows"].delete(Wid);
+		if (Module["ueSubWindows"]) { delete Module["ueSubWindows"][Wid]; }
+		var Selector = "#ue-win-" + Wid;
+		try {
+			if (typeof specialHTMLTargets !== "undefined" && specialHTMLTargets && Selector in specialHTMLTargets) {
+				delete specialHTMLTargets[Selector];
+			}
+			if (Module["specialHTMLTargets"] && Selector in Module["specialHTMLTargets"]) {
+				delete Module["specialHTMLTargets"][Selector];
+			}
+		} catch (_) {}
+		if (Entry["blockerDialog"]) {
+			try { if (Entry["blockerDialog"].open) { Entry["blockerDialog"].close(); } Entry["blockerDialog"].remove(); } catch (_) {}
+			Entry["blockerDialog"] = null;
+		}
+		if (Entry["channel"]) {
+			try { Entry["channel"].postMessage(({ "type": "close", "id": Wid })); } catch (_) {}
+			try { if (typeof Entry["channel"].close === "function") { Entry["channel"].close(); } } catch (_) {}
+			Entry["channel"] = null;
+		}
+		if (Entry["popup"] && !Entry["popup"].closed) {
+			try { Entry["popup"].close(); } catch (_) {}
+		}
+		Entry["popup"] = null;
+	};
+
+	State["openSubWindow"] = function(Wid, Title, X, Y, CssWidth, CssHeight) {
+		if (!(Wid >= 1) || typeof window === "undefined") { return; }
+		State["closeSubWindow"](Wid);
+		var SafeW = Math.max(200, Math.min(4096, Math.round(Number(CssWidth) || 800)));
+		var SafeH = Math.max(150, Math.min(4096, Math.round(Number(CssHeight) || 600)));
+		var Entry = ({
+			"id": Wid,
+			"title": String(Title || ("Unreal Engine Window #" + Wid)),
+			"popup": null,
+			"channel": null,
+			"blockerDialog": null
+		});
+		State["subWindows"].set(Wid, Entry);
+
+		if (typeof BroadcastChannel === "function") {
+			try {
+				var Chan = new BroadcastChannel("ue-wasm-win-" + Wid);
+				Entry["channel"] = Chan;
+				Chan.onmessage = function(Ev) {
+					var Msg = Ev && Ev.data;
+					if (!Msg || typeof Msg !== "object") { return; }
+					var MType = Msg["type"];
+					if (MType === "ready" || MType === "resize") {
+						State["pushEvent"](({
+							"kind": 9,
+							"id": Wid,
+							"clientX": Number(Msg["left"]) || 0,
+							"clientY": Number(Msg["top"]) || 0,
+							"width": Number(Msg["width"]) || SafeW,
+							"height": Number(Msg["height"]) || SafeH,
+							"dpr": Number(Msg["dpr"]) > 0 ? Number(Msg["dpr"]) : 1
+						}));
+						if (MType === "ready" && Msg["focused"] !== undefined) {
+							State["pushEvent"](({ "kind": 7, "id": Wid, "focused": !!Msg["focused"] }));
+						}
+					} else if (MType === "focus") {
+						State["pushEvent"](({ "kind": 7, "id": Wid, "focused": !!Msg["focused"] }));
+					} else if (MType === "close") {
+						State["pushEvent"](({ "kind": 8, "id": Wid }));
+					} else if (MType === "mouse") {
+						var EvName = Msg["event"];
+						var Kind = EvName === "mousedown" ? 1 : (EvName === "mouseup" ? 2 : (EvName === "dblclick" ? 3 : 0));
+						State["pushEvent"](({
+							"kind": Kind,
+							"id": Wid,
+							"clientX": Number(Msg["clientX"]) || 0,
+							"clientY": Number(Msg["clientY"]) || 0,
+							"button": Msg["button"] | 0
+						}));
+					} else if (MType === "wheel") {
+						State["pushEvent"](({
+							"kind": 4,
+							"id": Wid,
+							"clientX": Number(Msg["clientX"]) || 0,
+							"clientY": Number(Msg["clientY"]) || 0,
+							"deltaY": Number(Msg["deltaY"]) || 0,
+							"deltaMode": Msg["deltaMode"] | 0
+						}));
+					} else if (MType === "key") {
+						var KKind = Msg["event"] === "keyup" ? 6 : 5;
+						State["pushEvent"](({
+							"kind": KKind,
+							"id": Wid,
+							"keyCode": Msg["keyCode"] | 0,
+							"location": Msg["location"] | 0,
+							"repeat": !!Msg["repeat"],
+							"ctrl": !!Msg["ctrlKey"],
+							"shift": !!Msg["shiftKey"],
+							"alt": !!Msg["altKey"],
+							"meta": !!Msg["metaKey"],
+							"key": String(Msg["key"] || "")
+						}));
+					}
+				};
+			} catch (_) {}
+		}
+
+		var PopupUrl = "popup.html?winId=" + Wid;
+		try {
+			var U = new URL("popup.html", window.location.href);
+			U.searchParams.set("winId", String(Wid));
+			if (Entry["title"]) { U.searchParams.set("title", Entry["title"]); }
+			PopupUrl = U.href;
+		} catch (_) {}
+		var Features = "popup=yes,width=" + SafeW + ",height=" + SafeH + ",left=" + Math.round(Number(X) || 80) + ",top=" + Math.round(Number(Y) || 80) + ",resizable=yes";
+		var TryOpen = function() {
+			if (typeof window.open !== "function") { return null; }
+			try {
+				var Win = window.open(PopupUrl, "ue-win-" + Wid, Features);
+				if (Win && !Win.closed) {
+					Entry["popup"] = Win;
+					return Win;
+				}
+			} catch (_) {}
+			return null;
+		};
+		if (TryOpen()) { return; }
+
+		// Popup blocked (opened outside user activation): present a modal <dialog> so a click launches synchronously.
+		if (typeof document !== "undefined" && document.body && typeof HTMLDialogElement !== "undefined") {
+			try {
+				if (document.pointerLockElement) {
+					Module["ueWebExitingLock"] = true;
+					document.exitPointerLock();
+				}
+				var PreviousFocus = document.activeElement;
+				var Dlg = document.createElement("dialog");
+				Entry["blockerDialog"] = Dlg;
+				Dlg.className = "ue-message-box ue-popup-blocker-dialog";
+				Dlg.setAttribute("aria-label", Entry["title"]);
+				Dlg.style.cssText = "background:#1c1c1c;color:#ddd;border:1px solid #333;border-radius:10px;padding:20px 24px;max-width:440px;font:14px/1.5 system-ui,sans-serif;box-shadow:0 12px 36px rgba(0,0,0,0.65);";
+				var Heading = document.createElement("h2");
+				Heading.textContent = "Open Secondary Window";
+				Heading.style.cssText = "margin:0 0 8px;font-size:18px;color:#fff;";
+				var Body = document.createElement("p");
+				Body.textContent = "Allow opening " + Entry["title"] + " in a browser window.";
+				Body.style.cssText = "margin:0 0 18px;color:#b9c2d3;";
+				var Buttons = document.createElement("div");
+				Buttons.style.cssText = "display:flex;justify-content:flex-end;gap:10px;";
+				var CloseDlg = function() {
+					if (Entry["blockerDialog"] === Dlg) { Entry["blockerDialog"] = null; }
+					try { if (Dlg.open) { Dlg.close(); } Dlg.remove(); } catch (_) {}
+					if (PreviousFocus && PreviousFocus.isConnected && typeof PreviousFocus.focus === "function") {
+						try { PreviousFocus.focus(({ "preventScroll": true })); } catch (_) {}
+					}
+				};
+				var CancelBtn = document.createElement("button");
+				CancelBtn.type = "button";
+				CancelBtn.textContent = "Cancel";
+				CancelBtn.style.cssText = "font:inherit;padding:8px 16px;border-radius:6px;border:1px solid #444;background:#2a2a2a;color:#ddd;cursor:pointer;";
+				CancelBtn.addEventListener("click", function() {
+					CloseDlg();
+					State["pushEvent"](({ "kind": 8, "id": Wid }));
+				});
+				var OpenBtn = document.createElement("button");
+				OpenBtn.type = "button";
+				OpenBtn.textContent = "Open Window";
+				OpenBtn.autofocus = true;
+				OpenBtn.style.cssText = "font:inherit;padding:8px 16px;border-radius:6px;border:1px solid #f0b429;background:#f0b429;color:#111;font-weight:600;cursor:pointer;";
+				OpenBtn.addEventListener("click", function() {
+					var Opened = TryOpen();
+					CloseDlg();
+					if (!Opened) { State["pushEvent"](({ "kind": 8, "id": Wid })); }
+				});
+				Buttons.append(CancelBtn, OpenBtn);
+				Dlg.append(Heading, Body, Buttons);
+				Dlg.addEventListener("cancel", function(Ev) {
+					Ev.preventDefault();
+					CloseDlg();
+					State["pushEvent"](({ "kind": 8, "id": Wid }));
+				});
+				document.body.appendChild(Dlg);
+				Dlg.showModal();
+			} catch (_) {
+				State["pushEvent"](({ "kind": 8, "id": Wid }));
+			}
+		}
+	};
+
+	State["onMessage"] = function(Event) {
+		if (!Event || !Event.data || typeof Event.data !== "object") { return; }
+		var OriginOk = !window.location || !window.location.origin || window.location.origin === "null" || Event.origin === window.location.origin;
+		if (!OriginOk) { return; }
+		var Data = Event.data;
+		if (Data["type"] !== "ue-popup-canvas") { return; }
+		var Wid = Data["id"] | 0;
+		var Offscreen = Data["offscreen"];
+		if (!(Wid >= 1) || !Offscreen) { return; }
+		var Selector = "#ue-win-" + Wid;
+		try {
+			if (typeof specialHTMLTargets !== "undefined" && specialHTMLTargets) {
+				specialHTMLTargets[Selector] = Offscreen;
+			}
+			if (Module["specialHTMLTargets"]) {
+				Module["specialHTMLTargets"][Selector] = Offscreen;
+			}
+		} catch (_) {}
+		Module["ueSubWindows"] = Module["ueSubWindows"] || ({});
+		var SubEntry = ({
+			"id": Wid,
+			"selector": Selector,
+			"offscreen": Offscreen,
+			"width": Number(Data["width"]) || 800,
+			"height": Number(Data["height"]) || 600,
+			"dpr": Number(Data["dpr"]) > 0 ? Number(Data["dpr"]) : 1,
+			"transferred": false
+		});
+		Module["ueSubWindows"][Wid] = SubEntry;
+		if (typeof Module["ueOnSubWindowCanvas"] === "function") {
+			try {
+				if (Module["ueOnSubWindowCanvas"](Wid, Offscreen)) {
+					SubEntry["transferred"] = true;
+				}
+			} catch (_) {}
+		}
+		State["pushEvent"](({
+			"kind": 9,
+			"id": Wid,
+			"clientX": Number(Data["left"]) || 0,
+			"clientY": Number(Data["top"]) || 0,
+			"width": SubEntry["width"],
+			"height": SubEntry["height"],
+			"dpr": SubEntry["dpr"]
+		}));
+	};
+	window.addEventListener("message", State["onMessage"]);
+});
+
+EM_JS(void, WasmApplication_ShutdownMultiWindowBridge, (), {
+	if (typeof Module === "undefined" || !Module["ueWasmMultiWindow"]) { return; }
+	var State = Module["ueWasmMultiWindow"];
+	if (State["onMessage"] && typeof window !== "undefined") {
+		window.removeEventListener("message", State["onMessage"]);
+	}
+	if (State["subWindows"] && State["closeSubWindow"]) {
+		Array.from(State["subWindows"].keys()).forEach(function(Wid) { State["closeSubWindow"](Wid); });
+	}
+	delete Module["ueSubWindows"];
+	delete Module["ueWasmMultiWindow"];
+});
+
+EM_JS(void, WasmApplication_OpenSubWindow, (int Wid, double TitlePtr, int X, int Y, int CssWidth, int CssHeight), {
+	var State = (typeof Module !== "undefined") ? Module["ueWasmMultiWindow"] : null;
+	if (!State || !State["openSubWindow"]) { return; }
+	var Title = TitlePtr ? UTF8ToString(Number(TitlePtr)) : "";
+	State["openSubWindow"](Wid | 0, Title, X | 0, Y | 0, CssWidth | 0, CssHeight | 0);
+});
+
+EM_JS(void, WasmApplication_CloseSubWindow, (int Wid), {
+	var State = (typeof Module !== "undefined") ? Module["ueWasmMultiWindow"] : null;
+	if (State && State["closeSubWindow"]) { State["closeSubWindow"](Wid | 0); }
+});
+
+EM_JS(void, WasmApplication_FocusSubWindow, (int Wid), {
+	var State = (typeof Module !== "undefined") ? Module["ueWasmMultiWindow"] : null;
+	var Entry = (State && State["subWindows"]) ? State["subWindows"].get(Wid | 0) : null;
+	if (!Entry) { return; }
+	if (Entry["popup"] && !Entry["popup"].closed) {
+		try { Entry["popup"].focus(); } catch (_) {}
+	}
+	if (Entry["channel"]) {
+		try { Entry["channel"].postMessage(({ "type": "focus", "id": Wid | 0 })); } catch (_) {}
+	}
+});
+
+EM_JS(void, WasmApplication_SetSubWindowTitle, (int Wid, double TitlePtr), {
+	var State = (typeof Module !== "undefined") ? Module["ueWasmMultiWindow"] : null;
+	var Entry = (State && State["subWindows"]) ? State["subWindows"].get(Wid | 0) : null;
+	if (!Entry) { return; }
+	var Title = TitlePtr ? UTF8ToString(Number(TitlePtr)) : "";
+	Entry["title"] = Title;
+	if (Entry["channel"]) {
+		try { Entry["channel"].postMessage(({ "type": "title", "title": Title })); } catch (_) {}
+	}
+});
+
+EM_JS(void, WasmApplication_ReshapeSubWindow, (int Wid, int X, int Y, int CssWidth, int CssHeight), {
+	var State = (typeof Module !== "undefined") ? Module["ueWasmMultiWindow"] : null;
+	var Entry = (State && State["subWindows"]) ? State["subWindows"].get(Wid | 0) : null;
+	if (!Entry || !Entry["channel"]) { return; }
+	var W = Math.max(1, Math.round(Number(CssWidth) || 1));
+	var H = Math.max(1, Math.round(Number(CssHeight) || 1));
+	try { Entry["channel"].postMessage(({ "type": "reshape", "x": X | 0, "y": Y | 0, "width": W, "height": H })); } catch (_) {}
+});
+
+EM_JS(void, WasmApplication_SetSubWindowCursor, (int Wid, const char* Css), {
+	var State = (typeof Module !== "undefined") ? Module["ueWasmMultiWindow"] : null;
+	var Entry = (State && State["subWindows"]) ? State["subWindows"].get(Wid | 0) : null;
+	if (Entry && Entry["channel"]) {
+		try { Entry["channel"].postMessage(({ "type": "cursor", "cursor": UTF8ToString(Number(Css)) })); } catch (_) {}
+	}
+});
+
+EM_JS(void, WasmApplication_DrainSubWindowEvents, (double OutSerializedPtrAddr), {
+	var I32 = (typeof wasmMemory !== "undefined" && wasmMemory.buffer !== HEAP32.buffer) ? new Int32Array(wasmMemory.buffer) : HEAP32;
+	var F64 = (typeof wasmMemory !== "undefined" && wasmMemory.buffer !== HEAPF64.buffer) ? new Float64Array(wasmMemory.buffer) : HEAPF64;
+	var State = (typeof Module !== "undefined") ? Module["ueWasmMultiWindow"] : null;
+	if (!State || !State["queue"] || State["queue"].length === 0) {
+		if (State) { Atomics.store(I32, State["pendingIndex"], 0); }
+		F64[Number(OutSerializedPtrAddr) / 8] = 0;
+		return;
+	}
+	var Drained = State["queue"].splice(0, State["queue"].length);
+	Atomics.store(I32, State["pendingIndex"], 0);
+	var Enc = new TextEncoder();
+	var Payload = "";
+	for (var i = 0; i < Drained.length; ++i) {
+		var Ev = Drained[i];
+		var K = String(Ev["key"] || "");
+		var KBytes = Enc.encode(K).length;
+		var Flags = (Ev["focused"] ? 1 : 0) | (Ev["repeat"] ? 2 : 0) | (Ev["ctrl"] ? 4 : 0) | (Ev["shift"] ? 8 : 0) | (Ev["alt"] ? 16 : 0) | (Ev["meta"] ? 32 : 0);
+		Payload += (Ev["kind"] | 0) + " " + (Ev["id"] | 0) + " " +
+			(Number(Ev["clientX"]) || 0) + " " + (Number(Ev["clientY"]) || 0) + " " +
+			(Number(Ev["width"]) || 0) + " " + (Number(Ev["height"]) || 0) + " " +
+			(Number(Ev["deltaY"]) || 0) + " " + (Number(Ev["dpr"]) || 1) + " " +
+			(Ev["button"] | 0) + " " + (Ev["deltaMode"] | 0) + " " +
+			(Ev["keyCode"] | 0) + " " + (Ev["location"] | 0) + " " +
+			Flags + " " + KBytes + "\n" + K + "\n";
+	}
+	var OutPtr = Payload.length > 0 ? Number(stringToNewUTF8(Payload)) : 0;
+	var F64Out = (typeof wasmMemory !== "undefined" && wasmMemory.buffer !== HEAPF64.buffer) ? new Float64Array(wasmMemory.buffer) : HEAPF64;
+	F64Out[Number(OutSerializedPtrAddr) / 8] = OutPtr;
+});
+
+FWasmWindow::~FWasmWindow()
+{
+	UnregisterSelector();
+}
+
+void FWasmWindow::RegisterSelector()
+{
+	if (bSelectorRegistered)
+	{
+		return;
+	}
+	bSelectorRegistered = true;
+#if PLATFORM_WASM
+	if (&UE::WebGPU::RegisterWindowCanvasSelector != nullptr)
+	{
+		UE::WebGPU::RegisterWindowCanvasSelector(this, CanvasSelector);
+	}
+	struct FSelectorArgs
+	{
+		double HandleAddr = 0.0;
+		TArray<ANSICHAR> SelectorUtf8;
+	};
+	FSelectorArgs* Args = new FSelectorArgs();
+	Args->HandleAddr = static_cast<double>(reinterpret_cast<UPTRINT>(this));
+	const FTCHARToUTF8 Conv(*CanvasSelector);
+	Args->SelectorUtf8.SetNumUninitialized(Conv.Length() + 1);
+	if (Conv.Length() > 0)
+	{
+		FMemory::Memcpy(Args->SelectorUtf8.GetData(), Conv.Get(), static_cast<SIZE_T>(Conv.Length()));
+	}
+	Args->SelectorUtf8[Conv.Length()] = '\0';
+	if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+		[](void* Raw)
+		{
+			FSelectorArgs* A = static_cast<FSelectorArgs*>(Raw);
+			WasmApplication_RegisterWindowSelectorJS(A->HandleAddr, static_cast<double>(reinterpret_cast<UPTRINT>(A->SelectorUtf8.GetData())));
+			delete A;
+		}, Args))
+	{
+		delete Args;
+	}
+#endif
+}
+
+void FWasmWindow::UnregisterSelector()
+{
+	if (!bSelectorRegistered)
+	{
+		return;
+	}
+	bSelectorRegistered = false;
+#if PLATFORM_WASM
+	if (&UE::WebGPU::UnregisterWindowCanvasSelector != nullptr)
+	{
+		UE::WebGPU::UnregisterWindowCanvasSelector(this);
+	}
+	double* HandleBox = new double(static_cast<double>(reinterpret_cast<UPTRINT>(this)));
+	if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+		[](void* Raw)
+		{
+			double* Addr = static_cast<double*>(Raw);
+			WasmApplication_UnregisterWindowSelectorJS(*Addr);
+			delete Addr;
+		}, HandleBox))
+	{
+		delete HandleBox;
+	}
+#endif
+}
+
 void FWasmWindow::Initialize(const TSharedRef<FGenericWindowDefinition>& InDefinition, bool bShowImmediately)
 {
+	Initialize(0, false, InDefinition, bShowImmediately);
+}
+
+void FWasmWindow::Initialize(uint32 InWindowId, bool bInIsPopupWindow, const TSharedRef<FGenericWindowDefinition>& InDefinition, bool bShowImmediately)
+{
 	Definition = InDefinition;
-	Width = FMath::Max(1, FMath::RoundToInt(InDefinition->WidthDesiredOnScreen));
-	Height = FMath::Max(1, FMath::RoundToInt(InDefinition->HeightDesiredOnScreen));
+	WindowId = InWindowId;
+	bIsPopupWindow = bInIsPopupWindow && (InWindowId >= 1);
+	CanvasSelector = bIsPopupWindow ? FString::Printf(TEXT("#ue-win-%u"), WindowId) : TEXT("#canvas");
+	DPIScaleFactor = FMath::Clamp(static_cast<float>(GCanvasScale), 0.5f, 4.0f);
+	if (bIsPopupWindow)
+	{
+		PosX = FMath::IsFinite(InDefinition->XDesiredPositionOnScreen) ? FMath::RoundToInt(InDefinition->XDesiredPositionOnScreen) : 80;
+		PosY = FMath::IsFinite(InDefinition->YDesiredPositionOnScreen) ? FMath::RoundToInt(InDefinition->YDesiredPositionOnScreen) : 80;
+		const int32 DesiredCssW = FMath::Clamp(InDefinition->WidthDesiredOnScreen >= 1.0f ? FMath::RoundToInt(InDefinition->WidthDesiredOnScreen) : 800, 200, 4096);
+		const int32 DesiredCssH = FMath::Clamp(InDefinition->HeightDesiredOnScreen >= 1.0f ? FMath::RoundToInt(InDefinition->HeightDesiredOnScreen) : 600, 150, 4096);
+		Width = FMath::Clamp(FMath::RoundToInt(static_cast<float>(DesiredCssW) * DPIScaleFactor), 1, 8192);
+		Height = FMath::Clamp(FMath::RoundToInt(static_cast<float>(DesiredCssH) * DPIScaleFactor), 1, 8192);
+		bIsFocused = false;
+	}
+	else
+	{
+		PosX = 0;
+		PosY = 0;
+		Width = FMath::Max(1, FMath::RoundToInt(InDefinition->WidthDesiredOnScreen));
+		Height = FMath::Max(1, FMath::RoundToInt(InDefinition->HeightDesiredOnScreen));
+		bIsFocused = true;
+	}
 	bIsVisible = bShowImmediately;
+	RegisterSelector();
+	if (bIsPopupWindow && bShowImmediately)
+	{
+		EnsurePopupOpened();
+	}
+}
+
+void FWasmWindow::EnsurePopupOpened()
+{
+	if (!bIsPopupWindow || bPopupOpened || bDestroyed || WindowId == 0)
+	{
+		return;
+	}
+	bPopupOpened = true;
+	const double SafeRatio = FMath::Max(0.5, static_cast<double>(DPIScaleFactor));
+	const int32 CssW = FMath::Clamp(FMath::RoundToInt(static_cast<double>(Width) / SafeRatio), 200, 4096);
+	const int32 CssH = FMath::Clamp(FMath::RoundToInt(static_cast<double>(Height) / SafeRatio), 150, 4096);
+	const FString Title = (Definition.IsValid() && !Definition->Title.IsEmpty())
+		? Definition->Title
+		: FString::Printf(TEXT("Unreal Engine Window #%u"), WindowId);
+	struct FOpenArgs
+	{
+		uint32 WindowId = 0;
+		int32 X = 0;
+		int32 Y = 0;
+		int32 CssW = 800;
+		int32 CssH = 600;
+		TArray<ANSICHAR> TitleUtf8;
+	};
+	FOpenArgs* Args = new FOpenArgs();
+	Args->WindowId = WindowId;
+	Args->X = PosX;
+	Args->Y = PosY;
+	Args->CssW = CssW;
+	Args->CssH = CssH;
+	const FTCHARToUTF8 Conv(*Title);
+	Args->TitleUtf8.SetNumUninitialized(Conv.Length() + 1);
+	if (Conv.Length() > 0)
+	{
+		FMemory::Memcpy(Args->TitleUtf8.GetData(), Conv.Get(), static_cast<SIZE_T>(Conv.Length()));
+	}
+	Args->TitleUtf8[Conv.Length()] = '\0';
+	if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+		[](void* Raw)
+		{
+			FOpenArgs* A = static_cast<FOpenArgs*>(Raw);
+			WasmApplication_OpenSubWindow(static_cast<int>(A->WindowId),
+				static_cast<double>(reinterpret_cast<UPTRINT>(A->TitleUtf8.GetData())), A->X, A->Y, A->CssW, A->CssH);
+			delete A;
+		}, Args))
+	{
+		delete Args;
+	}
+}
+
+void FWasmWindow::UpdatePopupMetrics(int32 InLeft, int32 InTop, double InCssWidth, double InCssHeight, float InDpr, bool bNotifySlate)
+{
+	if (!bIsPopupWindow || bDestroyed)
+	{
+		return;
+	}
+	const float ClampedDpr = FMath::Clamp(InDpr > 0.0f ? InDpr : DPIScaleFactor, 0.5f, 4.0f);
+	const bool bDpiChanged = !FMath::IsNearlyEqual(DPIScaleFactor, ClampedDpr);
+	DPIScaleFactor = ClampedDpr;
+	PosX = InLeft;
+	PosY = InTop;
+	const int32 NewW = FMath::Clamp(FMath::RoundToInt(FMath::Max(1.0, InCssWidth) * static_cast<double>(DPIScaleFactor)), 1, 8192);
+	const int32 NewH = FMath::Clamp(FMath::RoundToInt(FMath::Max(1.0, InCssHeight) * static_cast<double>(DPIScaleFactor)), 1, 8192);
+	const bool bSizeChanged = (Width != NewW || Height != NewH);
+	Width = NewW;
+	Height = NewH;
+	if (bNotifySlate && MessageHandler.IsValid())
+	{
+		if (bDpiChanged)
+		{
+			MessageHandler->HandleDPIScaleChanged(AsShared());
+		}
+		if (bSizeChanged || bDpiChanged)
+		{
+			MessageHandler->OnSizeChanged(AsShared(), Width, Height, false);
+			MessageHandler->OnResizingWindow(AsShared());
+		}
+	}
 }
 
 void FWasmWindow::ReshapeWindow(int32 X, int32 Y, int32 InWidth, int32 InHeight)
 {
+	if (bIsPopupWindow)
+	{
+		const bool bMoved = (PosX != X || PosY != Y);
+		PosX = X;
+		PosY = Y;
+		const int32 ClampedW = FMath::Clamp(InWidth, 1, 8192);
+		const int32 ClampedH = FMath::Clamp(InHeight, 1, 8192);
+		const bool bResized = (Width != ClampedW || Height != ClampedH);
+		Width = ClampedW;
+		Height = ClampedH;
+		if (bPopupOpened && !bDestroyed)
+		{
+			const double SafeRatio = FMath::Max(0.5, static_cast<double>(DPIScaleFactor));
+			struct FReshapeArgs { uint32 WindowId; int32 X; int32 Y; int32 W; int32 H; };
+			FReshapeArgs* Args = new FReshapeArgs{ WindowId, PosX, PosY, FMath::RoundToInt32(static_cast<double>(Width) / SafeRatio), FMath::RoundToInt32(static_cast<double>(Height) / SafeRatio) };
+			if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+				[](void* Raw)
+				{
+					FReshapeArgs* A = static_cast<FReshapeArgs*>(Raw);
+					WasmApplication_ReshapeSubWindow(static_cast<int>(A->WindowId), A->X, A->Y, A->W, A->H);
+					delete A;
+				}, Args))
+			{
+				delete Args;
+			}
+		}
+		if (bMoved && MessageHandler.IsValid())
+		{
+			MessageHandler->OnMovedWindow(AsShared(), PosX, PosY);
+		}
+		if (bResized && MessageHandler.IsValid())
+		{
+			MessageHandler->OnSizeChanged(AsShared(), Width, Height, false);
+		}
+		return;
+	}
+	(void)X;
+	(void)Y;
 	Width = FMath::Max(1, InWidth);
 	Height = FMath::Max(1, InHeight);
 }
 
+void FWasmWindow::MoveWindowTo(int32 X, int32 Y)
+{
+	const bool bMoved = (PosX != X || PosY != Y);
+	PosX = X;
+	PosY = Y;
+	if (bIsPopupWindow && bPopupOpened && !bDestroyed)
+	{
+		const double SafeRatio = FMath::Max(0.5, static_cast<double>(DPIScaleFactor));
+		struct FReshapeArgs { uint32 WindowId; int32 X; int32 Y; int32 W; int32 H; };
+		FReshapeArgs* Args = new FReshapeArgs{ WindowId, PosX, PosY, FMath::RoundToInt32(static_cast<double>(Width) / SafeRatio), FMath::RoundToInt32(static_cast<double>(Height) / SafeRatio) };
+		if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+			[](void* Raw)
+			{
+				FReshapeArgs* A = static_cast<FReshapeArgs*>(Raw);
+				WasmApplication_ReshapeSubWindow(static_cast<int>(A->WindowId), A->X, A->Y, A->W, A->H);
+				delete A;
+			}, Args))
+		{
+			delete Args;
+		}
+	}
+	if (bMoved && bIsPopupWindow && MessageHandler.IsValid())
+	{
+		MessageHandler->OnMovedWindow(AsShared(), PosX, PosY);
+	}
+}
+
+void FWasmWindow::Show()
+{
+	if (bDestroyed)
+	{
+		return;
+	}
+	bIsVisible = true;
+	if (bIsPopupWindow)
+	{
+		EnsurePopupOpened();
+		SetWindowFocus();
+	}
+}
+
+void FWasmWindow::Hide()
+{
+	bIsVisible = false;
+}
+
+void FWasmWindow::SetWindowFocus()
+{
+	if (bDestroyed || !bIsPopupWindow || WindowId == 0)
+	{
+		return;
+	}
+	EnsurePopupOpened();
+	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+		[](void* Raw) { WasmApplication_FocusSubWindow(static_cast<int>(reinterpret_cast<UPTRINT>(Raw))); },
+		reinterpret_cast<void*>(static_cast<UPTRINT>(WindowId)));
+}
+
+void FWasmWindow::SetText(const TCHAR* const Text)
+{
+	if (!bIsPopupWindow || bDestroyed || WindowId == 0)
+	{
+		return;
+	}
+	struct FTitleArgs
+	{
+		uint32 WindowId = 0;
+		TArray<ANSICHAR> TitleUtf8;
+	};
+	FTitleArgs* Args = new FTitleArgs();
+	Args->WindowId = WindowId;
+	const FString TitleStr = Text ? FString(Text) : FString();
+	const FTCHARToUTF8 Conv(*TitleStr);
+	Args->TitleUtf8.SetNumUninitialized(Conv.Length() + 1);
+	if (Conv.Length() > 0)
+	{
+		FMemory::Memcpy(Args->TitleUtf8.GetData(), Conv.Get(), static_cast<SIZE_T>(Conv.Length()));
+	}
+	Args->TitleUtf8[Conv.Length()] = '\0';
+	if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+		[](void* Raw)
+		{
+			FTitleArgs* A = static_cast<FTitleArgs*>(Raw);
+			WasmApplication_SetSubWindowTitle(static_cast<int>(A->WindowId), static_cast<double>(reinterpret_cast<UPTRINT>(A->TitleUtf8.GetData())));
+			delete A;
+		}, Args))
+	{
+		delete Args;
+	}
+}
+
+void FWasmWindow::Destroy()
+{
+	if (bDestroyed)
+	{
+		return;
+	}
+	bDestroyed = true;
+	bIsVisible = false;
+	UnregisterSelector();
+	if (bIsPopupWindow && WindowId >= 1)
+	{
+		if (bPopupOpened)
+		{
+			bPopupOpened = false;
+			emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+				[](void* Raw) { WasmApplication_CloseSubWindow(static_cast<int>(reinterpret_cast<UPTRINT>(Raw))); },
+				reinterpret_cast<void*>(static_cast<UPTRINT>(WindowId)));
+		}
+		if (GApplication)
+		{
+			GApplication->OnWindowDestroyed(WindowId);
+		}
+	}
+	else if (WindowId == 0 && GApplication)
+	{
+		GApplication->OnWindowDestroyed(0);
+	}
+}
+
 bool FWasmWindow::GetFullScreenInfo(int32& X, int32& Y, int32& OutWidth, int32& OutHeight) const
 {
-	X = 0;
-	Y = 0;
+	X = bIsPopupWindow ? PosX : 0;
+	Y = bIsPopupWindow ? PosY : 0;
 	OutWidth = Width;
 	OutHeight = Height;
 	return true;
@@ -540,9 +1415,48 @@ FWasmApplication::FWasmApplication()
 		[](void*) { WasmApplication_HoldCanvasTouches(); }, nullptr);
 	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 		[](void*) { WasmApplication_WatchLockLoss(int(UPTRINT(&BrowserEndedLocks))); }, nullptr);
+	GSubWindowPendingCount.store(0, std::memory_order_relaxed);
+	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+		[](void*) { WasmApplication_InitMultiWindowBridge(static_cast<double>(reinterpret_cast<UPTRINT>(&GSubWindowPendingCount))); }, nullptr);
 	TextInputMethodSystem = MakeUnique<FWasmTextInputMethodSystem>();
 	TextInputMethodSystem->Initialize();
-	UE_LOG(LogWasmInput, Display, TEXT("Wasm application: keyboard, mouse, IME and wheel callbacks on the game thread (canvas scale %.2f)"), GCanvasScale);
+	UE_LOG(LogWasmInput, Display, TEXT("Wasm application: keyboard, mouse, IME, multi-window and wheel callbacks on the game thread (canvas scale %.2f)"), GCanvasScale);
+}
+
+FWasmApplication::~FWasmApplication()
+{
+	DestroyApplication();
+}
+
+void FWasmApplication::DestroyApplication()
+{
+	if (bDestroyed)
+	{
+		return;
+	}
+	bDestroyed = true;
+	TArray<TSharedPtr<FWasmWindow>> SecondaryWindows;
+	for (const TPair<uint32, TSharedPtr<FWasmWindow>>& Pair : Windows)
+	{
+		if (Pair.Key >= 1 && Pair.Value.IsValid())
+		{
+			SecondaryWindows.Add(Pair.Value);
+		}
+	}
+	for (const TSharedPtr<FWasmWindow>& SubWin : SecondaryWindows)
+	{
+		SubWin->Destroy();
+	}
+	Windows.Reset();
+	CanvasWindow.Reset();
+	HoveredWindowId = 0;
+	FocusedWindowId = 0;
+	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+		[](void*) { WasmApplication_ShutdownMultiWindowBridge(); }, nullptr);
+	if (GApplication == this)
+	{
+		GApplication = nullptr;
+	}
 }
 
 ITextInputMethodSystem* FWasmApplication::GetTextInputMethodSystem()
@@ -586,15 +1500,41 @@ static const char* CssCursor(EMouseCursor::Type Type)
 	}
 }
 
+void FWasmCursor::SetTargetWindowId(uint32 InWindowId)
+{
+	if (TargetWindowId != InWindowId)
+	{
+		TargetWindowId = InWindowId;
+		Apply();
+	}
+}
+
 void FWasmCursor::Apply()
 {
 	const char* Css = bShown ? CssCursor(Type) : "none";
-	if (Css == AppliedCss)
+	if (Css == AppliedCss && TargetWindowId == AppliedWindowId)
 	{
 		return;
 	}
 	AppliedCss = Css;
+	AppliedWindowId = TargetWindowId;
 	// the literals live for the program's life, so the main thread can read the pointer whenever it runs the call
+	if (TargetWindowId >= 1)
+	{
+		struct FSubCursorArgs { uint32 WindowId; const char* Css; };
+		FSubCursorArgs* Args = new FSubCursorArgs{ TargetWindowId, Css };
+		if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+			[](void* Raw)
+			{
+				FSubCursorArgs* A = static_cast<FSubCursorArgs*>(Raw);
+				WasmApplication_SetSubWindowCursor(static_cast<int>(A->WindowId), A->Css);
+				delete A;
+			}, Args))
+		{
+			delete Args;
+		}
+		return;
+	}
 	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 		[](void* Arg) { WasmApplication_SetCanvasCursor(static_cast<const char*>(Arg)); }, const_cast<char*>(Css));
 }
@@ -611,6 +1551,10 @@ bool FWasmApplication::IsMouseAttached() const
 
 void FWasmApplication::SetHighPrecisionMouseMode(const bool Enable, const TSharedPtr<FGenericWindow>& InWindow)
 {
+	if (Enable && InWindow.IsValid() && StaticCastSharedPtr<FWasmWindow>(InWindow)->IsPopupWindow())
+	{
+		return;
+	}
 	if (Enable == bHighPrecisionMouse)
 	{
 		return;
@@ -633,6 +1577,67 @@ void FWasmApplication::SetHighPrecisionMouseMode(const bool Enable, const TShare
 		[](void* Arg) { WasmApplication_SetPointerCapture(int(UPTRINT(Arg))); }, reinterpret_cast<void*>(UPTRINT(Enable ? 1 : 0)));
 }
 
+void FWasmApplication::NotifyExternalModalOpening()
+{
+	if (bDestroyed)
+	{
+		return;
+	}
+	if (bHighPrecisionMouse)
+	{
+		SetHighPrecisionMouseMode(false, nullptr);
+	}
+	else
+	{
+		// Even when high-precision mode is off, ensure any active browser pointer lock is cleanly exited without synthesizing Escape.
+		emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+			[](void*) { WasmApplication_SetPointerCapture(0); }, nullptr);
+	}
+	FEvent Release;
+	Release.Type = FEvent::EType::ReleaseKeys;
+	Pending.Add(Release);
+}
+
+void FWasmApplication::OnWindowDestroyed(uint32 InWindowId)
+{
+	Windows.Remove(InWindowId);
+	if (InWindowId >= 1)
+	{
+		if (HoveredWindowId == InWindowId)
+		{
+			HoveredWindowId = 0;
+			if (Cursor.IsValid())
+			{
+				StaticCastSharedPtr<FWasmCursor>(Cursor)->SetTargetWindowId(0);
+			}
+		}
+		if (FocusedWindowId == InWindowId)
+		{
+			FocusedWindowId = 0;
+		}
+	}
+}
+
+TSharedPtr<FWasmWindow> FWasmApplication::GetWindowById(uint32 InWindowId) const
+{
+	return Windows.FindRef(InWindowId);
+}
+
+TSharedPtr<FGenericWindow> FWasmApplication::GetWindowUnderCursor()
+{
+	if (HoveredWindowId >= 1)
+	{
+		if (TSharedPtr<FWasmWindow> PopupWin = Windows.FindRef(HoveredWindowId))
+		{
+			if (!PopupWin->bDestroyed)
+			{
+				return PopupWin;
+			}
+		}
+	}
+	return nullptr;
+}
+
 TSharedRef<FGenericWindow> FWasmApplication::MakeWindow()
 {
 	return MakeShareable(new FWasmWindow());
@@ -641,26 +1646,45 @@ TSharedRef<FGenericWindow> FWasmApplication::MakeWindow()
 void FWasmApplication::InitializeWindow(const TSharedRef<FGenericWindow>& InWindow, const TSharedRef<FGenericWindowDefinition>& InDefinition,
 	const TSharedPtr<FGenericWindow>& InParent, const bool bShowImmediately)
 {
+	(void)InParent;
 	const TSharedRef<FWasmWindow> Window = StaticCastSharedRef<FWasmWindow>(InWindow);
-	Window->Initialize(InDefinition, bShowImmediately);
-	// The application keeps no list of windows: each one lives as long as its SWindow holds it, so a destroyed one (a closed
-	// menu or tooltip) goes away with its SWindow
-	// The canvas's window is remembered: the first Normal, regular window, until it is destroyed (then the next one, a game
-	// window made again). It gets one size check on the next pump: a turn of the phone before the resize callback was
-	// registered (its event had no listener) or before this window existed left the canvas and the window at the page's first
-	// size (UE-411884). HandleResize does nothing when the canvas's window already has the canvas's size
+	Window->SetMessageHandler(MessageHandler);
+	// Primary canvas window (WindowId = 0 -> "#canvas"): the first Normal, regular window (or replacement once destroyed).
 	if (!GetCanvasWindow().IsValid() && IsCanvasWindowDefinition(*InDefinition))
 	{
+		Window->Initialize(0, false, InDefinition, bShowImmediately);
+		Windows.Add(0, Window);
 		CanvasWindow = Window;
 		FEvent Check;
 		Check.Type = FEvent::EType::Resize;
 		Pending.Add(Check);
+		return;
 	}
+	// Secondary top-level window (WindowId >= 1 -> "#ue-win-<id>"): opens an independent same-origin popup.html shell.
+	if (GetCanvasWindow().IsValid() && IsSecondaryPopupDefinition(*InDefinition))
+	{
+		const uint32 SubId = NextSubWindowId++;
+		Windows.Add(SubId, Window);
+		Window->Initialize(SubId, true, InDefinition, bShowImmediately);
+		UE_LOG(LogWasmInput, Display, TEXT("Wasm application: created secondary window id=%u selector=%s"), SubId, *Window->GetCanvasSelector());
+		return;
+	}
+	// Auxiliary Slate windows (tooltips, menus, notifications, cursor decorators) share the primary #canvas.
+	Window->Initialize(0, false, InDefinition, bShowImmediately);
 }
 
 bool FWasmApplication::IsCanvasWindowDefinition(const FGenericWindowDefinition& Definition)
 {
 	return Definition.Type == EWindowType::Normal && Definition.IsRegularWindow;
+}
+
+bool FWasmApplication::IsSecondaryPopupDefinition(const FGenericWindowDefinition& Definition)
+{
+	return Definition.Type != EWindowType::ToolTip
+		&& Definition.Type != EWindowType::Menu
+		&& Definition.Type != EWindowType::Notification
+		&& Definition.Type != EWindowType::CursorDecorator
+		&& (Definition.IsRegularWindow || Definition.AppearsInTaskbar || Definition.IsModalWindow);
 }
 
 TSharedPtr<FGenericWindow> FWasmApplication::GetCanvasWindow() const
@@ -710,6 +1734,8 @@ void FWasmApplication::PumpMessages(const float TimeDelta)
 	{
 		TextInputMethodSystem->TickGameThread(MessageHandler);
 	}
+	// WasmForge: drain events forwarded from secondary popup windows (lock-free zero-cost check when none exist)
+	PumpSubWindowEvents();
 	if (Pending.Num() == 0)
 	{
 		return;
@@ -844,6 +1870,11 @@ void FWasmApplication::PumpMessages(const float TimeDelta)
 		case FEvent::EType::MouseUp:
 		{
 			bMouseSeen = true;
+			if (HoveredWindowId != 0)
+			{
+				HoveredWindowId = 0;
+				StaticCastSharedPtr<FWasmCursor>(Cursor)->SetTargetWindowId(0);
+			}
 			if (!Event.bPointerLocked)
 			{
 				FreePointerPosition = FVector2D(Event.X, Event.Y);
@@ -877,6 +1908,11 @@ void FWasmApplication::PumpMessages(const float TimeDelta)
 				break;
 			}
 			bMouseSeen = true;
+			if (HoveredWindowId != 0)
+			{
+				HoveredWindowId = 0;
+				StaticCastSharedPtr<FWasmCursor>(Cursor)->SetTargetWindowId(0);
+			}
 			if (!Event.bPointerLocked)
 			{
 				FreePointerPosition = FVector2D(Event.X, Event.Y);
@@ -897,6 +1933,11 @@ void FWasmApplication::PumpMessages(const float TimeDelta)
 			break;
 		case FEvent::EType::Wheel:
 			bMouseSeen = true;
+			if (HoveredWindowId != 0)
+			{
+				HoveredWindowId = 0;
+				StaticCastSharedPtr<FWasmCursor>(Cursor)->SetTargetWindowId(0);
+			}
 			MessageHandler->OnMouseWheel(Event.DY, FVector2D(Event.X, Event.Y));
 			break;
 		case FEvent::EType::TouchStart:
@@ -998,9 +2039,166 @@ void FWasmApplication::HandleResize(const TSharedPtr<FGenericWindow>& Window)
 	MessageHandler->OnResizingWindow(Window.ToSharedRef());
 }
 
+void FWasmApplication::PumpSubWindowEvents()
+{
+	if (GSubWindowPendingCount.load(std::memory_order_acquire) <= 0)
+	{
+		return;
+	}
+	double SerializedPtr = 0.0;
+	if (emscripten_is_main_runtime_thread())
+	{
+		WasmApplication_DrainSubWindowEvents(static_cast<double>(reinterpret_cast<UPTRINT>(&SerializedPtr)));
+	}
+	else
+	{
+		emscripten_proxy_sync(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+			[](void* Out) { WasmApplication_DrainSubWindowEvents(static_cast<double>(reinterpret_cast<UPTRINT>(Out))); }, &SerializedPtr);
+	}
+	ANSICHAR* Buffer = reinterpret_cast<ANSICHAR*>(static_cast<UPTRINT>(SerializedPtr));
+	if (!Buffer)
+	{
+		return;
+	}
+	TArray<FWasmSubWindowEvent> SubEvents;
+	ParseSerializedSubWindowEvents(Buffer, SubEvents);
+	std::free(Buffer);
+
+	FWasmCursor& Mouse = *StaticCastSharedPtr<FWasmCursor>(Cursor);
+	for (const FWasmSubWindowEvent& SubEvent : SubEvents)
+	{
+		TSharedPtr<FWasmWindow> SubWin = Windows.FindRef(SubEvent.WindowId);
+		if (!SubWin.IsValid() || SubWin->bDestroyed)
+		{
+			continue;
+		}
+		switch (SubEvent.Kind)
+		{
+		case EWasmSubWindowEventKind::Resize:
+			SubWin->UpdatePopupMetrics(
+				FMath::RoundToInt(SubEvent.ClientX),
+				FMath::RoundToInt(SubEvent.ClientY),
+				SubEvent.Width,
+				SubEvent.Height,
+				static_cast<float>(SubEvent.Dpr),
+				true);
+			break;
+		case EWasmSubWindowEventKind::Close:
+			if (HoveredWindowId == SubEvent.WindowId)
+			{
+				HoveredWindowId = 0;
+				Mouse.SetTargetWindowId(0);
+			}
+			MessageHandler->OnWindowClose(SubWin.ToSharedRef());
+			break;
+		case EWasmSubWindowEventKind::Focus:
+			SubWin->SetPopupFocused(SubEvent.bFocused);
+			if (!SubEvent.bFocused && FocusedWindowId == SubEvent.WindowId)
+			{
+				MessageHandler->OnWindowActivationChanged(SubWin.ToSharedRef(), EWindowActivation::Deactivate);
+				FocusedWindowId = 0;
+			}
+			else if (SubEvent.bFocused && FocusedWindowId != SubEvent.WindowId)
+			{
+				if (TSharedPtr<FWasmWindow> PrevWin = Windows.FindRef(FocusedWindowId))
+				{
+					if (!PrevWin->bDestroyed)
+					{
+						MessageHandler->OnWindowActivationChanged(PrevWin.ToSharedRef(), EWindowActivation::Deactivate);
+					}
+				}
+				FocusedWindowId = SubEvent.WindowId;
+				MessageHandler->OnWindowActivationChanged(SubWin.ToSharedRef(), EWindowActivation::Activate);
+			}
+			break;
+		case EWasmSubWindowEventKind::KeyDown:
+		case EWasmSubWindowEventKind::KeyUp:
+		{
+			const int32 Code = SidedKeyCodeFromParts(SubEvent.KeyCode, SubEvent.Location);
+			const FTCHARToUTF8 KeyUtf8(*SubEvent.Key);
+			const bool bBackspace = SubEvent.KeyCode == 8 && !SubEvent.bMeta && FCStringAnsi::Strcmp(KeyUtf8.Get(), "Backspace") == 0;
+			const uint32 Character = bBackspace ? 8u : PrintableCharacter(KeyUtf8.Get());
+			if (SubEvent.Kind == EWasmSubWindowEventKind::KeyDown)
+			{
+				KeysDown.Add(Code);
+				MessageHandler->OnKeyDown(Code, Character, SubEvent.bRepeat);
+				if (Character != 0 && (bBackspace || (!SubEvent.bCtrl && !SubEvent.bMeta)))
+				{
+					if (!(Character == 8 && (SubEvent.bCtrl || SubEvent.bAlt)))
+					{
+						MessageHandler->OnKeyChar(static_cast<TCHAR>(Character), SubEvent.bRepeat);
+					}
+				}
+			}
+			else
+			{
+				KeysDown.Remove(Code);
+				MessageHandler->OnKeyUp(Code, Character, false);
+			}
+			break;
+		}
+		case EWasmSubWindowEventKind::MouseMove:
+		case EWasmSubWindowEventKind::MouseDown:
+		case EWasmSubWindowEventKind::MouseUp:
+		case EWasmSubWindowEventKind::MouseDoubleClick:
+		case EWasmSubWindowEventKind::Wheel:
+		{
+			bMouseSeen = true;
+			HoveredWindowId = SubEvent.WindowId;
+			Mouse.SetTargetWindowId(SubEvent.WindowId);
+			const float Scale = SubWin->GetDPIScaleFactor();
+			const FIntPoint Origin = SubWin->GetScreenOrigin();
+			const FVector2D ScreenPos(
+				static_cast<double>(Origin.X) + SubEvent.ClientX * static_cast<double>(Scale),
+				static_cast<double>(Origin.Y) + SubEvent.ClientY * static_cast<double>(Scale));
+			if (SubEvent.Kind == EWasmSubWindowEventKind::Wheel)
+			{
+				const double Notches = SubEvent.DeltaMode == DOM_DELTA_PIXEL
+					? SubEvent.DeltaY / 100.0
+					: (SubEvent.DeltaMode == DOM_DELTA_LINE ? SubEvent.DeltaY / 3.0 : SubEvent.DeltaY);
+				MessageHandler->OnMouseWheel(static_cast<float>(-Notches), ScreenPos);
+				break;
+			}
+			Mouse.SetPosition(FMath::RoundToInt(ScreenPos.X), FMath::RoundToInt(ScreenPos.Y));
+			if (SubEvent.Kind == EWasmSubWindowEventKind::MouseMove)
+			{
+				MessageHandler->OnMouseMove();
+				break;
+			}
+			const EMouseButtons::Type Btn = MouseButton(SubEvent.Button);
+			if (Btn == EMouseButtons::Invalid)
+			{
+				break;
+			}
+			if (SubEvent.Kind == EWasmSubWindowEventKind::MouseDown)
+			{
+				MessageHandler->OnMouseDown(SubWin, Btn, ScreenPos);
+			}
+			else if (SubEvent.Kind == EWasmSubWindowEventKind::MouseUp)
+			{
+				MessageHandler->OnMouseUp(Btn, ScreenPos);
+			}
+			else if (SubEvent.Kind == EWasmSubWindowEventKind::MouseDoubleClick)
+			{
+				MessageHandler->OnMouseDoubleClick(SubWin, Btn, ScreenPos);
+				MessageHandler->OnMouseUp(Btn, ScreenPos);
+			}
+			break;
+		}
+		}
+	}
+}
+
 void FWasmApplication::SetMessageHandler(const TSharedRef<FGenericApplicationMessageHandler>& InMessageHandler)
 {
 	GenericApplication::SetMessageHandler(InMessageHandler);
+	for (TPair<uint32, TSharedPtr<FWasmWindow>>& Pair : Windows)
+	{
+		if (Pair.Value.IsValid())
+		{
+			Pair.Value->SetMessageHandler(InMessageHandler);
+		}
+	}
 	if (Gamepad.IsValid())
 	{
 		Gamepad->SetMessageHandler(InMessageHandler);

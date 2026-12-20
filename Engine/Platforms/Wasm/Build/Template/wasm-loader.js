@@ -513,10 +513,15 @@ async function deleteDataCache() {
     canvas.height = Math.round(cssHeight * dpr);
   }
   let manifest = [];
+  let dualArch = null;
   let files = [];
   try {
     manifest = await (await fetch('wasm-manifest.json', { cache: 'no-cache' })).json();
     mark('manifest');
+    if (manifest && !Array.isArray(manifest) && typeof manifest === 'object') {
+      dualArch = manifest.dualArch && typeof manifest.dualArch === 'object' ? manifest.dualArch : null;
+      manifest = Array.isArray(manifest.files) ? manifest.files : [];
+    }
   } catch (e) {
     console.log('HARNESS ABORT no wasm-manifest.json: ' + e);
     fail('The game files are missing (wasm-manifest.json): ' + e);
@@ -534,6 +539,46 @@ async function deleteDataCache() {
   // before this line has posted its stop message already on a controlled page; on an uncontrolled one the post waits for
   // serviceWorker.ready and is dropped once the turn-off has started (stopLoads)
   if (swOff && 'serviceWorker' in navigator) turnOffDataCache();
+  // Dual-arch routing (-WasmDualArch): when wasm-manifest.json declares dualArch, select native Memory64 (wasm64)
+  // or lowered 32-bit (wasm32) via ?arch=wasm32|wasm64 or browser Memory64 capability probe, and exclude the unselected
+  // sibling from sw.js prefetch, OPFS mirroring, and progress totals so only one binary downloads.
+  let selectedArch = null;
+  if (dualArch) {
+    if (window.ueCompat && typeof window.ueCompat.resolveArch === 'function') {
+      selectedArch = window.ueCompat.resolveArch(dualArch);
+    } else {
+      const w64 = dualArch.wasm64 && dualArch.wasm64.js && dualArch.wasm64.wasm ? dualArch.wasm64 : null;
+      const w32 = dualArch.wasm32 && dualArch.wasm32.js && dualArch.wasm32.wasm ? dualArch.wasm32 : null;
+      const req = String(query.get('arch') || '').trim().toLowerCase();
+      let has64 = false;
+      try {
+        has64 = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1]))
+          && WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 7, 1, 1]));
+      } catch (e) { has64 = false; }
+      if ((req === 'wasm32' || req === '32') && w32) {
+        selectedArch = { arch: 'wasm32', js: w32.js, wasm: w32.wasm, otherJs: w64 ? w64.js : '', otherWasm: w64 ? w64.wasm : '', reason: 'query ?arch=wasm32' };
+      } else if ((req === 'wasm64' || req === '64') && !has64) {
+        selectedArch = { error: 'Requested ?arch=wasm64, but this browser does not support 64-bit WebAssembly memory (Memory64).' };
+      } else if ((req === 'wasm64' || req === '64') && w64) {
+        selectedArch = { arch: 'wasm64', js: w64.js, wasm: w64.wasm, otherJs: w32 ? w32.js : '', otherWasm: w32 ? w32.wasm : '', reason: 'query ?arch=wasm64' };
+      } else if (has64 && w64) {
+        selectedArch = { arch: 'wasm64', js: w64.js, wasm: w64.wasm, otherJs: w32 ? w32.js : '', otherWasm: w32 ? w32.wasm : '', reason: 'browser supports Memory64' };
+      } else if (w32) {
+        selectedArch = { arch: 'wasm32', js: w32.js, wasm: w32.wasm, otherJs: w64 ? w64.js : '', otherWasm: w64 ? w64.wasm : '', reason: 'Memory64 unavailable; lowered wasm32 fallback' };
+      }
+    }
+    if (selectedArch && selectedArch.error) {
+      console.log('HARNESS ABORT dual-arch selection: ' + selectedArch.error);
+      fail(selectedArch.error, 'browser');
+      return;
+    }
+    if (selectedArch) {
+      window.ueWasmArch = selectedArch;
+      const dropUrls = new Set([selectedArch.otherJs, selectedArch.otherWasm].filter(Boolean));
+      if (dropUrls.size) files = files.filter((f) => !dropUrls.has(f.url));
+      console.log(`PAGE ARCH ${selectedArch.arch} (${selectedArch.reason}): ${selectedArch.js} + ${selectedArch.wasm}`);
+    }
+  }
   // A stage with two texture sets (wasm-compat.js textureSet): the files tagged with a set ("set": "bc", "set": "astc", the
   // added set's below Content/Paks/ASTC/) are that set's; only the chosen set's go to the engine and the data cache, so the
   // engine mounts one set's containers and the other set's are never fetched. An adapter that fits no set stops here, before
@@ -714,7 +759,9 @@ async function deleteDataCache() {
   // (wasm-prewarm.js) is untouched: it is handed over in Module.preinitializedWebGPUDevice when the script has loaded
   const earlyGame = pageMeta('ue-game');
   const earlyName = new RegExp('^' + (earlyGame && !earlyGame.startsWith('%') ? earlyGame : project).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:-Wasm-[A-Za-z]+)?\\.wasm$');
-  const earlyListed = files.find((f) => f.url.startsWith(project + '/Binaries/Wasm/') && earlyName.test(f.url.split('/').pop()));
+  const earlyListed = selectedArch && selectedArch.wasm
+    ? files.find((f) => f.url === selectedArch.wasm)
+    : files.find((f) => f.url.startsWith(project + '/Binaries/Wasm/') && earlyName.test(f.url.split('/').pop()));
   // A page the data cache controls first takes the browser's HTTP cache copy of the module when there is one (sw.js puts it
   // there once; only-if-cached: no request to the host and no revalidation, the URL carries the file's sha1) and compiles that
   // response untouched: the browser keeps the code it compiled beside an HTTP cache entry and loads it on the next visit, which
@@ -1036,14 +1083,16 @@ async function deleteDataCache() {
   const gameMeta = pageMeta('ue-game');
   const game = gameMeta && !gameMeta.startsWith('%') ? gameMeta : project;
   const scriptName = new RegExp('^' + game.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:-Wasm-[A-Za-z]+)?\\.js$');
-  const listed = files.find(f => f.url.startsWith(project + '/Binaries/Wasm/') && scriptName.test(f.url.split('/').pop()));
+  const listed = selectedArch && selectedArch.js
+    ? files.find((f) => f.url === selectedArch.js)
+    : files.find(f => f.url.startsWith(project + '/Binaries/Wasm/') && scriptName.test(f.url.split('/').pop()));
   // Without the listing (the host's kill switch {"sw":"off"}, or a stage packaged before wasm-cache.json) the page does not know
   // the script's -Wasm-<Config> suffix: it asks for each name (HEAD), <Game>.js first, and keeps the one the host has (a
   // Shipping stage's <Game>.js is a 404, UE-412638). A host that refuses HEAD (not a 404) leaves <Game>.js, as before
-  let scriptUrl = listed ? listed.url : null;
+  let scriptUrl = listed ? listed.url : (selectedArch && selectedArch.js ? selectedArch.js : null);
   // (a HEAD that does not settle within 5 s ends the search like a refused one: a stalled host does not hold the start)
   const probeWait = () => new Promise((resolve) => setTimeout(() => resolve(0), 5000));
-  for (const config of listed ? [] : ['', 'Shipping', 'Test', 'DebugGame']) {
+  for (const config of scriptUrl ? [] : ['', 'Shipping', 'Test', 'DebugGame']) {
     const url = project + '/Binaries/Wasm/' + game + (config ? '-Wasm-' + config : '') + '.js';
     const status = await Promise.race([fetch(url, { method: 'HEAD', cache: 'no-cache' }).then((r) => (r.ok ? 200 : r.status), () => 0), probeWait()]);
     if (status === 200) { scriptUrl = url; break; }
@@ -1133,7 +1182,7 @@ async function deleteDataCache() {
     const takesMemory = scriptText !== null && /\bwasmMemory\s*=\s*Module\s*(?:\[\s*["']wasmMemory["']\s*\]|\.wasmMemory\b)/.test(scriptText);
     if (profile && Array.isArray(profile.memoryPages) && profile.memoryPages.length && typeof profile.applyMemory === 'function') {
       if (!takesMemory) console.log('PAGE PROFILE memory not applied: ' + (scriptText === null ? 'the page did not read the game script (?blob=0)' : 'this build does not take a page memory'));
-      else profile.applyMemory(window.Module, { lowered: pageMeta('ue-memory64') === 'lowered' });
+      else profile.applyMemory(window.Module, { lowered: selectedArch ? selectedArch.arch === 'wasm32' : pageMeta('ue-memory64') === 'lowered' });
     } else if (profile && profile.name === 'ios' && takesMemory && typeof profile.applyLinkMemory === 'function') {
       // An iPhone or iPad without a fixed memory: the link's own memory, made here before the glue starts its pthread pool, and
       // retried with a lower maximum when the browser refuses it (wasm-profile.js applyLinkMemory, UE-413253). A glue whose

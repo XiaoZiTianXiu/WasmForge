@@ -3,9 +3,16 @@
 
 #include "WebBrowser.h"
 #include "SWebBrowser.h"
+#include "IWebBrowserWindow.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Text/STextBlock.h"
 #include "WebBrowserModule.h"
+#include "Engine/Texture.h"
+
+#if PLATFORM_WASM
+#include "WasmWebBrowserProvider.h"
+#include "Features/IModularFeatures.h"
+#endif
 
 #if WITH_EDITOR
 #endif
@@ -17,6 +24,7 @@
 
 UWebBrowser::UWebBrowser(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
+	, bCaptureToTextureFor3D(false)
 {
 	bIsVariable = true;
 	
@@ -70,10 +78,77 @@ FString UWebBrowser::GetUrl() const
 	return FString();
 }
 
+void UWebBrowser::SetCaptureToTextureFor3D(bool bEnable)
+{
+	bCaptureToTextureFor3D = bEnable;
+#if PLATFORM_WASM
+	if (TSharedPtr<IWebBrowserWindow> Inner = WasmInnerBrowserWindow.Pin())
+	{
+		auto& Features = IModularFeatures::Get();
+		if (Features.IsModularFeatureAvailable(IWasmWebBrowserProvider::FeatureName()))
+		{
+			auto& Provider = Features.GetModularFeature<IWasmWebBrowserProvider>(IWasmWebBrowserProvider::FeatureName());
+			const bool bWantForced3D = (bCaptureToTextureFor3D || BrowserTexture != nullptr);
+			if (bWantForced3D)
+			{
+				bWasmForced3DMode = true;
+				Provider.SetBrowserMode(Inner, EWasmWebBrowserMode::TextureCapture3D);
+			}
+			else if (bWasmForced3DMode)
+			{
+				bWasmForced3DMode = false;
+				Provider.SetBrowserMode(Inner, EWasmWebBrowserMode::Auto);
+			}
+		}
+	}
+#endif
+}
+
+UTexture* UWebBrowser::GetBrowserTexture() const
+{
+#if PLATFORM_WASM
+	if (!BrowserTexture && !IsDesignTime() && IsInGameThread())
+	{
+		if (!WebBrowserWidget.IsValid())
+		{
+			const_cast<UWebBrowser*>(this)->TakeWidget();
+		}
+		auto& Features = IModularFeatures::Get();
+		if (Features.IsModularFeatureAvailable(IWasmWebBrowserProvider::FeatureName()))
+		{
+			auto& Provider = Features.GetModularFeature<IWasmWebBrowserProvider>(IWasmWebBrowserProvider::FeatureName());
+			UWebBrowser* MutableThis = const_cast<UWebBrowser*>(this);
+			if (TSharedPtr<IWebBrowserWindow> Inner = WasmInnerBrowserWindow.Pin())
+			{
+				MutableThis->BrowserTexture = Provider.GetOrCreateBrowserTexture(Inner, MutableThis);
+			}
+			else
+			{
+				MutableThis->BrowserTexture = Provider.CreateBrowserTexture(MutableThis);
+			}
+		}
+	}
+	if (BrowserTexture)
+	{
+		if (TSharedPtr<IWebBrowserWindow> Inner = WasmInnerBrowserWindow.Pin())
+		{
+			auto& Features = IModularFeatures::Get();
+			if (Features.IsModularFeatureAvailable(IWasmWebBrowserProvider::FeatureName()))
+			{
+				auto& Provider = Features.GetModularFeature<IWasmWebBrowserProvider>(IWasmWebBrowserProvider::FeatureName());
+				Provider.BindBrowserTexture(Inner, BrowserTexture.Get());
+			}
+		}
+	}
+#endif
+	return BrowserTexture.Get();
+}
+
 void UWebBrowser::ReleaseSlateResources(bool bReleaseChildren)
 {
 	Super::ReleaseSlateResources(bReleaseChildren);
 
+	WasmInnerBrowserWindow.Reset();
 	WebBrowserWidget.Reset();
 }
 
@@ -91,13 +166,40 @@ TSharedRef<SWidget> UWebBrowser::RebuildWidget()
 	}
 	else
 	{
+#if PLATFORM_WASM
+		FWasmWebBrowserCreateScope CreateScope(
+			(bCaptureToTextureFor3D || BrowserTexture != nullptr)
+			? EWasmWebBrowserMode::TextureCapture3D
+			: EWasmWebBrowserMode::Auto);
+		bWasmForced3DMode = (bCaptureToTextureFor3D || BrowserTexture != nullptr);
+		const bool bShowInitialThrobber = false;
+#else
+		const bool bShowInitialThrobber = true;
+#endif
 		WebBrowserWidget = SNew(SWebBrowser)
 			.InitialURL(InitialURL)
 			.ShowControls(false)
+			.ShowInitialThrobber(bShowInitialThrobber)
 			.SupportsTransparency(bSupportsTransparency)
 			.OnUrlChanged(BIND_UOBJECT_DELEGATE(FOnTextChanged, HandleOnUrlChanged))
 			.OnBeforePopup(BIND_UOBJECT_DELEGATE(FOnBeforePopupDelegate, HandleOnBeforePopup))
 			.OnConsoleMessage(BIND_UOBJECT_DELEGATE(FOnConsoleMessageDelegate, HandleOnConsoleMessage));
+
+#if PLATFORM_WASM
+		WasmInnerBrowserWindow = CreateScope.CreatedInnerWindow;
+		if (BrowserTexture)
+		{
+			if (TSharedPtr<IWebBrowserWindow> Inner = WasmInnerBrowserWindow.Pin())
+			{
+				auto& Features = IModularFeatures::Get();
+				if (Features.IsModularFeatureAvailable(IWasmWebBrowserProvider::FeatureName()))
+				{
+					auto& Provider = Features.GetModularFeature<IWasmWebBrowserProvider>(IWasmWebBrowserProvider::FeatureName());
+					Provider.BindBrowserTexture(Inner, BrowserTexture.Get());
+				}
+			}
+		}
+#endif
 
 		return WebBrowserWidget.ToSharedRef();
 	}
@@ -107,10 +209,27 @@ void UWebBrowser::SynchronizeProperties()
 {
 	Super::SynchronizeProperties();
 
-	if ( WebBrowserWidget.IsValid() )
+#if PLATFORM_WASM
+	if (TSharedPtr<IWebBrowserWindow> Inner = WasmInnerBrowserWindow.Pin())
 	{
-
+		auto& Features = IModularFeatures::Get();
+		if (Features.IsModularFeatureAvailable(IWasmWebBrowserProvider::FeatureName()))
+		{
+			auto& Provider = Features.GetModularFeature<IWasmWebBrowserProvider>(IWasmWebBrowserProvider::FeatureName());
+			const bool bWantForced3D = (bCaptureToTextureFor3D || BrowserTexture != nullptr);
+			if (bWantForced3D)
+			{
+				bWasmForced3DMode = true;
+				Provider.SetBrowserMode(Inner, EWasmWebBrowserMode::TextureCapture3D);
+			}
+			else if (bWasmForced3DMode)
+			{
+				bWasmForced3DMode = false;
+				Provider.SetBrowserMode(Inner, EWasmWebBrowserMode::Auto);
+			}
+		}
 	}
+#endif
 }
 
 void UWebBrowser::HandleOnUrlChanged(const FText& InText)

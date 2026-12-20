@@ -1,0 +1,23 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "NNERuntimeWasm",
+	"Description": "Neural Network Engine (NNE) Wasm runtime backed by ONNX Runtime Web (WASM SIMD CPU and shared-GPUDevice WebGPU EP / RDG zero-copy).",
+	"Category": "ML",
+	"CreatedBy": "Wasm Platform",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"SupportedTargetPlatforms": [ "Win64", "Mac", "Linux", "Wasm" ],
+	"Modules": [
+		{
+			"Name": "NNERuntimeWasm",
+			"Type": "RuntimeAndProgram",
+			"LoadingPhase": "PreDefault",
+			"PlatformAllowList": [ "Win64", "Mac", "Linux", "Wasm" ]
+		}
+	]
+}

@@ -1,0 +1,31 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Wasm Movie Capture",
+	"Description": "Zero-readback WebGPU and WebCodecs offline MP4/WebM capture for Wasm.",
+	"Category": "Movie Scene",
+	"CreatedBy": "WasmForge Contributors",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"SupportedTargetPlatforms": [
+		"Wasm"
+	],
+	"Modules": [
+		{
+			"Name": "WasmMovieCapture",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Wasm"
+			],
+			"TargetDenyList": [
+				"Server"
+			]
+		}
+	]
+}

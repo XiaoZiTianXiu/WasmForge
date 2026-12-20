@@ -19,6 +19,49 @@ window.ueCompat = (() => {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11]);
   const validates = (bytes) => { try { return WebAssembly.validate(bytes); } catch (e) { return false; } };
 
+  // ?arch=wasm32|wasm64 query override for dual-arch stages (-WasmDualArch)
+  function requestedArch() {
+    try {
+      const raw = String(new URLSearchParams(location.search).get('arch') || '').trim().toLowerCase();
+      if (raw === 'wasm32' || raw === '32') return 'wasm32';
+      if (raw === 'wasm64' || raw === '64') return 'wasm64';
+    } catch (e) { /* no location.search */ }
+    return '';
+  }
+
+  // True when the browser validates both 64-bit WebAssembly memory and shared 64-bit memory for pthreads
+  function supportsMemory64() {
+    return validates(memory64) && validates(memory64Threads);
+  }
+
+  // Selects the active architecture ('wasm64' or 'wasm32') for a dual-arch stage whose wasm-manifest.json
+  // declares dualArch: { primary, wasm64: { js, wasm }, wasm32: { js, wasm } }.
+  // Precedence: ?arch=wasm32|wasm64 override -> native Memory64 capability probe (wasm64 if supported, else wasm32).
+  function resolveArch(dualArch) {
+    if (!dualArch || typeof dualArch !== 'object') return null;
+    const w64 = dualArch.wasm64 && dualArch.wasm64.js && dualArch.wasm64.wasm ? dualArch.wasm64 : null;
+    const w32 = dualArch.wasm32 && dualArch.wasm32.js && dualArch.wasm32.wasm ? dualArch.wasm32 : null;
+    if (!w64 && !w32) return null;
+    const req = requestedArch();
+    const has64 = supportsMemory64();
+    if (req === 'wasm64') {
+      if (!w64) return { error: 'Requested ?arch=wasm64, but this stage does not include a Memory64 binary.' };
+      if (!has64) return { error: 'Requested ?arch=wasm64, but this browser does not support 64-bit WebAssembly memory (Memory64). Remove ?arch=wasm64 or use ?arch=wasm32.' };
+      return { arch: 'wasm64', js: w64.js, wasm: w64.wasm, otherJs: w32 ? w32.js : '', otherWasm: w32 ? w32.wasm : '', reason: 'query ?arch=wasm64' };
+    }
+    if (req === 'wasm32') {
+      if (!w32) return { error: 'Requested ?arch=wasm32, but this stage does not include a 32-bit lowered binary.' };
+      return { arch: 'wasm32', js: w32.js, wasm: w32.wasm, otherJs: w64 ? w64.js : '', otherWasm: w64 ? w64.wasm : '', reason: 'query ?arch=wasm32' };
+    }
+    if (has64 && w64) {
+      return { arch: 'wasm64', js: w64.js, wasm: w64.wasm, otherJs: w32 ? w32.js : '', otherWasm: w32 ? w32.wasm : '', reason: 'browser supports Memory64' };
+    }
+    if (w32) {
+      return { arch: 'wasm32', js: w32.js, wasm: w32.wasm, otherJs: w64 ? w64.js : '', otherWasm: w64 ? w64.wasm : '', reason: 'Memory64 unavailable; lowered wasm32 fallback' };
+    }
+    return { arch: 'wasm64', js: w64.js, wasm: w64.wasm, otherJs: '', otherWasm: '', reason: 'only wasm64 staged' };
+  }
+
   // The browser, for messages and the report. Chromium's brands when it has them, else the user agent
   function browser() {
     const ua = navigator.userAgent;
@@ -228,7 +271,13 @@ window.ueCompat = (() => {
   function tests() {
     const b = browser();
     const isolated = !!window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
-    const lowered = setting('ue-memory64', '') === 'lowered';
+    const mem64Meta = setting('ue-memory64', '');
+    const dualArchMeta = mem64Meta === 'dual';
+    const archReq = requestedArch();
+    const hasMemory64 = supportsMemory64();
+    const lowered = mem64Meta === 'lowered'
+      || (dualArchMeta && (archReq === 'wasm32' || (archReq !== 'wasm64' && !hasMemory64)));
+    const canFallbackLowered = mem64Meta === 'lowered' || (dualArchMeta && archReq !== 'wasm64');
     // Safari on a Mac and every iOS browser (a WebKit browser on Linux that calls itself Safari is not an Apple system)
     const apple = (b.name === 'Safari' && b.os === 'macOS') || b.os === 'iOS';
     // an Apple system older than the page's minimum (only where this build can run on Apple devices at all). An iOS browser
@@ -242,13 +291,13 @@ window.ueCompat = (() => {
     const staleIos = b.os === 'iOS' && b.webkitVersion && b.webkitVersion[0] < 26 && (/Macintosh/.test(b.ua) || !!navigator.gpu);
     const version = staleIos ? null : b.webkitVersion;
     const appleUnknownOld = b.os === 'iOS' && !version && (!navigator.gpu || (!!minApple && !appleAtLeast([26, 0], minApple)));
-    const appleOld = apple && lowered && !!minApple && (version ? !appleAtLeast(version, minApple) : appleUnknownOld);
+    const appleOld = apple && canFallbackLowered && !!minApple && (version ? !appleAtLeast(version, minApple) : appleUnknownOld);
     // (on iOS another browser never helps: every browser there runs on WebKit)
     const browserHint = appleOld ? appleUpdate(b, version)
       : b.os === 'iOS'
-        ? (lowered ? '' : 'This build cannot run on iPhone and iPad: it needs 64-bit WebAssembly memory (Memory64). Try it on a computer.')
+        ? (canFallbackLowered ? '' : 'This build cannot run on iPhone and iPad: it needs 64-bit WebAssembly memory (Memory64). Try it on a computer.')
         : b.name === 'Safari'
-          ? (lowered ? 'Try it in Chrome.' : 'Safari cannot run this build yet: it has no 64-bit WebAssembly memory (Memory64). Try it in Chrome on a desktop.')
+          ? (canFallbackLowered ? 'Try it in Chrome.' : 'Safari cannot run this build yet: it has no 64-bit WebAssembly memory (Memory64). Try it in Chrome on a desktop.')
           : b.name === 'Firefox'
             ? 'Try it in Chrome.'
             : (b.name === 'Chrome' ? 'Update Chrome to the current version.' : 'Try it in Chrome.');
@@ -268,7 +317,7 @@ window.ueCompat = (() => {
       { id: 'webassembly', pass: typeof WebAssembly === 'object', message: line('This browser has no WebAssembly.') },
       { id: 'apple_version', pass: !appleOld, message: appleUpdate(b, version) },
       // (Safari's and iOS's hint for a build that is not lowered states the Memory64 fact itself)
-      { id: 'memory64', pass: lowered || validates(memory64), message: !lowered && (b.os === 'iOS' || b.name === 'Safari') ? browserHint : line('This browser has no 64-bit WebAssembly memory (Memory64).') },
+      { id: 'memory64', pass: canFallbackLowered || validates(memory64), message: !canFallbackLowered && (b.os === 'iOS' || b.name === 'Safari') ? browserHint : line('This browser has no 64-bit WebAssembly memory (Memory64).') },
       { id: 'threads', pass: validates(lowered ? memory32Threads : memory64Threads), message: line('This browser cannot share WebAssembly memory between threads.') },
       { id: 'simd', pass: validates(simd), message: line('This browser has no WebAssembly SIMD.') },
       { id: 'cross_origin_isolated', pass: isolated,
@@ -276,7 +325,7 @@ window.ueCompat = (() => {
       { id: 'webgpu', pass: !!navigator.gpu,
         message: b.os === 'Android'
           ? (b.name === 'Firefox' ? 'Firefox for Android has no WebGPU, which the game draws with. Try it in Chrome.' : noAdapterAndroid(b))
-          : b.os === 'iOS' && lowered && !appleOld
+          : b.os === 'iOS' && canFallbackLowered && !appleOld
           ? 'This browser has no WebGPU. Safari has it from iOS 26: check that WebGPU is on in Settings > Apps > Safari > Advanced > Feature Flags.'
           : b.name === 'Firefox'
           ? 'WebGPU is off in this Firefox. Firefox has it on Windows from version 141; elsewhere, try it in Chrome.'
@@ -1471,7 +1520,7 @@ window.ueCompat = (() => {
     return { pool: rule(workers), rule: rule(navigator.hardwareConcurrency - 4) };
   }
 
-  return { check, failed: () => failedId, fromDisk, probe, noAdapter: () => noAdapterSeen, report, warnings, browser, gpuBench, benchMs, pickScreenPercentage, startArgs, pick, pickTier, stageHas, runningTier, tierSwitches, asksUpperTier, dropTierSwitches, advice, policy, minAppleVersion, textureSet, hasTextureSets, deviceClass, threading, capPool, opfs };
+  return { check, failed: () => failedId, fromDisk, probe, noAdapter: () => noAdapterSeen, report, warnings, browser, gpuBench, benchMs, pickScreenPercentage, startArgs, pick, pickTier, stageHas, runningTier, tierSwitches, asksUpperTier, dropTierSwitches, advice, policy, minAppleVersion, textureSet, hasTextureSets, deviceClass, threading, capPool, opfs, supportsMemory64, requestedArch, resolveArch };
 })();
 
 // ?bench=<kind>: a project that stages its own wasm-bench.js (the engine template has none) gets it loaded; the script sets

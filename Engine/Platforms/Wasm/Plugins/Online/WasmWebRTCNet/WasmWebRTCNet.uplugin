@@ -1,0 +1,32 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Wasm WebRTC Net",
+	"Description": "Unreliable WebRTC RTCDataChannel transport and browser P2P listen server NetDriver for Wasm.",
+	"Category": "Networking",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"SupportedTargetPlatforms": [
+		"Wasm"
+	],
+	"Modules": [
+		{
+			"Name": "WasmWebRTCNet",
+			"Type": "RuntimeNoCommandlet",
+			"LoadingPhase": "PreDefault",
+			"PlatformAllowList": [
+				"Wasm"
+			],
+			"TargetDenyList": [
+				"Server"
+			]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "OnlineSubsystemUtils",
+			"Enabled": true
+		}
+	]
+}

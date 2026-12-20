@@ -1,0 +1,34 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Wasm Voice Chat",
+	"Description": "WebRTC and Web Audio implementation of IVoiceChat for Wasm browser builds.",
+	"Category": "Online Platform",
+	"CreatedBy": "WasmForge Contributors",
+	"CreatedByURL": "",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"SupportedTargetPlatforms": [
+		"Wasm"
+	],
+	"Modules": [
+		{
+			"Name": "VoiceChatWasm",
+			"Type": "ClientOnlyNoCommandlet",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Wasm"
+			],
+			"TargetDenyList": [
+				"Server"
+			]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "VoiceChat",
+			"Enabled": true
+		}
+	]
+}

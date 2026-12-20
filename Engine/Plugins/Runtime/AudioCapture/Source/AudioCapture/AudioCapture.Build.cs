@@ -39,6 +39,10 @@ namespace UnrealBuildTool.Rules
 				// AudioCaptureSDL compiles to a stub on server targets, so this is safe for all Linux types.
 				PrivateDependencyModuleNames.Add("AudioCaptureSDL");
 			}
+			else if (Target.Platform == UnrealTargetPlatform.Wasm)
+			{
+				PrivateDependencyModuleNames.Add("AudioCaptureWasm");
+			}
         }
 	}
 }

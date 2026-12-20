@@ -1177,25 +1177,24 @@ public class WasmPlatform : Platform
 				SC.StageBuildProductsFromReceipt(Target.Receipt, Target.RequireFilesExist, Params.bTreatNonShippingBinariesAsDebugFiles);
 			}
 			// The receipt lists only the .js: em++ writes the .wasm (and the .symbols map, every configuration) beside it
-			foreach (BuildProduct Product in Target.Receipt.BuildProducts.Where(x => x.Path.HasExtension(".js")))
+			HashSet<FileReference> StagedJsBinaries = new HashSet<FileReference>();
+			void StageJsBinaryAndSidecars(FileReference JsPath, bool bStageJsAlways)
 			{
-				// A game's .js only loads its .wasm: staged without it, the page stops at startup on Emscripten's abort (a 404 for the
-				// .wasm). The receipt cannot catch this (it lists only the .js), so a missing .wasm stops staging here. The .js.symbols
-				// map, the debug .wasm (the link's DWARF) and the crash symbols (.wasm.psym: WasmTargetRules.bWritePsym) stay optional
-				FileReference GameWasm = Product.Path.ChangeExtension(".wasm");
-				if (Product.Type == BuildProductType.Executable && FileReference.Exists(Product.Path) && !FileReference.Exists(GameWasm))
+				if (!StagedJsBinaries.Add(JsPath))
 				{
-					throw new AutomationException(UnrealBuildBase.ExitCode.Error_MissingExecutable, "Wasm: {0} has no {1} beside it ({2}): the page could not start without it. Build the {3} target again ({4} {5}) and stage again",
-						Product.Path.GetFileName(), GameWasm.GetFileName(), GameWasm, Target.Receipt.TargetName, Target.Receipt.Platform, Target.Receipt.Configuration)
-						{ OutputFormat = AutomationExceptionOutputFormat.MinimalError };
+					return;
 				}
 				if (bEngineGame)
 				{
-					SC.StageFile(StagedFileType.NonUFS, Product.Path, InProject(Product.Path));
+					SC.StageFile(StagedFileType.NonUFS, JsPath, InProject(JsPath));
+				}
+				else if (bStageJsAlways)
+				{
+					SC.StageFile(StagedFileType.NonUFS, JsPath);
 				}
 				foreach (string Extension in new[] { ".wasm", ".js.symbols", ".wasm.debug.wasm", ".wasm.psym" })
 				{
-					FileReference Sibling = Product.Path.ChangeExtension(Extension);
+					FileReference Sibling = JsPath.ChangeExtension(Extension);
 					if (FileReference.Exists(Sibling))
 					{
 						// The symbol map, the debug .wasm and the .psym are debug files: staged for symbolizing (Package moves them
@@ -1208,6 +1207,36 @@ public class WasmPlatform : Platform
 						else
 						{
 							SC.StageFile(Type, Sibling);
+						}
+					}
+				}
+			}
+
+			foreach (BuildProduct Product in Target.Receipt.BuildProducts.Where(x => x.Path.HasExtension(".js")))
+			{
+				// A game's .js only loads its .wasm: staged without it, the page stops at startup on Emscripten's abort (a 404 for the
+				// .wasm). The receipt cannot catch this (it lists only the .js), so a missing .wasm stops staging here. The .js.symbols
+				// map, the debug .wasm (the link's DWARF) and the crash symbols (.wasm.psym: WasmTargetRules.bWritePsym) stay optional
+				FileReference GameWasm = Product.Path.ChangeExtension(".wasm");
+				if (Product.Type == BuildProductType.Executable && FileReference.Exists(Product.Path) && !FileReference.Exists(GameWasm))
+				{
+					throw new AutomationException(UnrealBuildBase.ExitCode.Error_MissingExecutable, "Wasm: {0} has no {1} beside it ({2}): the page could not start without it. Build the {3} target again ({4} {5}) and stage again",
+						Product.Path.GetFileName(), GameWasm.GetFileName(), GameWasm, Target.Receipt.TargetName, Target.Receipt.Platform, Target.Receipt.Configuration)
+						{ OutputFormat = AutomationExceptionOutputFormat.MinimalError };
+				}
+				StageJsBinaryAndSidecars(Product.Path, bStageJsAlways: Product.Type != BuildProductType.Executable);
+
+				// Dual-arch (-WasmDualArch): stage complementary .wasm32.js/.wasm or .wasm64.js/.wasm siblings beside the executable.
+				if (Product.Type == BuildProductType.Executable)
+				{
+					foreach (string DualSuffix in new[] { ".wasm32.js", ".wasm64.js" })
+					{
+						FileReference DualJs = Product.Path.ChangeExtension(DualSuffix);
+						FileReference DualWasm = DualJs.ChangeExtension(".wasm");
+						if (FileReference.Exists(DualJs) && FileReference.Exists(DualWasm))
+						{
+							Logger.LogInformation("Wasm: staging dual-arch sibling {Js} + {Wasm}", DualJs.GetFileName(), DualWasm.GetFileName());
+							StageJsBinaryAndSidecars(DualJs, bStageJsAlways: true);
 						}
 					}
 				}
@@ -1257,11 +1286,38 @@ public class WasmPlatform : Platform
 				Page = Settings.ApplyQueryArgs(Page, Params.ClientConfigsToBuild.Contains(UnrealTargetConfiguration.Shipping) || Params.ClientConfigsToBuild.Contains(UnrealTargetConfiguration.Test));
 				Page = Settings.ApplyBranding(Page, SC);
 				Page = Settings.ApplyInstall(Page, bInstallable, AppIcon);
-				// A -WasmLowerMemory64 link needs no Memory64 in the browser; wasm-compat.js reads this to skip that check
-				FileReference GameWasm = SC.StageTargets.SelectMany(x => x.Receipt.BuildProducts).Where(x => x.Path.HasExtension(".js"))
-					.Select(x => x.Path.ChangeExtension(".wasm")).FirstOrDefault(FileReference.Exists);
-				if (GameWasm != null && IsMemory32(GameWasm) == true)
+				// A -WasmLowerMemory64 link needs no Memory64 in the browser; a -WasmDualArch stage ships both native
+				// Memory64 and lowered 32-bit siblings so wasm-compat.js / wasm-loader.js route by browser capability.
+				List<FileReference> CandidateWasms = new List<FileReference>();
+				foreach (BuildProduct JsProduct in SC.StageTargets.SelectMany(x => x.Receipt.BuildProducts).Where(x => x.Path.HasExtension(".js")))
 				{
+					FileReference PrimaryWasm = JsProduct.Path.ChangeExtension(".wasm");
+					if (FileReference.Exists(PrimaryWasm) && !CandidateWasms.Contains(PrimaryWasm))
+					{
+						CandidateWasms.Add(PrimaryWasm);
+					}
+					if (JsProduct.Type == BuildProductType.Executable)
+					{
+						foreach (string DualWasmExt in new[] { ".wasm32.wasm", ".wasm64.wasm" })
+						{
+							FileReference DualWasm = JsProduct.Path.ChangeExtension(DualWasmExt);
+							if (FileReference.Exists(DualWasm) && !CandidateWasms.Contains(DualWasm))
+							{
+								CandidateWasms.Add(DualWasm);
+							}
+						}
+					}
+				}
+				bool bHasLoweredWasm = CandidateWasms.Any(w => IsMemory32(w) == true);
+				bool bHasNativeMem64Wasm = CandidateWasms.Any(w => IsMemory32(w) == false);
+				if (bHasLoweredWasm && bHasNativeMem64Wasm)
+				{
+					Logger.LogInformation("Wasm: dual-arch binaries staged (native Memory64 + lowered 32-bit memory): the page will select the matching binary per browser");
+					Page = Page.Replace("</head>", "<meta name=\"ue-memory64\" content=\"dual\">\n</head>");
+				}
+				else if (bHasLoweredWasm)
+				{
+					FileReference GameWasm = CandidateWasms.First(w => IsMemory32(w) == true);
 					Logger.LogInformation("Wasm: {Wasm} has 32-bit memory (lowered Memory64): the page skips the Memory64 check", GameWasm.GetFileName());
 					Page = Page.Replace("</head>", "<meta name=\"ue-memory64\" content=\"lowered\">\n</head>");
 				}
@@ -1269,6 +1325,15 @@ public class WasmPlatform : Platform
 				DirectoryReference.CreateDirectory(Generated.Directory);
 				System.IO.File.WriteAllText(Generated.FullName, Page, new UTF8Encoding(false));
 				SC.StageFile(StagedFileType.NonUFS, Generated, Staged);
+				continue;
+			}
+			if (Pair.Key.Equals("popup.html", StringComparison.OrdinalIgnoreCase))
+			{
+				string PopupPage = System.IO.File.ReadAllText(File.FullName).Replace("%UE_TITLE%", System.Net.WebUtility.HtmlEncode(Title));
+				FileReference GeneratedPopup = FileReference.Combine(SC.ProjectRoot, "Intermediate", "Wasm", "popup.html");
+				DirectoryReference.CreateDirectory(GeneratedPopup.Directory);
+				System.IO.File.WriteAllText(GeneratedPopup.FullName, PopupPage, new UTF8Encoding(false));
+				SC.StageFile(StagedFileType.NonUFS, GeneratedPopup, Staged);
 				continue;
 			}
 			if (Pair.Key.Equals(AppManifestName, StringComparison.OrdinalIgnoreCase))
@@ -4857,9 +4922,55 @@ public class WasmPlatform : Platform
 			Entries.Add(String.Format("  {{\"path\": \"/{0}\", \"url\": \"{0}\", \"size\": {1}, \"sha1\": \"{2}\"{3}{4}}}", Relative, Size, Sha1, PageTags(Relative, Layout),
 				Set == null ? "" : ", \"set\": \"" + Set + "\""));
 		}
-		string Json = "[\n" + String.Join(",\n", Entries) + "\n]\n";
+		string Wasm64Js = null, Wasm64Wasm = null;
+		string Wasm32Js = null, Wasm32Wasm = null;
+		bool bWasm64Suffixed = false, bWasm32Suffixed = false;
+		foreach (FileReference WasmFile in DirectoryReference.EnumerateFiles(StageDirectory, "*.wasm", SearchOption.AllDirectories).OrderBy(x => x.FullName, StringComparer.Ordinal))
+		{
+			string RelWasm = WasmFile.MakeRelativeTo(StageDirectory).Replace('\\', '/');
+			if (!RelWasm.Contains("/Binaries/") || RelWasm.EndsWith(".debug.wasm", StringComparison.OrdinalIgnoreCase))
+			{
+				continue;
+			}
+			FileReference JsFile = WasmFile.ChangeExtension(".js");
+			if (!FileReference.Exists(JsFile))
+			{
+				continue;
+			}
+			string RelJs = JsFile.MakeRelativeTo(StageDirectory).Replace('\\', '/');
+			bool? bMem32 = null;
+			try { bMem32 = IsMemory32(WasmFile); } catch { }
+			if (bMem32 == true && (Wasm32Wasm == null || RelWasm.EndsWith(".wasm32.wasm", StringComparison.OrdinalIgnoreCase)))
+			{
+				Wasm32Js = RelJs;
+				Wasm32Wasm = RelWasm;
+				bWasm32Suffixed = RelWasm.EndsWith(".wasm32.wasm", StringComparison.OrdinalIgnoreCase);
+			}
+			else if (bMem32 == false && (Wasm64Wasm == null || RelWasm.EndsWith(".wasm64.wasm", StringComparison.OrdinalIgnoreCase)))
+			{
+				Wasm64Js = RelJs;
+				Wasm64Wasm = RelWasm;
+				bWasm64Suffixed = RelWasm.EndsWith(".wasm64.wasm", StringComparison.OrdinalIgnoreCase);
+			}
+		}
+
+		string Json;
+		if (Wasm64Wasm != null && Wasm32Wasm != null)
+		{
+			string PrimaryArch = (!bWasm32Suffixed && bWasm64Suffixed) ? "wasm32" : "wasm64";
+			static string JsonEsc(string Value) => Value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+			string DualArchBlock = String.Format(
+				"  \"dualArch\": {{\n    \"primary\": \"{0}\",\n    \"wasm64\": {{\"js\": \"{1}\", \"wasm\": \"{2}\"}},\n    \"wasm32\": {{\"js\": \"{3}\", \"wasm\": \"{4}\"}}\n  }},\n",
+				PrimaryArch, JsonEsc(Wasm64Js), JsonEsc(Wasm64Wasm), JsonEsc(Wasm32Js), JsonEsc(Wasm32Wasm));
+			Json = "{\n" + DualArchBlock + "  \"files\": [\n" + String.Join(",\n", Entries.Select(e => "  " + e)) + "\n  ]\n}\n";
+			Logger.LogInformation("Wasm: wasm-manifest.json lists {Count} files with dualArch metadata (primary={Primary}, wasm64={Wasm64}, wasm32={Wasm32})", Entries.Count, PrimaryArch, Wasm64Wasm, Wasm32Wasm);
+		}
+		else
+		{
+			Json = "[\n" + String.Join(",\n", Entries) + "\n]\n";
+			Logger.LogInformation("Wasm: wasm-manifest.json lists {Count} files", Entries.Count);
+		}
 		System.IO.File.WriteAllText(Path.Combine(StageDirectory.FullName, "wasm-manifest.json"), Json, new UTF8Encoding(false));
-		Logger.LogInformation("Wasm: wasm-manifest.json lists {Count} files", Entries.Count);
 	}
 
 	/// <summary>A manifest entry's page tags: ", \"late\": true" (IsLate) and ", \"tier\": \"(tier)\"" (TierOf). The page (sw.js,
@@ -4871,7 +4982,7 @@ public class WasmPlatform : Platform
 	}
 
 	/// <summary>File names at the stage root that the page loads itself (never cached by sw.js)</summary>
-	static readonly HashSet<string> PageFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "index.html", "sw.js", "wasm-manifest.json", "wasm-cache.json" };
+	static readonly HashSet<string> PageFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "index.html", "popup.html", "sw.js", "wasm-manifest.json", "wasm-cache.json" };
 
 	/// <summary>The sha1 of a WebAssembly binary's sections other than its data section and custom sections: the page's
 	/// prewarm pack is keyed on it (Build/Template/wasm-prewarm.js, Build/Tools/web/prewarm_pack.py code_hash: keep the three

@@ -270,6 +270,23 @@ namespace UnrealBuildTool
 			return Trimmed;
 		}
 
+		/// <summary>Opt-in Low-Level Memory Tracker (LLM) for WebAssembly profiling (-llm / -llmcsv / memreport).
+		/// Off by default (PLATFORM_SUPPORTS_LLM=0) so standard builds incur zero allocation-tracking overhead.
+		/// Pass -WasmLLM on the UBT command line to define PLATFORM_SUPPORTS_LLM=1 and LLM_ENABLED_IN_CONFIG=1.</summary>
+		[CommandLine("-WasmLLM")]
+		[CommandLine("-NoWasmLLM", Value = "false")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bEnableLLM = false;
+
+		/// <summary>Opt-in dual-architecture link: from the same compiled object files, link both a native Memory64 binary
+		/// (&lt;Target&gt;.wasm64.js/.wasm, -sMEMORY64=1) and a 32-bit lowered Memory64 sibling (&lt;Target&gt;.wasm32.js/.wasm,
+		/// -sMEMORY64=2 with heap capped at 4096 MB) alongside the primary executable so the page loader can automatically serve
+		/// native Memory64 on capable desktop browsers and fall back to lowered wasm32 on Safari/iOS/older browsers.
+		/// Off by default so standard single-bundle links remain unchanged.</summary>
+		[CommandLine("-WasmDualArch")]
+		[CommandLine("-NoWasmDualArch", Value = "false")]
+		public bool bDualArchWasm = false;
+
 		/// <summary>Extra compiler arguments (for size: -fc++-static-destructors=thread-local drops the exit-time destructor
 		/// registrations of globals; measure first)</summary>
 		[RequiresUniqueBuildEnvironment]
@@ -317,6 +334,8 @@ namespace UnrealBuildTool
 		public string InstantPlayPreset => WasmTargetRules.NormalizeInstantPlayPreset(Inner.InstantPlayPreset);
 		public bool bUseWasmExceptions => Inner.bUseWasmExceptions;
 		public bool bStripLinkDebugInfo => Inner.bStripLinkDebugInfo;
+		public bool bEnableLLM => Inner.bEnableLLM;
+		public bool bDualArchWasm => Inner.bDualArchWasm;
 		public string ExtraCompileArgs => Inner.ExtraCompileArgs;
 		public string ExtraLinkArgs => Inner.ExtraLinkArgs;
 #pragma warning restore CS1591
