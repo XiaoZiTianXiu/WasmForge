@@ -279,8 +279,9 @@ def analyze_stage(stage_dir: Path) -> StageReport:
 
 
 def generate_preset_files(profile: str) -> Dict[str, str]:
-    if profile not in ("lossless", "balanced", "domestic-safe", "domestic-perf"):
-        raise ValueError(f"Unsupported profile: {profile!r} (expected 'lossless', 'balanced', 'domestic-safe', or 'domestic-perf')")
+    valid_profiles = ("lossless", "balanced", "domestic-safe", "domestic-perf", "xinchuang-loongson", "xinchuang-arm64", "xinchuang-harmony")
+    if profile not in valid_profiles:
+        raise ValueError(f"Unsupported profile: {profile!r} (expected one of {valid_profiles})")
 
     domestic_extra_engine = ""
     if profile == "domestic-safe":
@@ -318,6 +319,7 @@ r.WebGPU.ZeroBlackFrame=1
 r.WebGPU.RenderBundles=1
 r.WebGPU.Unorm16AsFloat32=0
 r.WebGPU.GPUFrameTime=0
+r.WebGPU.DomesticPrewarmBatchLimit=8
 r.Streaming.PoolSize=768
 r.ScreenPercentage=100
 r.SSR.Quality=0
@@ -326,6 +328,63 @@ r.SSR.Quality=0
 r.Lumen.Reflections.Allow=0
 r.SSR.Quality=0
 r.AntiAliasingMethod=2
+"""
+    elif profile == "xinchuang-loongson":
+        domestic_extra_engine = """
+; WasmForge Xinchuang Loongson (LoongArch64 3A5000/3A6000/3C6000 + 7A2000/9A1000/LG100/JM9) Profile
+; - Keeps Mobile Deferred + Forward fallback, avoids 16 KiB page pthread bloat (-WebWorkerThreads=2).
+; - Anti-TDR prewarm batch cap + Compatibility Mode safe settings (no occlusion query stalls / volumetric fog).
+bTargetMobileDeferredTier=True
+
+[ConsoleVariables]
+r.WebGPU.ZeroBlackFrame=1
+r.WebGPU.RenderBundles=1
+r.WebGPU.Unorm16AsFloat32=0
+r.WebGPU.GPUFrameTime=0
+r.WebGPU.DomesticPrewarmBatchLimit=6
+r.AllowOcclusionQueries=0
+r.Shadow.MaxCSMResolution=1024
+r.VolumetricFog=0
+r.MotionBlurQuality=0
+r.SSR.Quality=0
+r.Streaming.PoolSize=384
+"""
+    elif profile == "xinchuang-arm64":
+        domestic_extra_engine = """
+; WasmForge Xinchuang ARM64 (Kunpeng 920 / Phytium D2000 / S5000C / Kirin) Profile
+; - Supports dual BC+ASTC texture sets (-WasmAddTextureSet bc=texture-compression-bc;astc=texture-compression-astc).
+; - Caps idle worker threads on 64/128-core servers via WasmPlatformMisc / wasm-profile.js.
+bTargetMobileDeferredTier=True
+
+[ConsoleVariables]
+r.WebGPU.ZeroBlackFrame=1
+r.WebGPU.RenderBundles=1
+r.WebGPU.Unorm16AsFloat32=0
+r.WebGPU.GPUFrameTime=0
+r.WebGPU.DomesticPrewarmBatchLimit=8
+r.AllowOcclusionQueries=0
+r.Mobile.MSAA=1
+r.SSR.Quality=0
+r.Streaming.PoolSize=512
+"""
+    elif profile == "xinchuang-harmony":
+        domestic_extra_engine = """
+; WasmForge HarmonyOS PC / ArkWeb (5.x M114 / 6.0 M132 + Huawei Maleoon TBDR) Profile
+; - Optimized for ArkWeb M132 (unorm8x4 vertex fallback), ASTC textures, and dual-arch wasm32 auto-routing (-WasmDualArch).
+; - TBDR-friendly settings: MSAA=1, zero occlusion query stalls, zero-black-frame sync live draws.
+bTargetMobileDeferredTier=True
+
+[ConsoleVariables]
+r.WebGPU.ZeroBlackFrame=1
+r.WebGPU.RenderBundles=1
+r.WebGPU.Unorm16AsFloat32=0
+r.WebGPU.GPUFrameTime=0
+r.WebGPU.DomesticPrewarmBatchLimit=6
+r.AllowOcclusionQueries=0
+r.Mobile.MSAA=1
+r.Shadow.MaxCSMResolution=1024
+r.SSR.Quality=0
+r.Streaming.PoolSize=384
 """
 
     wasm_engine = """; WasmForge Lightweighting Preset ({profile})
@@ -489,24 +548,28 @@ def _run_self_test() -> int:
         assert "MULTI_TIER_SHADERS" not in opt_codes
         print("PASS: optimized Shipping + Brotli + spatially-chunked stage separates first-paint vs streamed payload")
 
-        # Test preset generation (all 4 profiles)
-        for profile in ("lossless", "balanced", "domestic-safe", "domestic-perf"):
+        # Test preset generation (all 7 profiles)
+        for profile in ("lossless", "balanced", "domestic-safe", "domestic-perf", "xinchuang-loongson", "xinchuang-arm64", "xinchuang-harmony"):
             files = generate_preset_files(profile)
             assert "Platforms/Wasm/Config/WasmEngine.ini" in files
             assert "Platforms/Wasm/Config/WasmDeviceProfiles.ini" in files
             assert "PackageCompressionMethod=Leviathan" in files["Config/WasmForgeLightweight.DefaultGame.snippet.ini"]
-            if profile in ("balanced", "domestic-safe", "domestic-perf"):
+            if profile != "lossless":
                 assert "TEXTUREGROUP_WorldNormalMap" in files["Platforms/Wasm/Config/WasmDeviceProfiles.ini"]
-            if profile in ("domestic-safe", "domestic-perf"):
+            if profile in ("domestic-safe", "domestic-perf", "xinchuang-loongson", "xinchuang-arm64", "xinchuang-harmony"):
                 assert "r.WebGPU.ZeroBlackFrame=1" in files["Platforms/Wasm/Config/WasmEngine.ini"]
                 assert "r.WebGPU.RenderBundles=1" in files["Platforms/Wasm/Config/WasmEngine.ini"]
                 assert "r.WebGPU.Unorm16AsFloat32=0" in files["Platforms/Wasm/Config/WasmEngine.ini"]
                 assert "r.SSR.Quality=0" in files["Platforms/Wasm/Config/WasmEngine.ini"]
-            if profile == "domestic-safe":
+            if profile in ("domestic-safe", "xinchuang-loongson", "xinchuang-arm64", "xinchuang-harmony"):
                 assert "r.AllowOcclusionQueries=0" in files["Platforms/Wasm/Config/WasmEngine.ini"]
             if profile == "domestic-perf":
                 assert "r.Streaming.PoolSize=768" in files["Platforms/Wasm/Config/WasmEngine.ini"]
-        print("PASS: lossless, balanced, domestic-safe, and domestic-perf preset emitters generate valid UE 5.9 Wasm config blocks")
+            if profile == "xinchuang-loongson":
+                assert "r.VolumetricFog=0" in files["Platforms/Wasm/Config/WasmEngine.ini"]
+            if profile in ("xinchuang-arm64", "xinchuang-harmony"):
+                assert "r.Mobile.MSAA=1" in files["Platforms/Wasm/Config/WasmEngine.ini"]
+        print("PASS: all 7 preset emitters generate valid UE 5.9 Wasm config blocks")
 
         # Test JSON serialization round-trip
         encoded = json.dumps(asdict(opt_report))
@@ -522,7 +585,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Analyze WasmForge staged build size and emit lightweighting presets.")
     parser.add_argument("stage_dir", nargs="?", help="Path to staged Wasm folder (e.g. Saved/StagedBuilds/Wasm)")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON report")
-    parser.add_argument("--emit-preset", choices=("lossless", "balanced", "domestic-safe", "domestic-perf"), help="Emit WasmForge lightweighting / domestic-GPU preset")
+    parser.add_argument("--emit-preset", choices=("lossless", "balanced", "domestic-safe", "domestic-perf", "xinchuang-loongson", "xinchuang-arm64", "xinchuang-harmony"), help="Emit WasmForge lightweighting / domestic-GPU / Xinchuang preset")
     parser.add_argument("--out-dir", help="Target project directory to write preset files into (omit to print to stdout)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in deterministic self-tests")
     args = parser.parse_args(argv)

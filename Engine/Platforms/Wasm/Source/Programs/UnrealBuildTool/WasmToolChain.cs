@@ -579,6 +579,10 @@ namespace UnrealBuildTool
 			if (Target.WasmPlatform.bSimd128)
 			{
 				Arguments.Add("-msimd128");
+				if (Target.WasmPlatform.bRelaxedSimd)
+				{
+					Arguments.Add("-mrelaxed-simd");
+				}
 			}
 			if (Target.WasmPlatform.bSseEmulation && Target.WasmPlatform.bSimd128)
 			{

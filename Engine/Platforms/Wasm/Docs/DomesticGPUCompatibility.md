@@ -53,39 +53,51 @@ Keep `bTargetMobileDeferredTier=True` when targeting mixed domestic GPUs:
 - **Tier 2 — `SP_WEBGPU_ES3_1_DEFERRED` (Mobile Deferred — Golden Sweet Spot for Domestic GPUs)**: Full PBR deferred shading, dynamic lights, and CSM shadows **without requiring `texture-formats-tier2`, `clip-distances`, `subgroups`, or 16 storage buffers**.
 - **Tier 1 — `SP_WEBGPU_ES3_1` (Forward Fallback)**: Runs on the widest baseline of integrated and legacy domestic GPUs, and serves as the automatic `device.lost` recovery fallback target (`wasm-play.js`).
 
-### Dual Texture Compression Sets (x86 BC + ARM/Huawei ASTC)
+### Dual / Triple Texture Compression Sets (x86 BC + TBDR/ARM ASTC + Legacy ETC2)
 - x86 domestic GPUs (Moore Threads, Jingjia, Glenfly, Zhaoxin, Innosilicon) typically expose **`texture-compression-bc`**.
-- ARM64 domestic GPUs (Huawei Kirin / Maleoon, Phytium + mobile GPUs) often expose **`texture-compression-astc`** without BC.
-- Package both sets with UE 5.9 UAT **`-WasmAddTextureSet`** (`bc=texture-compression-bc;astc=texture-compression-astc`)—each browser downloads **only** the format its GPU supports.
+- TBDR and ARM64 domestic GPUs (Innosilicon Fenghua, Huawei Kirin / Maleoon, Phytium) often expose **`texture-compression-astc`**; WasmForge requests ASTC automatically on detected TBDR domestic GPUs and prefers ASTC-first when staged.
+- Legacy / OpenGL ES / Compatibility Mode GPUs lacking both BC and ASTC fall back automatically to **`texture-compression-etc2`** (`PF_ETC2_RGB`, `PF_ETC2_RGBA`, `PF_ETC2_R11_EAC`, `PF_ETC2_RG11_EAC`, or `-WebGPUETC2`).
+- Package multiple sets with UE 5.9 UAT **`-WasmAddTextureSet`** (`bc=texture-compression-bc;astc=texture-compression-astc;etc2=texture-compression-etc2`)—each browser downloads **only** the format its GPU supports.
+
+### WebGPU Compatibility Mode, Chromium 124–132 & HarmonyOS ArkWeb
+- **Automatic Compatibility Mode Fallback**: Both `WebGPUDevice.cpp` and `wasm-compat.js` retry `requestAdapter({ featureLevel: 'compatibility' })` when Core WebGPU fails (or immediately via `?compat-mode=1` / `-WebGPUCompatibilityMode`), chaining `WGPUCompatibilityModeLimits`, relaxing `maxStorageBuffersPerShaderStage` from `9 → 4` for the forward fallback tier, and staying strictly on `SP_WEBGPU_ES3_1`.
+- **Chromium 124–132 / Domestic Browser Unlock**: Recognized domestic browsers (`ArkWeb`, `360Browser`, `QAXBrowser`, `UOSBrowser`, `LoongBrowser`, `KylinBrowser`, `HuaweiBrowser`, `RedLotus`) and Xinchuang distros (`UOS`, `Kylin`, `openKylin`, `Deepin`, `openEuler`, `HarmonyOS`, `NFS`) lower the minimum engine floor from `133 → 124` (or via `?legacy-chromium=1`) and automatically switch vertex `VET_Color` from `unorm8x4-bgra` to `unorm8x4` (`-WebGPUNoBgraVertexFormat`).
+- **Anti-TDR Prewarm Batching & Per-Vendor CVars**: `r.WebGPU.DomesticPrewarmBatchLimit` (default `-1`, auto `8` in domestic mode) throttles PSO prewarm launches per tick to avoid 2-second driver TDR resets; TBDR GPUs apply `r.Mobile.MSAA=1`, Jingjia caps CSM/bloom, and Glenfly/Zhaoxin/Loongson/Phytium disable volumetric fog and motion blur at `ECVF_SetByDeviceProfile`.
+
+### Domestic CPU Architecture & Memory Ladder
+- **`wasm-profile.js` & `WasmPlatformMisc.cpp`**: Detects `loongarch64`, `arm64`, `riscv64`, and `x86_64`; caps default workers to `2` on `loongarch64`/`riscv64`/`<=4` cores and `6` on many-core domestic servers (`>=24` cores in JS / `>=32` cores in C++, pool `33` / `29`), activates the extended `3072 → 2048 → 1536 → 1024 → 768 MB` memory ladder on LoongArch64/RISC-V/ARM64-Linux/HarmonyOS/low-RAM systems, and auto-routes LoongArch64 Chromium `<134` dual-arch builds to lowered `wasm32`.
+- **Opt-In Relaxed SIMD**: Pass UBT `-WasmRelaxedSimd` (default `false`) to emit `-mrelaxed-simd` on modern Chromium targets.
 
 ---
 
 ## 4. OS & Driver Launch Helpers (Solving Hybrid GPU / FXC / Linux Vulkan Traps)
 
-Because browser sandboxes cannot override OS GPU routing or Chromium's Linux Vulkan default, WasmForge ships ready-to-use launcher scripts in `Engine/Platforms/Wasm/Build/Tools/DomesticGPU/`:
+Because browser sandboxes cannot override OS GPU routing or Chromium's Linux Vulkan default, WasmForge ships ready-to-use launcher scripts, an air-gapped kiosk packager, and a HarmonyOS config kit in `Engine/Platforms/Wasm/Build/Tools/DomesticGPU/` (see its `README.md`):
 
 ### Windows (Moore Threads / Jingjia / Glenfly / Innosilicon)
 1. **Prevent Integrated GPU Hijacking**: Chrome on Windows ignores WebGPU `powerPreference` and runs on the OS compositor GPU. On dual-GPU machines, add `chrome.exe` / `msedge.exe` in **Settings → System → Display → Graphics → High performance** and restart the browser.
-2. **Avoid 6× Slower FXC Shader Compilation**: If `?compat=1` reports `shader_compiler: "fxc (likely)"`, update your GPU driver (DXC support) or launch via Vulkan using the provided helper:
+2. **Avoid 6× Slower FXC Shader Compilation**: The Windows launcher scans display adapter PCI Vendor IDs via PowerShell CIM, detects `360chrome.exe`/`qaxbrowser.exe`, and supports `--vulkan`, `--gl`, and `--compat-mode`:
    ```bat
    Engine\Platforms\Wasm\Build\Tools\DomesticGPU\launch_chromium_windows_domestic.bat http://127.0.0.1:8080/ --vulkan
+   Engine\Platforms\Wasm\Build\Tools\DomesticGPU\launch_chromium_windows_domestic.bat http://127.0.0.1:8080/ --compat-mode
    ```
 
-### Linux — 统信 UOS / 银河麒麟 Kylin OS (x86_64, ARM64, LoongArch64)
-Stock Linux Chromium often disables WebGPU or falls back to SwiftShader CPU software rendering. Use the provided launcher (which also performs a `vulkaninfo` / Vulkan ICD pre-flight check):
+### Linux — 统信 UOS / 银河麒麟 Kylin OS / openKylin / Deepin / openEuler (x86_64, ARM64, LoongArch64)
+Use the upgraded launcher with OS/arch/page-size detection, `--auto-icd` hardware Vulkan ICD discovery (skipping `lvp`/`llvmpipe`), `ldd` missing-lib check, Wayland Ozone, `--kiosk`, `--compat-mode`, and `--check-json`:
 ```bash
-bash Engine/Platforms/Wasm/Build/Tools/DomesticGPU/launch_chromium_uos_kylin.sh http://127.0.0.1:8080/ --prime --ignore-blocklist
+bash Engine/Platforms/Wasm/Build/Tools/DomesticGPU/launch_chromium_uos_kylin.sh http://127.0.0.1:8080/ --auto-icd --prime --ignore-blocklist
+bash Engine/Platforms/Wasm/Build/Tools/DomesticGPU/launch_chromium_uos_kylin.sh --check-json
 ```
-Or check Vulkan ICD health only without launching a browser:
+Bundle an offline air-gapped kiosk package (`.desktop` + `run-kiosk.sh`), or inspect the HarmonyOS ArkWeb M132 config template (`harmonyos_arkweb_config.json`):
 ```bash
-bash Engine/Platforms/Wasm/Build/Tools/DomesticGPU/launch_chromium_uos_kylin.sh --check-only
+bash Engine/Platforms/Wasm/Build/Tools/DomesticGPU/package_xinchuang_kiosk.sh --stage <StageDir> --out <KioskOutDir> --name MyApp
 ```
 
 ---
 
-## 5. One-Command Project Preset Generator
+## 5. One-Command Project Preset Generator, Xinchuang Audit & Linux Cross-Build
 
-Generate ready-to-drop `WasmEngine.ini` + `WasmDeviceProfiles.ini` + `DefaultGame.ini` presets tailored to your target domestic GPU class:
+Generate ready-to-drop `WasmEngine.ini` + `WasmDeviceProfiles.ini` + `DefaultGame.ini` presets (all 7 profiles):
 
 ```bash
 # High-VRAM domestic discrete GPUs (Moore Threads MTT S80/S70/S4000, Innosilicon Fenghua, Biren, MetaX, Lisuan)
@@ -93,4 +105,19 @@ python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --emit-preset dome
 
 # Conservative / Xinchuang GPUs (Jingjia JM9/JM11, Glenfly Arise, Zhaoxin, Huawei Maleoon, Loongson)
 python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --emit-preset domestic-safe --out-dir <YourProjectDir>
+
+# Specialized Xinchuang presets (Wave 3)
+python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --emit-preset xinchuang-loongson --out-dir <YourProjectDir>
+python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --emit-preset xinchuang-arm64 --out-dir <YourProjectDir>
+python Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --emit-preset xinchuang-harmony --out-dir <YourProjectDir>
 ```
+
+Audit any staged build for domestic OS/CPU/GPU and air-gapped intranet readiness (`0–100` score, `A–D` grade, 8 checks), and cross-compile `wasmforge-cli` / `wasm-net-gateway` for Linux Xinchuang servers:
+
+```bash
+wasmforge-cli xinchuang-audit <StageDir>
+wasmforge-cli xinchuang-audit <StageDir> --json
+bash Engine/Platforms/Wasm/Programs/build_xinchuang_linux.sh --check-env
+```
+
+Full 6-wave roadmap and verification metrics: [DomesticXinchuang24hPlan.md](DomesticXinchuang24hPlan.md).

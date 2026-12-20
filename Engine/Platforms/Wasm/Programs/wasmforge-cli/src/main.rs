@@ -10,6 +10,7 @@ mod server;
 mod symbolicate;
 mod util;
 mod wgsl;
+mod xinchuang;
 
 use clap::{Parser, Subcommand};
 use std::fs;
@@ -180,6 +181,15 @@ enum Commands {
         /// Path to a text file containing the browser stack trace (omit to read from stdin)
         #[arg(long)]
         trace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Audit a staged Wasm build for domestic OS/CPU/GPU and air-gapped intranet readiness (0-100 score, A-D grade)
+    XinchuangAudit {
+        /// Staged Wasm directory
+        stage: PathBuf,
+        /// Output report as JSON
         #[arg(long)]
         json: bool,
     },
@@ -663,6 +673,23 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
             Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::XinchuangAudit { stage, json } => {
+            let report = xinchuang::audit_xinchuang(&stage)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+            } else {
+                xinchuang::print_report(&report);
+            }
+            Ok(if report.score >= 55 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
     }
 }

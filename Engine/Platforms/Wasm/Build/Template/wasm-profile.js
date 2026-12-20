@@ -78,17 +78,64 @@
   // ?audiothread= first
   const [audioWanted, audioWhy] = audioAsked === '1' || audioAsked === '0' ? [audioAsked === '1', 'query']
     : [!!audioAskedBy && (!webkitBefore27 || ios26Allowed), audioRule];
+  // WasmForge Wave 2: synchronous domestic CPU architecture detection + safe worker/pool caps & memory ladder policy.
+  function detectCpuArch() {
+    const cpuParam = String(query.get('cpu') || '').trim().toLowerCase();
+    if (['loongarch64', 'arm64', 'riscv64', 'x86_64', 'x86'].includes(cpuParam)) return cpuParam;
+    const hint = (String(navigator.platform || '') + ' ' + ua).toLowerCase();
+    if (/loongarch64|loong64|loongson/.test(hint)) return 'loongarch64';
+    if (/riscv64|risc-v/.test(hint)) return 'riscv64';
+    if (/aarch64|arm64|armv8|kirin|kunpeng|phytium|harmonyos|openharmony|arkweb/.test(hint)) return 'arm64';
+    if (/x86_64|win64|wow64|amd64|x64/.test(hint)) return 'x86_64';
+    if (/i[3-6]86|x86/.test(hint)) return 'x86';
+    return 'unknown';
+  }
+  const cpuArch = detectCpuArch();
+  const isHarmonyOs = /OpenHarmony|HarmonyOS|ArkWeb/i.test(ua);
+  const isDomesticOs = isHarmonyOs || /\bUOS\b|UnionTech|Kylin|openKylin|Deepin|openEuler|NFSDesktop|LoongBrowser|QAXBrowser/i.test(ua);
+  const isDomesticCpuHint = cpuArch === 'loongarch64' || cpuArch === 'riscv64' || (cpuArch === 'arm64' && (/Linux/i.test(ua) || isDomesticOs)) || isDomesticOs;
+  const cores = Number(navigator.hardwareConcurrency || 0);
+  const deviceMemoryGb = Number(navigator.deviceMemory || 0);
+  const recommendedWorkerThreads = (cpuArch === 'loongarch64' || cpuArch === 'riscv64' || (cores > 0 && cores <= 4))
+    ? 2
+    : cores >= 24
+      ? 6
+      : 0;
+  const configuredPool = pool(settings.get('pool'));
+  const safeManyCorePool = !configuredPool && cores >= 24 ? 33 : (!configuredPool && (cpuArch === 'loongarch64' || cpuArch === 'riscv64') ? 29 : null);
   const profile = {
     name,
     forced: !!forced,
+    cpuArch,
+    isDomesticCpuHint,
+    recommendedWorkerThreads,
     memoryPages,
-    poolSize: pool(settings.get('pool')),
+    poolSize: configuredPool || safeManyCorePool,
     fps: whole(settings.get('fps')),
     // (?threads=1 is refused on an iOS page kept single-threaded, wasm-compat.js threading(), so only ?threads=force rules it out)
     audioThread: name === 'ios' && query.get('threads') !== 'force' && audioWanted,
     audioWhy,
     reserved: 0,   // the pages applyMemory reserved (0: the link's own memory)
   };
+  if (navigator.userAgentData && typeof navigator.userAgentData.getHighEntropyValues === 'function') {
+    Promise.resolve().then(() => navigator.userAgentData.getHighEntropyValues(['architecture', 'bitness'])).then((vals) => {
+      if (!vals || String(query.get('cpu') || '').trim()) return;
+      const arch = String(vals.architecture || '').toLowerCase();
+      const bits = String(vals.bitness || '');
+      if (arch === 'loongarch' && bits === '64') profile.cpuArch = 'loongarch64';
+      else if (arch === 'arm' && bits === '64') profile.cpuArch = 'arm64';
+      else if (arch === 'riscv' && bits === '64') profile.cpuArch = 'riscv64';
+      else if (arch === 'x86' && bits === '64') profile.cpuArch = 'x86_64';
+    }).catch(() => {});
+  }
+  profile.shouldUseMemoryLadder = () => (
+    profile.name === 'ios'
+    || profile.cpuArch === 'loongarch64'
+    || profile.cpuArch === 'riscv64'
+    || (profile.cpuArch === 'arm64' && /Linux/i.test(ua))
+    || isHarmonyOs
+    || (deviceMemoryGb > 0 && deviceMemoryGb <= 8)
+  );
   profile.configured = memoryPages.length > 0 || !!profile.poolSize || !!profile.fps || poolRefused !== null || !!askRefused || profile.audioThread;
   profile.describe = () => `PAGE PROFILE ${name}${profile.forced ? ' (forced)' : ''} memory=${profile.reserved ? (profile.reserved / 16) + ' MB fixed'
     : profile.linkAsk && profile.linkAsk.refused.length ? `${profile.linkAsk.initialMB}/${profile.linkAsk.maximumMB} MB (link maximum ${profile.linkAsk.linkMaximumMB} MB refused)` : 'link default'}`
@@ -163,7 +210,7 @@
   // unused. A growth that fills the page's memory exactly is UE-414227)
   profile.linkLadder = (link) => {
     const sizes = [link.maximum];
-    for (const mb of [2048, 1536, 1024, 768]) if (mb * 16 < link.maximum && mb * 16 > link.initial) sizes.push(mb * 16);
+    for (const mb of [3072, 2048, 1536, 1024, 768]) if (mb * 16 < link.maximum && mb * 16 > link.initial) sizes.push(mb * 16);
     return sizes;
   };
   profile.lastRefusal = null;

@@ -1069,8 +1069,9 @@ namespace
 
 	/** WasmForge: Classifies Chinese domestic GPUs by PCI vendor ID or browser adapter strings into
 	 *  Performance (high-VRAM discrete GPUs like Moore Threads MTT S-series / Innosilicon Fenghua / Biren / MetaX / Lisuan)
-	 *  vs Conservative (Jingjia Micro / Glenfly / Zhaoxin / Huawei Maleoon / Loongson / integrated domestic GPUs). */
-	bool DetectDomesticGPUProfile(uint32 VendorId, const FString& AdapterText, FString& OutLabel, FWebGPUDeviceState::EDomesticGPUProfile& OutProfile)
+	 *  vs Conservative (Jingjia Micro / Glenfly / Zhaoxin / Huawei Maleoon / Loongson / integrated domestic GPUs),
+	 *  also reporting a normalized vendor key and TBDR flag. */
+	bool DetectDomesticGPUProfile(uint32 VendorId, const FString& AdapterText, FString& OutLabel, FString& OutVendorKey, bool& OutIsTBDR, FWebGPUDeviceState::EDomesticGPUProfile& OutProfile)
 	{
 		using EProfile = FWebGPUDeviceState::EDomesticGPUProfile;
 		const FString Lower = AdapterText.ToLower();
@@ -1078,35 +1079,64 @@ namespace
 		{
 			return Lower.Contains(TEXT("mtt s10")) || Lower.Contains(TEXT("mtt m"));
 		};
+		OutVendorKey.Reset();
+		OutIsTBDR = false;
 
 		switch (VendorId)
 		{
 		case 0x1ED5u:
 			OutLabel = TEXT("Moore Threads (MTT)");
+			OutVendorKey = TEXT("moore-threads");
 			OutProfile = IsLowPowerMTT() ? EProfile::Conservative : EProfile::Performance;
 			return true;
 		case 0x1FDEu:
+		case 0x1F66u:
+		case 0x1F0Au:
 			OutLabel = TEXT("Innosilicon (Fenghua)");
+			OutVendorKey = TEXT("innosilicon");
+			OutIsTBDR = true;
+			OutProfile = EProfile::Performance;
+			return true;
+		case 0x1E3Eu:
+			OutLabel = TEXT("Iluvatar CoreX");
+			OutVendorKey = TEXT("domestic-discrete");
+			OutProfile = EProfile::Performance;
+			return true;
+		case 0x1F6Cu:
+			OutLabel = TEXT("MetaX");
+			OutVendorKey = TEXT("domestic-discrete");
+			OutProfile = EProfile::Performance;
+			return true;
+		case 0x1F31u:
+		case 0x1FE0u:
+			OutLabel = TEXT("Domestic Discrete GPU");
+			OutVendorKey = TEXT("domestic-discrete");
 			OutProfile = EProfile::Performance;
 			return true;
 		case 0x0731u:
 			OutLabel = TEXT("Jingjia Micro (JM)");
+			OutVendorKey = TEXT("jingjia");
 			OutProfile = EProfile::Conservative;
 			return true;
 		case 0x6766u:
 			OutLabel = TEXT("Glenfly (Arise)");
+			OutVendorKey = TEXT("glenfly");
 			OutProfile = EProfile::Conservative;
 			return true;
 		case 0x1D17u:
 			OutLabel = TEXT("Zhaoxin");
+			OutVendorKey = TEXT("zhaoxin");
 			OutProfile = EProfile::Conservative;
 			return true;
 		case 0x19E5u:
 			OutLabel = TEXT("Huawei (Maleoon)");
+			OutVendorKey = TEXT("maleoon");
+			OutIsTBDR = true;
 			OutProfile = EProfile::Conservative;
 			return true;
 		case 0x0014u:
 			OutLabel = TEXT("Loongson");
+			OutVendorKey = TEXT("loongson");
 			OutProfile = EProfile::Conservative;
 			return true;
 		default:
@@ -1116,54 +1146,65 @@ namespace
 		if (Lower.Contains(TEXT("moore threads")) || Lower.Contains(TEXT("mthreads")) || Lower.Contains(TEXT("mtt s")) || Lower.Contains(TEXT("mtt x")) || Lower.Contains(TEXT("musa")))
 		{
 			OutLabel = TEXT("Moore Threads (MTT)");
+			OutVendorKey = TEXT("moore-threads");
 			OutProfile = IsLowPowerMTT() ? EProfile::Conservative : EProfile::Performance;
 			return true;
 		}
 		if (Lower.Contains(TEXT("innosilicon")) || Lower.Contains(TEXT("fenghua")) || Lower.Contains(TEXT("fantasy")))
 		{
 			OutLabel = TEXT("Innosilicon (Fenghua)");
+			OutVendorKey = TEXT("innosilicon");
+			OutIsTBDR = true;
 			OutProfile = EProfile::Performance;
 			return true;
 		}
-		if (Lower.Contains(TEXT("biren")) || Lower.Contains(TEXT("metax")) || Lower.Contains(TEXT("lisuan")) || Lower.Contains(TEXT("iluvatar")) || Lower.Contains(TEXT("vastai")))
+		if (Lower.Contains(TEXT("biren")) || Lower.Contains(TEXT("metax")) || Lower.Contains(TEXT("lisuan")) || Lower.Contains(TEXT("g100")) || Lower.Contains(TEXT("iluvatar")) || Lower.Contains(TEXT("vastai")))
 		{
 			OutLabel = TEXT("Domestic Discrete GPU");
+			OutVendorKey = TEXT("domestic-discrete");
 			OutProfile = EProfile::Performance;
 			return true;
 		}
-		if (Lower.Contains(TEXT("jingjia")) || Lower.Contains(TEXT("jm9")) || Lower.Contains(TEXT("jm11")) || Lower.Contains(TEXT("jm7")))
+		if (Lower.Contains(TEXT("jingjia")) || Lower.Contains(TEXT("jm7200")) || Lower.Contains(TEXT("jm9100")) || Lower.Contains(TEXT("jm9231")) || Lower.Contains(TEXT("jm9271")) || Lower.Contains(TEXT("jm1100")) || Lower.Contains(TEXT("jm9")) || Lower.Contains(TEXT("jm11")) || Lower.Contains(TEXT("jm7")))
 		{
 			OutLabel = TEXT("Jingjia Micro (JM)");
+			OutVendorKey = TEXT("jingjia");
 			OutProfile = EProfile::Conservative;
 			return true;
 		}
-		if (Lower.Contains(TEXT("glenfly")) || Lower.Contains(TEXT("arise")))
+		if (Lower.Contains(TEXT("glenfly")) || Lower.Contains(TEXT("arise-gt")) || Lower.Contains(TEXT("arise")) || Lower.Contains(TEXT("glint")))
 		{
 			OutLabel = TEXT("Glenfly (Arise)");
+			OutVendorKey = TEXT("glenfly");
 			OutProfile = EProfile::Conservative;
 			return true;
 		}
-		if (Lower.Contains(TEXT("zhaoxin")) || Lower.Contains(TEXT("c-1080")) || Lower.Contains(TEXT("c-960")) || Lower.Contains(TEXT("kx-")) || Lower.Contains(TEXT("kh-")))
+		if (Lower.Contains(TEXT("zhaoxin")) || Lower.Contains(TEXT("c-1190")) || Lower.Contains(TEXT("c-1080")) || Lower.Contains(TEXT("c-960")) || Lower.Contains(TEXT("kx-")) || Lower.Contains(TEXT("kh-")))
 		{
 			OutLabel = TEXT("Zhaoxin");
+			OutVendorKey = TEXT("zhaoxin");
 			OutProfile = EProfile::Conservative;
 			return true;
 		}
-		if (Lower.Contains(TEXT("maleoon")) || Lower.Contains(TEXT("huawei")))
+		if (Lower.Contains(TEXT("maleoon 910")) || Lower.Contains(TEXT("maleoon 920")) || Lower.Contains(TEXT("maleoon")) || Lower.Contains(TEXT("huawei")))
 		{
 			OutLabel = TEXT("Huawei (Maleoon)");
+			OutVendorKey = TEXT("maleoon");
+			OutIsTBDR = true;
 			OutProfile = EProfile::Conservative;
 			return true;
 		}
-		if (Lower.Contains(TEXT("loongson")) || Lower.Contains(TEXT("7a2000")) || Lower.Contains(TEXT("9a1000")) || Lower.Contains(TEXT("lg100")) || Lower.Contains(TEXT("lg200")))
+		if (Lower.Contains(TEXT("loongson")) || Lower.Contains(TEXT("7a2000")) || Lower.Contains(TEXT("9a1000")) || Lower.Contains(TEXT("2k2000")) || Lower.Contains(TEXT("lg100")) || Lower.Contains(TEXT("lg200")))
 		{
 			OutLabel = TEXT("Loongson");
+			OutVendorKey = TEXT("loongson");
 			OutProfile = EProfile::Conservative;
 			return true;
 		}
 		if (Lower.Contains(TEXT("phytium")))
 		{
 			OutLabel = TEXT("Phytium");
+			OutVendorKey = TEXT("phytium");
 			OutProfile = EProfile::Conservative;
 			return true;
 		}
@@ -1210,6 +1251,24 @@ namespace
 			&& SetIfNotUserLocked(TEXT("r.AllowOcclusionQueries"), 0))
 		{
 			Applied += TEXT(" r.AllowOcclusionQueries=0");
+		}
+		// WasmForge Wave 3: Per-vendor driver tuning (all ECVF_SetByDeviceProfile so project/CLI overrides still win).
+		if (GWebGPU.bDomesticTBDR && SetIfNotUserLocked(TEXT("r.Mobile.MSAA"), 1))
+		{
+			Applied += TEXT(" r.Mobile.MSAA=1");
+		}
+		if (GWebGPU.DomesticVendorKey == TEXT("jingjia"))
+		{
+			if (SetIfNotUserLocked(TEXT("r.Shadow.MaxCSMResolution"), 1024)) { Applied += TEXT(" r.Shadow.MaxCSMResolution=1024"); }
+			if (SetIfNotUserLocked(TEXT("r.Shadow.CSM.MaxMobileCascades"), 2)) { Applied += TEXT(" r.Shadow.CSM.MaxMobileCascades=2"); }
+			if (SetIfNotUserLocked(TEXT("r.BloomQuality"), 2)) { Applied += TEXT(" r.BloomQuality=2"); }
+		}
+		else if (GWebGPU.DomesticVendorKey == TEXT("glenfly") || GWebGPU.DomesticVendorKey == TEXT("zhaoxin")
+			|| GWebGPU.DomesticVendorKey == TEXT("loongson") || GWebGPU.DomesticVendorKey == TEXT("phytium"))
+		{
+			if (SetIfNotUserLocked(TEXT("r.Shadow.MaxCSMResolution"), 1024)) { Applied += TEXT(" r.Shadow.MaxCSMResolution=1024"); }
+			if (SetIfNotUserLocked(TEXT("r.VolumetricFog"), 0)) { Applied += TEXT(" r.VolumetricFog=0"); }
+			if (SetIfNotUserLocked(TEXT("r.MotionBlurQuality"), 0)) { Applied += TEXT(" r.MotionBlurQuality=0"); }
 		}
 
 		if (!Applied.IsEmpty())
@@ -1500,20 +1559,29 @@ void FWebGPUDynamicRHI::Init()
 			WebGPURequestEnter(-1);
 			return;
 		}
+		const bool bRequestCompatMode = FParse::Param(FCommandLine::Get(), TEXT("WebGPUCompatibilityMode"));
 		WGPURequestAdapterOptions Options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
 		Options.powerPreference = WGPUPowerPreference_HighPerformance;
+		if (bRequestCompatMode)
+		{
+			Options.featureLevel = WGPUFeatureLevel_Compatibility;
+			GWebGPU.bCompatibilityMode = true;
+		}
 #if WITH_WEBGPU_DAWN_NATIVE
 		// Dawn's D3D12 backend offers subgroups only when it compiles with DXC (Chrome turns use_dxc on); it loads
 		// dxcompiler.dll and dxil.dll from webgpu_dawn.dll's folder
 		static const char* const SM5Toggles[] = { "use_dxc" };
 		WGPUDawnTogglesDescriptor Toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
-		if (WebGPUWantsDesktopTier())
+		if (WebGPUWantsDesktopTier() && !bRequestCompatMode)
 		{
 			Toggles.enabledToggleCount = UE_ARRAY_COUNT(SM5Toggles);
 			Toggles.enabledToggles = SM5Toggles;
 			Options.nextInChain = &Toggles.chain;
 		}
 #endif
+		static bool bTriedCompatFallback = false;
+		static WGPURequestAdapterCallbackInfo GActiveAdapterCallback = {};
+		bTriedCompatFallback = bRequestCompatMode;
 		WGPURequestAdapterCallbackInfo AdapterCallback = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
 		AdapterCallback.mode = WGPUCallbackMode_AllowSpontaneous;
 		AdapterCallback.userdata1 = &State;
@@ -1521,8 +1589,21 @@ void FWebGPUDynamicRHI::Init()
 		{
 			FWebGPURequestState& Request = *static_cast<FWebGPURequestState*>(User1);
 			WebGPURequestEnter(1);
+			if ((Status != WGPURequestAdapterStatus_Success || !Adapter) && !bTriedCompatFallback)
+			{
+				bTriedCompatFallback = true;
+				GWebGPU.bCompatibilityMode = true;
+				UE_LOGF(LogWebGPU, Warning, "WebGPU: Core adapter unavailable (%ls); retrying with Compatibility Mode (OpenGL ES 3.1 / D3D11 / legacy Vulkan fallback)", *WebGPUToString(Message));
+				WGPURequestAdapterOptions CompatOpts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+				CompatOpts.powerPreference = WGPUPowerPreference_HighPerformance;
+				CompatOpts.featureLevel = WGPUFeatureLevel_Compatibility;
+				wgpuInstanceRequestAdapter(GWebGPUExecutor.Instance, &CompatOpts, GActiveAdapterCallback);
+				WebGPURequestEnter(-1);
+				return;
+			}
 			if (Status != WGPURequestAdapterStatus_Success || !Adapter)
 			{
+				GWebGPU.bCompatibilityMode = false;
 				Request.Message = FString::Printf(TEXT("no WebGPU adapter: %s"), *WebGPUToString(Message));
 				Request.Done->Trigger();
 				WebGPURequestEnter(-1);
@@ -1551,8 +1632,10 @@ void FWebGPUDynamicRHI::Init()
 			{
 				const FString CombinedAdapterText = FString::Printf(TEXT("%s %s %s %s"), *Vendor, *Architecture, *Device, *Description);
 				FString DomesticLabel;
+				FString DomesticVendorKey;
+				bool bDomesticTBDR = false;
 				FWebGPUDeviceState::EDomesticGPUProfile DetectedProfile = FWebGPUDeviceState::EDomesticGPUProfile::None;
-				const bool bDetectedDomestic = DetectDomesticGPUProfile(GWebGPU.VendorId, CombinedAdapterText, DomesticLabel, DetectedProfile);
+				const bool bDetectedDomestic = DetectDomesticGPUProfile(GWebGPU.VendorId, CombinedAdapterText, DomesticLabel, DomesticVendorKey, bDomesticTBDR, DetectedProfile);
 				const bool bForcePerf = FParse::Param(FCommandLine::Get(), TEXT("WebGPUDomesticPerfMode"));
 				const bool bForceSafe = FParse::Param(FCommandLine::Get(), TEXT("WebGPUDomesticSafeMode"));
 				const bool bDisableDomestic = FParse::Param(FCommandLine::Get(), TEXT("NoWebGPUDomesticSafeMode"));
@@ -1573,6 +1656,8 @@ void FWebGPUDynamicRHI::Init()
 					GWebGPU.DomesticProfile = FWebGPUDeviceState::EDomesticGPUProfile::None;
 				}
 				GWebGPU.DomesticLabel = DomesticLabel;
+				GWebGPU.DomesticVendorKey = DomesticVendorKey;
+				GWebGPU.bDomesticTBDR = bDomesticTBDR;
 				GWebGPU.bDomesticSafeMode = GWebGPU.DomesticProfile != FWebGPUDeviceState::EDomesticGPUProfile::None;
 				GWebGPU.bZeroBlackFrame = GWebGPU.bDomesticSafeMode
 					|| FParse::Param(FCommandLine::Get(), TEXT("WebGPUZeroBlackFrame"))
@@ -1623,8 +1708,26 @@ void FWebGPUDynamicRHI::Init()
 				return Major;
 			});
 			GWebGPU.bFragmentStageAlways = GWebGPU.WebKitMajor >= 0;
+			// WasmForge Wave 1: Chromium 124-132 (HarmonyOS 6.0 ArkWeb M132 & older UOS/Kylin/QAX/360/Loongson browsers)
+			// lack unorm8x4-bgra vertex format; fall back to unorm8x4 automatically.
+			const int32 ChromiumMajor = EM_ASM_INT({
+				var UA = (typeof navigator !== "undefined" && navigator.userAgent) ? navigator.userAgent : "";
+				var At = UA.indexOf("Chrome/");
+				return At >= 0 ? (parseInt(UA.substring(At + 7), 10) || 0) : 0;
+			});
+			const bool bForceNoBgraVertex = FParse::Param(FCommandLine::Get(), TEXT("WebGPUNoBgraVertexFormat"));
+			if (bForceNoBgraVertex || (ChromiumMajor >= 124 && ChromiumMajor < 133))
+			{
+				GWebGPU.bSupportsBgraVertexFormat = false;
+				UE_LOGF(LogWebGPU, Display, "WebGPU: Chromium %d detected (or -WebGPUNoBgraVertexFormat); falling back from unorm8x4-bgra to unorm8x4 vertex format", ChromiumMajor);
+			}
 			// The device's memory for the texture streaming pool (WebGPUChooseTexturePool); 0 in browsers that do not report it
 			GWebGPUDeviceMemoryGB = EM_ASM_DOUBLE({ return (typeof navigator !== 'undefined' && navigator.deviceMemory) ? navigator.deviceMemory : 0; });
+#else
+			if (FParse::Param(FCommandLine::Get(), TEXT("WebGPUNoBgraVertexFormat")))
+			{
+				GWebGPU.bSupportsBgraVertexFormat = false;
+			}
 #endif
 			// WebKit before 27 fails every depth test against a read-only depth attachment (WebGPUPrivate.h,
 			// bWritableDepthAttachments). A WebKit that names no version counts as before 27: attached writable it renders right
@@ -1650,7 +1753,19 @@ void FWebGPUDynamicRHI::Init()
 			}
 
 			WGPULimits AdapterLimits = WGPU_LIMITS_INIT;
+			WGPUCompatibilityModeLimits CompatLimits = WGPU_COMPATIBILITY_MODE_LIMITS_INIT;
+			if (GWebGPU.bCompatibilityMode)
+			{
+				AdapterLimits.nextInChain = &CompatLimits.chain;
+			}
 			wgpuAdapterGetLimits(Adapter, &AdapterLimits);
+			if (GWebGPU.bCompatibilityMode)
+			{
+				GWebGPU.MaxStorageBuffersInVertexStage = (CompatLimits.maxStorageBuffersInVertexStage != WGPU_LIMIT_U32_UNDEFINED)
+					? CompatLimits.maxStorageBuffersInVertexStage : 0u;
+				UE_LOGF(LogWebGPU, Display, "WebGPU: running in Compatibility Mode (OpenGL ES 3.1 / D3D11 / legacy Vulkan fallback; maxStorageBuffersInVertexStage=%u)",
+					GWebGPU.MaxStorageBuffersInVertexStage);
+			}
 
 			TArray<WGPUFeatureName> Features;
 			auto Want = [&Features, Adapter](WGPUFeatureName Feature)
@@ -1681,11 +1796,15 @@ void FWebGPUDynamicRHI::Init()
 			// ASTC (LDR) where the adapter has no BC, as most mobile GPUs, or with -WebGPUASTC: a BC adapter otherwise requests the
 			// same features as before. WebGPUSetupPixelFormats maps the ASTC formats when the device has the feature
 			const bool bForceASTC = FParse::Param(FCommandLine::Get(), TEXT("WebGPUASTC"));
-			GWebGPU.bASTC = (!GWebGPU.bBC || bForceASTC) && Want(WGPUFeatureName_TextureCompressionASTC);
-			if (GWebGPU.bASTC || bForceASTC)
+			const bool bForceETC2 = FParse::Param(FCommandLine::Get(), TEXT("WebGPUETC2"));
+			GWebGPU.bASTC = (!GWebGPU.bBC || bForceASTC || GWebGPU.bDomesticTBDR) && Want(WGPUFeatureName_TextureCompressionASTC);
+			GWebGPU.bETC2 = ((!GWebGPU.bBC && !GWebGPU.bASTC) || bForceETC2) && Want(WGPUFeatureName_TextureCompressionETC2);
+			if (GWebGPU.bASTC || GWebGPU.bETC2 || bForceASTC || bForceETC2)
 			{
-				UE_LOGF(LogWebGPU, Display, "WebGPU texture compression: bc %d, astc %d%ls", GWebGPU.bBC ? 1 : 0, GWebGPU.bASTC ? 1 : 0,
-					bForceASTC ? TEXT(" (-WebGPUASTC)") : TEXT(""));
+				UE_LOGF(LogWebGPU, Display, "WebGPU texture compression: bc %d, astc %d, etc2 %d%ls%ls",
+					GWebGPU.bBC ? 1 : 0, GWebGPU.bASTC ? 1 : 0, GWebGPU.bETC2 ? 1 : 0,
+					bForceASTC ? TEXT(" (-WebGPUASTC)") : TEXT(""),
+					bForceETC2 ? TEXT(" (-WebGPUETC2)") : TEXT(""));
 			}
 			GWebGPU.bDepth32Stencil8 = Want(WGPUFeatureName_Depth32FloatStencil8);
 			GWebGPU.bRG11B10Renderable = Want(WGPUFeatureName_RG11B10UfloatRenderable);
@@ -1974,6 +2093,7 @@ void FWebGPUDynamicRHI::Init()
 			wgpuAdapterRequestDevice(Adapter, &DeviceDesc, DeviceCallback);
 			WebGPURequestEnter(-1);
 		};
+		GActiveAdapterCallback = AdapterCallback;
 		wgpuInstanceRequestAdapter(GWebGPUExecutor.Instance, &Options, AdapterCallback);
 		WebGPURequestEnter(-1);
 	});
@@ -2034,7 +2154,12 @@ void FWebGPUDynamicRHI::Init()
 	const bool bAskedDesktopOnLinux = bLinuxBrowser
 		&& FParse::Param(FCommandLine::Get(), TEXT("WebGPUSM5"))
 		&& !FParse::Param(FCommandLine::Get(), TEXT("WebGPUNoSM5"));
-	if (WebGPUWantsDesktopTier() && bLinuxBrowser && !bAskedDesktopOnLinux)
+	if (GWebGPU.bCompatibilityMode)
+	{
+		TierReason = TEXT("Compatibility Mode (forward tier only)");
+		UE_LOGF(LogWebGPU, Display, "WebGPU: Compatibility Mode active; staying on forward tier (SP_WEBGPU_ES3_1)");
+	}
+	else if (WebGPUWantsDesktopTier() && bLinuxBrowser && !bAskedDesktopOnLinux)
 	{
 		UE_LOGF(LogWebGPU, Warning, "The desktop tier runs in a Linux browser only with -WebGPUSM5 (and no -WebGPUNoSM5), so the mobile tier (SP_WEBGPU_ES3_1) runs");
 		TierReason = TEXT("no desktop tier in a Linux browser without -WebGPUSM5 alone");
@@ -2147,7 +2272,7 @@ void FWebGPUDynamicRHI::Init()
 	}
 	const bool bWantDeferred = DeferredAsk == EWebGPUDeferredAsk::Deferred
 		|| (DeferredAsk == EWebGPUDeferredAsk::ProjectDefault && WebGPUProjectTargetsMobileDeferredTier());
-	if (!GWebGPU.bSM5 && bWantDeferred)
+	if (!GWebGPU.bSM5 && !GWebGPU.bCompatibilityMode && bWantDeferred)
 	{
 		const EShaderPlatform DeferredPlatform = FDataDrivenShaderPlatformInfo::GetShaderPlatformFromName(FName(TEXT("SP_WEBGPU_ES3_1_DEFERRED")));
 		FString MissingBuild, MissingDevice;

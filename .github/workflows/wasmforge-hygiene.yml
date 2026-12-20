@@ -16,6 +16,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
       - name: Run WasmForge clean-room & privacy audit
         run: python3 Engine/Platforms/Wasm/Build/Tools/WasmForgeAudit.py
       - name: Run WasmSpatialChunks self-test
@@ -24,6 +27,19 @@ jobs:
         run: python3 Engine/Platforms/Wasm/Build/Tools/WasmStageAnalyzer.py --self-test
       - name: Run WasmPrewarmCapture self-test
         run: python3 Engine/Platforms/Wasm/Build/Tools/web/WasmPrewarmCapture.py --self-test
+      - name: Run template ES2020 syntax floor check
+        run: |
+          npm --prefix /tmp/wf-acorn install --no-save acorn@8
+          UE_ACORN=/tmp/wf-acorn/node_modules/acorn/dist/acorn.mjs node Engine/Platforms/Wasm/Build/TemplateTests/syntax_floor.mjs Engine/Platforms/Wasm/Build/Template
+      - name: Run domestic Xinchuang 12-scenario matrix test
+        run: node Engine/Platforms/Wasm/Build/TemplateTests/domestic_xinchuang_matrix.mjs
+      - name: Run WasmMovieCapture muxer self-test
+        run: node Engine/Platforms/Wasm/Plugins/MovieScene/WasmMovieCapture/Source/WasmMovieCapture/Private/Bridge/TestMovieCaptureMuxer.js
+      - name: Validate Linux/Xinchuang shell scripts syntax
+        run: |
+          bash -n Engine/Platforms/Wasm/Build/Tools/DomesticGPU/launch_chromium_uos_kylin.sh
+          bash -n Engine/Platforms/Wasm/Build/Tools/DomesticGPU/package_xinchuang_kiosk.sh
+          bash -n Engine/Platforms/Wasm/Programs/build_xinchuang_linux.sh
 
   wasm-net-gateway:
     runs-on: ubuntu-latest

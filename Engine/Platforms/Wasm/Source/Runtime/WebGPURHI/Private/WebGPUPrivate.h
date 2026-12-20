@@ -391,6 +391,18 @@ struct FWebGPUDeviceState
 
 	EDomesticGPUProfile DomesticProfile = EDomesticGPUProfile::None;
 	FString DomesticLabel;
+	/** WasmForge: Normalized domestic vendor key (e.g. "moore-threads", "innosilicon", "jingjia", "glenfly", "zhaoxin", "maleoon", "loongson", "phytium"). */
+	FString DomesticVendorKey;
+	/** WasmForge: True for TBDR-derived domestic GPUs (Innosilicon Fenghua, Huawei Maleoon). */
+	bool bDomesticTBDR = false;
+	/** WasmForge: True when the adapter was acquired in WebGPU Compatibility Mode (OpenGL ES 3.1 / D3D11 / legacy Vulkan fallback). */
+	bool bCompatibilityMode = false;
+	/** WasmForge: True when the browser/engine supports the unorm8x4-bgra vertex format (false on Chromium 124-132 such as ArkWeb M132 & older Xinchuang browsers). */
+	bool bSupportsBgraVertexFormat = true;
+	/** WasmForge: True when ETC2 texture compression is enabled (fallback for GPUs lacking BC and ASTC). */
+	bool bETC2 = false;
+	/** WasmForge: Reported vertex-stage storage buffer limit under Compatibility Mode (0 when Core / unconstrained beyond per-stage limit). */
+	uint32 MaxStorageBuffersInVertexStage = 0;
 	/** WasmForge: True on recognized Chinese domestic GPUs (DomesticProfile != None) or when -WebGPUDomesticSafeMode / -WebGPUDomesticPerfMode is passed. */
 	bool bDomesticSafeMode = false;
 	/** WasmForge: True when zero-black-frame mode is active (-WebGPUZeroBlackFrame, -WebGPUSyncPipelines,

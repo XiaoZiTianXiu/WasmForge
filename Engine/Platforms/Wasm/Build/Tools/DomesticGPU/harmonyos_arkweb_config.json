@@ -1,0 +1,34 @@
+{
+  "$schema": "https://wasmforge.dev/schemas/harmonyos-arkweb-config-v1.json",
+  "target": {
+    "os": "HarmonyOS PC / OpenHarmony",
+    "minimumVersion": "6.0 (ArkWeb M132+)",
+    "legacyVersionNote": "HarmonyOS 4.1-5.1 ships ArkWeb M114 (no WebGPU); use native/remote fallback on M114."
+  },
+  "build": {
+    "dualArch": true,
+    "preferredArch": "wasm32",
+    "textureSets": "astc=texture-compression-astc;bc=texture-compression-bc",
+    "preset": "xinchuang-harmony",
+    "extraEngineArgs": [
+      "-WebGPUNoBgraVertexFormat",
+      "-WebGPUZeroBlackFrame",
+      "-WebGPURenderBundles=1",
+      "-WebWorkerThreads=2"
+    ]
+  },
+  "arkWebComponent": {
+    "javaScriptAccess": true,
+    "domStorageAccess": true,
+    "databaseAccess": true,
+    "fileAccess": false,
+    "mixedMode": "MixedMode.None",
+    "cacheMode": "CacheMode.Default",
+    "requiredHeaders": {
+      "Cross-Origin-Opener-Policy": "same-origin",
+      "Cross-Origin-Embedder-Policy": "require-corp",
+      "Cross-Origin-Resource-Policy": "same-origin"
+    }
+  },
+  "packagingCommand": "RunUAT.bat BuildCookRun -project=<MyGame>.uproject -platform=Wasm -clientconfig=Shipping -WasmDualArch -WasmAddTextureSet=\"astc=texture-compression-astc;bc=texture-compression-bc\" -cook -stage -pak -iostore -package -archive -archivedirectory=<OutDir>"
+}

@@ -10,13 +10,16 @@
 // system, never another browser.
 
 window.ueCompat = (() => {
-  // Tiny modules for WebAssembly.validate: shared 64-bit memory (memory flags 0x07: max, shared, i64) and one v128 function
+  // Tiny modules for WebAssembly.validate: shared 64-bit memory (memory flags 0x07: max, shared, i64), one v128 function,
+  // and one relaxed-simd function (i32x4.relaxed_trunc_f32x4_s: 0xFD 0x81 0x02)
   const memory64Threads = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 7, 1, 1]);
   const memory64 = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1]);
   // Shared 32-bit memory (flags 0x03), for a build whose Memory64 was lowered at link (staging adds ue-memory64=lowered)
   const memory32Threads = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 3, 1, 1]);
   const simd = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 22, 1, 20, 0, 253, 12,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11]);
+  const relaxedSimd = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 25, 1, 23, 0,
+    253, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 253, 129, 2, 11]);
   const validates = (bytes) => { try { return WebAssembly.validate(bytes); } catch (e) { return false; } };
 
   // ?arch=wasm32|wasm64 query override for dual-arch stages (-WasmDualArch)
@@ -53,6 +56,13 @@ window.ueCompat = (() => {
       if (!w32) return { error: 'Requested ?arch=wasm32, but this stage does not include a 32-bit lowered binary.' };
       return { arch: 'wasm32', js: w32.js, wasm: w32.wasm, otherJs: w64 ? w64.js : '', otherWasm: w64 ? w64.wasm : '', reason: 'query ?arch=wasm32' };
     }
+    // WasmForge Wave 2: early LoongArch64 Chromium (< 134) V8 Memory64 trap-handler/16KB-page instability;
+    // auto-prefer lowered wasm32 when both binaries are staged unless ?arch=wasm64 was explicitly requested.
+    const cpuArch = (window.ueProfile && window.ueProfile.cpuArch) || '';
+    const chromiumVer = Number(((navigator.userAgent || '').match(/Chrome\/(\d+)/) || [])[1]) || 0;
+    if (cpuArch === 'loongarch64' && chromiumVer > 0 && chromiumVer < 134 && w32) {
+      return { arch: 'wasm32', js: w32.js, wasm: w32.wasm, otherJs: w64 ? w64.js : '', otherWasm: w64 ? w64.wasm : '', reason: 'LoongArch64 Chromium ' + chromiumVer + ' auto-safety fallback to lowered wasm32' };
+    }
     if (has64 && w64) {
       return { arch: 'wasm64', js: w64.js, wasm: w64.wasm, otherJs: w32 ? w32.js : '', otherWasm: w32 ? w32.wasm : '', reason: 'browser supports Memory64' };
     }
@@ -88,8 +98,27 @@ window.ueCompat = (() => {
     else if (/Safari\//.test(ua)) { name = 'Safari'; version = match(/Version\/(\d+)/); }
     // an iPad in desktop mode sends a Mac user agent; its touch points give it away (no Mac has a touch screen)
     const ipadDesktop = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
-    const os = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad|iPod/.test(ua) || ipadDesktop ? 'iOS'
+    const isHarmony = /OpenHarmony|HarmonyOS|ArkWeb/i.test(ua);
+    const os = isHarmony ? 'HarmonyOS'
+      : /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad|iPod/.test(ua) || ipadDesktop ? 'iOS'
       : /Mac OS X/.test(ua) ? 'macOS' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux/.test(ua) ? 'Linux' : 'unknown';
+    let osDistro = '';
+    if (isHarmony) osDistro = 'HarmonyOS';
+    else if (/\bUOS\b|UnionTech|UosBrowser/i.test(ua)) osDistro = 'UOS';
+    else if (/openKylin/i.test(ua)) osDistro = 'openKylin';
+    else if (/Kylin/i.test(ua)) osDistro = 'Kylin';
+    else if (/Deepin/i.test(ua)) osDistro = 'Deepin';
+    else if (/openEuler/i.test(ua)) osDistro = 'openEuler';
+    else if (/NFSDesktop|FangDe/i.test(ua)) osDistro = 'NFS';
+    let domesticBrowser = '';
+    if (/ArkWeb/i.test(ua)) domesticBrowser = 'ArkWeb';
+    else if (/QIHU|360SE|360EE|360Chrome|360Browser/i.test(ua)) domesticBrowser = '360Browser';
+    else if (/QAXBrowser|QianXin/i.test(ua)) domesticBrowser = 'QAXBrowser';
+    else if (/UosBrowser|UnionTechBrowser/i.test(ua)) domesticBrowser = 'UOSBrowser';
+    else if (/LoongBrowser/i.test(ua)) domesticBrowser = 'LoongBrowser';
+    else if (/KylinBrowser/i.test(ua)) domesticBrowser = 'KylinBrowser';
+    else if (/HuaweiBrowser/i.test(ua)) domesticBrowser = 'HuaweiBrowser';
+    else if (/RedLotus|HongLianHua/i.test(ua)) domesticBrowser = 'RedLotus';
     const mobile = (navigator.userAgentData && navigator.userAgentData.mobile) || /Android|iPhone|iPad|Mobile/.test(ua) || ipadDesktop;
     // a phone or a tablet (a tablet's Chrome leaves "Mobile" out of its user agent)
     const device = os === 'Android' ? (/Mobile/.test(ua) || (navigator.userAgentData && navigator.userAgentData.mobile) ? 'phone' : 'tablet')
@@ -106,7 +135,7 @@ window.ueCompat = (() => {
       else if (o && Number(o[1]) < 18) webkitVersion = [Number(o[1]), Number(o[2])];
     }
     const webkit = webkitVersion ? webkitVersion[0] : 0;
-    return { name, version: Number(version) || version, os, mobile, ua, device, webkit, webkitVersion };
+    return { name, version: Number(version) || version, os, osDistro, domesticBrowser, mobile, ua, device, webkit, webkitVersion };
   }
 
   // The GPU's family on a phone or tablet (the report and the messages), from the adapter's vendor and architecture as Chrome
@@ -267,7 +296,8 @@ window.ueCompat = (() => {
   }
 
   // Each test: id, pass, and the line a player reads when it fails
-  const MIN_CHROMIUM = 133;   // the oldest Chromium engine the WebGPU RHI runs on (tests(): chromium_version)
+  const MIN_CHROMIUM = 133;   // standard baseline (unorm8x4-bgra vertex format)
+  const MIN_CHROMIUM_DOMESTIC = 124; // HarmonyOS 6.0 ArkWeb M132 & Xinchuang browsers (unorm8x4 fallback)
   function tests() {
     const b = browser();
     const isolated = !!window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
@@ -275,8 +305,11 @@ window.ueCompat = (() => {
     const dualArchMeta = mem64Meta === 'dual';
     const archReq = requestedArch();
     const hasMemory64 = supportsMemory64();
+    const cpuArch = (window.ueProfile && window.ueProfile.cpuArch) || '';
+    const chromium = b.os !== 'iOS' && b.name !== 'Firefox' && b.name !== 'Safari' ? Number((b.ua.match(/Chrome\/(\d+)/) || [])[1]) || 0 : 0;
+    const loongAuto32 = dualArchMeta && archReq !== 'wasm64' && cpuArch === 'loongarch64' && chromium > 0 && chromium < 134;
     const lowered = mem64Meta === 'lowered'
-      || (dualArchMeta && (archReq === 'wasm32' || (archReq !== 'wasm64' && !hasMemory64)));
+      || (dualArchMeta && (archReq === 'wasm32' || loongAuto32 || (archReq !== 'wasm64' && !hasMemory64)));
     const canFallbackLowered = mem64Meta === 'lowered' || (dualArchMeta && archReq !== 'wasm64');
     // Safari on a Mac and every iOS browser (a WebKit browser on Linux that calls itself Safari is not an Apple system)
     const apple = (b.name === 'Safari' && b.os === 'macOS') || b.os === 'iOS';
@@ -302,14 +335,18 @@ window.ueCompat = (() => {
             ? 'Try it in Chrome.'
             : (b.name === 'Chrome' ? 'Update Chrome to the current version.' : 'Try it in Chrome.');
     const line = (text) => (browserHint ? text + ' ' + browserHint : text);
-    // The oldest Chromium engine the WebGPU RHI runs on: it uses the unorm8x4-bgra vertex format (Chromium 133) and
-    // read-write storage textures (124). An older one (Samsung Internet 26 is Chromium 121) downloads the game and then hangs,
-    // so it stops here, before any download. By the Chrome/NNN token every Chromium browser sends (Samsung Internet, Edge,
-    // Opera and Android WebView too); the vertex format has no check that runs without a device. Not on iOS, where every
-    // browser is WebKit, and not Firefox or Safari
-    const chromium = b.os !== 'iOS' && b.name !== 'Firefox' && b.name !== 'Safari' ? Number((b.ua.match(/Chrome\/(\d+)/) || [])[1]) || 0 : 0;
-    const chromiumOld = chromium > 0 && chromium < MIN_CHROMIUM;
-    const updateChromium = b.name === 'Chrome' ? 'Update Chrome to the current version.' : 'Update ' + (b.name === 'Chromium' ? 'this browser' : b.name) + ', or try it in Chrome.';
+    // The oldest Chromium engine the WebGPU RHI runs on: standard non-domestic browsers require 133 (unorm8x4-bgra),
+    // while domestic browsers / HarmonyOS ArkWeb / Xinchuang distros (or ?legacy-chromium=1) unlock Chromium 124-132 via
+    // automatic -WebGPUNoBgraVertexFormat fallback (read-write storage textures arrived in 124).
+    const allowDomesticLegacy = !!(b.domesticBrowser || b.osDistro || query.get('legacy-chromium') === '1');
+    const minChromium = allowDomesticLegacy ? MIN_CHROMIUM_DOMESTIC : MIN_CHROMIUM;
+    const chromiumOld = chromium > 0 && chromium < minChromium;
+    const updateChromium = b.os === 'HarmonyOS'
+      ? '请升级至 HarmonyOS 6.0+（ArkWeb M132+）并开启 WebGPU 硬件加速。'
+      : b.name === 'Chrome' ? 'Update Chrome to the current version.'
+      : b.domesticBrowser
+        ? `当前国产浏览器内核为 Chromium ${chromium}（最低需要 ${minChromium}）；请升级浏览器或使用统信/麒麟/奇安信新版 Chromium 内核。`
+        : 'Update ' + (b.name === 'Chromium' ? 'this browser' : b.name) + ', or try it in Chrome.';
     return [
       { id: 'served', pass: !fromDisk(), message: fromDisk() ? diskMessage() : '' },
       { id: 'secure_context', pass: !!window.isSecureContext,
@@ -335,7 +372,7 @@ window.ueCompat = (() => {
       { id: 'mobile', pass: !(policy.mobile === 'block' && b.mobile),
         message: 'This game needs a desktop or laptop computer: phones and tablets are not supported.' },
       { id: 'chromium_version', pass: !chromiumOld,
-        message: 'This browser is too old for the game (its engine is Chromium ' + chromium + '; the game needs ' + MIN_CHROMIUM + ' or later). ' + updateChromium },
+        message: 'This browser is too old for the game (its engine is Chromium ' + chromium + '; the game needs ' + minChromium + ' or later). ' + updateChromium },
     ];
   }
 
@@ -358,40 +395,40 @@ window.ueCompat = (() => {
   }
 
   // WasmForge: Classify Chinese domestic GPUs so the page avoids SFU/IPC bench mis-downgrades and surfaces
-  // actionable driver/OS guidance across Windows, UOS, and Kylin.
+  // actionable driver/OS guidance across Windows, UOS, Kylin, openKylin, Deepin, openEuler, and HarmonyOS.
   function detectDomesticGpu(info) {
     const text = [info && info.vendor, info && info.architecture, info && info.device, info && info.description]
       .filter(Boolean).join(' ').toLowerCase();
-    if (!text) return { detected: false, family: '', profile: 'none' };
+    if (!text) return { detected: false, family: '', vendorKey: '', profile: 'none', tbdr: false };
     if (/moore threads|mthreads|\bmtt\s*[sx]|\bmusa\b/.test(text)) {
       const lowPower = /\bmtt\s*(s10|m\d*)\b/.test(text);
-      return { detected: true, family: 'Moore Threads (MTT)', profile: lowPower ? 'conservative' : 'performance' };
+      return { detected: true, family: 'Moore Threads (MTT)', vendorKey: 'moore-threads', profile: lowPower ? 'conservative' : 'performance', tbdr: false };
     }
     if (/innosilicon|fenghua|fantasy/.test(text)) {
-      return { detected: true, family: 'Innosilicon (Fenghua)', profile: 'performance' };
+      return { detected: true, family: 'Innosilicon (Fenghua)', vendorKey: 'innosilicon', profile: 'performance', tbdr: true };
     }
-    if (/biren|metax|lisuan|iluvatar|vastai/.test(text)) {
-      return { detected: true, family: 'Domestic Discrete GPU', profile: 'performance' };
+    if (/biren|metax|lisuan|\bg100\b|iluvatar|vastai/.test(text)) {
+      return { detected: true, family: 'Domestic Discrete GPU', vendorKey: 'domestic-discrete', profile: 'performance', tbdr: false };
     }
-    if (/jingjia|\bjm\s*(7|9|11)/.test(text)) {
-      return { detected: true, family: 'Jingjia Micro (JM)', profile: 'conservative' };
+    if (/jingjia|\bjm\s*(7200|9100|9231|9271|1100|7|9|11)/.test(text)) {
+      return { detected: true, family: 'Jingjia Micro (JM)', vendorKey: 'jingjia', profile: 'conservative', tbdr: false };
     }
-    if (/glenfly|arise/.test(text)) {
-      return { detected: true, family: 'Glenfly (Arise)', profile: 'conservative' };
+    if (/glenfly|arise-gt|\barise\b|\bglint\b/.test(text)) {
+      return { detected: true, family: 'Glenfly (Arise)', vendorKey: 'glenfly', profile: 'conservative', tbdr: false };
     }
-    if (/zhaoxin|c-1080|c-960|\bkx-|\bkh-/.test(text)) {
-      return { detected: true, family: 'Zhaoxin', profile: 'conservative' };
+    if (/zhaoxin|c-1190|c-1080|c-960|\bkx-|\bkh-/.test(text)) {
+      return { detected: true, family: 'Zhaoxin', vendorKey: 'zhaoxin', profile: 'conservative', tbdr: false };
     }
     if (/maleoon|huawei/.test(text)) {
-      return { detected: true, family: 'Huawei (Maleoon)', profile: 'conservative' };
+      return { detected: true, family: 'Huawei (Maleoon)', vendorKey: 'maleoon', profile: 'conservative', tbdr: true };
     }
-    if (/loongson|7a2000|9a1000|\blg100|\blg200/.test(text)) {
-      return { detected: true, family: 'Loongson', profile: 'conservative' };
+    if (/loongson|7a2000|9a1000|2k2000|\blg100|\blg200/.test(text)) {
+      return { detected: true, family: 'Loongson', vendorKey: 'loongson', profile: 'conservative', tbdr: false };
     }
     if (/phytium/.test(text)) {
-      return { detected: true, family: 'Phytium', profile: 'conservative' };
+      return { detected: true, family: 'Phytium', vendorKey: 'phytium', profile: 'conservative', tbdr: false };
     }
-    return { detected: false, family: '', profile: 'none' };
+    return { detected: false, family: '', vendorKey: '', profile: 'none', tbdr: false };
   }
 
   // An integrated GPU, from the adapter's vendor and architecture: true, false, or null when the browser says nothing (Firefox)
@@ -523,8 +560,22 @@ window.ueCompat = (() => {
     probed = (async () => {
       if (!navigator.gpu) { resolveSet(null); return { message: 'This browser has no WebGPU.', adapter: null }; }
       let adapter = null;
+      let usedCompatMode = false;
+      const forceCompatMode = query.get('compat-mode') === '1';
       try {
-        adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+        if (forceCompatMode) {
+          adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance', featureLevel: 'compatibility' });
+          usedCompatMode = !!adapter;
+        } else {
+          adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+          if (!adapter) {
+            adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance', featureLevel: 'compatibility' });
+            if (adapter) {
+              usedCompatMode = true;
+              console.log('WEB_COMPAT Core adapter unavailable; fell back to WebGPU Compatibility Mode (OpenGL ES 3.1 / D3D11 / legacy Vulkan)');
+            }
+          }
+        }
       } catch (e) {
         resolveSet(null);
         return { message: 'The browser refused a WebGPU adapter: ' + e, adapter: null };
@@ -589,8 +640,9 @@ window.ueCompat = (() => {
         shader_compiler: shaderCompiler(adapter),
         integrated: integrated(info),
         domestic: detectDomesticGpu(info),
+        compatibility_mode: usedCompatMode,
       };
-      const handheld = browser().os === 'Android' || browser().os === 'iOS';
+      const handheld = browser().os === 'Android' || browser().os === 'iOS' || browser().os === 'HarmonyOS';
       if (handheld) summary.gpu_family = gpuFamily(info);
       adapterNow = summary;
       let message = null;
@@ -599,17 +651,20 @@ window.ueCompat = (() => {
       if (textureSets.length) {
         const candidates = forcedSet ? textureSets.filter((s) => s.name === forcedSet) : textureSets;
         const fits = (s) => s.features.every((f) => adapter.features.has(f));
-        // a phone or tablet: the first ASTC set that fits, ahead of the listed order (the restrictions, "@mobile" and
-        // "@nodesktop", only limit the renderers, and a phone or tablet starts on the forward one; ?tier= keeps the set's limit)
-        const astcFirst = handheld && !forcedSet ? candidates.find((s) => s.features.includes('texture-compression-astc') && fits(s)) || null : null;
+        // Handhelds and TBDR domestic GPUs (Innosilicon Fenghua, Huawei Maleoon) prefer ASTC when staged;
+        // if no BC/ASTC set fits, fall back to an ETC2 set when staged.
+        const preferAstc = handheld || !!(summary.domestic && summary.domestic.tbdr);
+        const astcFirst = preferAstc && !forcedSet ? candidates.find((s) => s.features.includes('texture-compression-astc') && fits(s)) || null : null;
         const listed = candidates.find(fits) || null;
-        chosenSet = astcFirst || listed;
+        const etc2Fallback = !forcedSet && !astcFirst && !listed
+          ? candidates.find((s) => s.features.includes('texture-compression-etc2') && fits(s)) || null : null;
+        chosenSet = astcFirst || listed || etc2Fallback;
         // none fits: the first candidate's missing features say why (the BC set's message where the stage prefers BC)
         required = chosenSet ? chosenSet.features : candidates.length ? candidates[0].features : [];
         if (forcedSet && !candidates.length) message = `This page has no texture set "${forcedSet}" (?textures=): it has ${textureSets.map((s) => s.name).join(', ')}.`;
         summary.texture_set = chosenSet ? chosenSet.name : null;
         console.log('WEB_COMPAT texture set ' + (chosenSet ? chosenSet.name : 'none') + (forcedSet ? ' (?textures=' + forcedSet + ')' : '')
-          + (astcFirst && astcFirst !== listed ? ' (ASTC first on a phone or tablet)' : '')
+          + (astcFirst && astcFirst !== listed ? ' (ASTC first on handheld/TBDR)' : etc2Fallback && etc2Fallback !== listed ? ' (ETC2 fallback)' : '')
           + ' of ' + textureSets.map((s) => s.name + '=' + s.features.join(',') + (s.mobileOnly ? '@mobile' : s.noDesktop ? '@nodesktop' : '')).join(' '));
       }
       resolveSet(chosenSet);
@@ -638,7 +693,11 @@ window.ueCompat = (() => {
       // content="maxSampledTexturesPerShaderStage=20,...">, empty by default), limits its shaders need on the renderer it starts
       // with. A GPU short of one gets a plain message here instead of pipelines that are skipped or fail to build later
       if (!message && policy.minLimits.length) {
-        const short = policy.minLimits.filter(([k, v]) => typeof limits[k] === 'number' && limits[k] < v);
+        // Under Compatibility Mode, relax maxStorageBuffersPerShaderStage floor from 9 -> 4 (warning instead of hard stop for 4..8).
+        const effectiveLimits = usedCompatMode
+          ? policy.minLimits.map(([k, v]) => (k === 'maxStorageBuffersPerShaderStage' ? [k, Math.min(v, 4)] : [k, v]))
+          : policy.minLimits;
+        const short = effectiveLimits.filter(([k, v]) => typeof limits[k] === 'number' && limits[k] < v);
         if (short.length) {
           summary.short_limits = short.map(([k]) => k);
           message = 'This GPU\'s WebGPU limits are below what the game\'s shaders need (' + short.map(([k, v]) => `${k} ${limits[k]}, needs ${v}`).join('; ')
@@ -674,8 +733,21 @@ window.ueCompat = (() => {
       list.push('The game is running on the integrated GPU. If this computer also has a discrete GPU (NVIDIA, AMD, Intel Arc, Moore Threads / 摩尔线程, Jingjia / 景嘉微, Glenfly / 格兰菲, or Innosilicon / 芯动风华), open '
         + 'Windows Settings > System > Display > Graphics, add ' + browser().name + ', set it to High performance, and restart the browser.');
     }
+    if (adapter && adapter.compatibility_mode) {
+      list.push('WebGPU Compatibility Mode active (OpenGL ES 3.1 / D3D11 / legacy Vulkan fallback). Running on forward tier; pass ?compat-mode=1 to reproduce.');
+      const ssbo = adapter.limits && adapter.limits.maxStorageBuffersPerShaderStage;
+      if (typeof ssbo === 'number' && ssbo >= 4 && ssbo < 9) {
+        list.push(`Compatibility Mode adapter reports maxStorageBuffersPerShaderStage=${ssbo} (< 9); some dynamic lighting compute passes may be simplified.`);
+      }
+    }
+    if (b.domesticBrowser && b.version >= 124 && b.version < 133) {
+      list.push(`检测到国产浏览器/鸿蒙内核（${b.domesticBrowser} / Chromium ${b.version}），已自动启用 -WebGPUNoBgraVertexFormat（unorm8x4）兼容回退。`);
+    }
+    if (b.os === 'HarmonyOS') {
+      list.push('HarmonyOS ArkWeb 提示：建议使用 HarmonyOS 6.0+（ArkWeb M132+）、开启 WebGPU 加速，并优先发布 ASTC 纹理包与 -WasmDualArch（wasm32）产物。');
+    }
     if (adapter && adapter.domestic && adapter.domestic.detected) {
-      list.push(`WasmForge Domestic GPU profile active: ${adapter.domestic.family} (${adapter.domestic.profile}). Use ?domestic=perf|safe|off to override, or ?compat=1 to export a driver diagnostic report.`);
+      list.push(`WasmForge Domestic GPU profile active: ${adapter.domestic.family} (${adapter.domestic.profile}${adapter.domestic.tbdr ? ', TBDR' : ''}). Use ?domestic=perf|safe|off to override, or ?compat=1 to export a driver diagnostic report.`);
     }
     if (adapter && adapter.fallback) {
       list.push(onLinux()
@@ -730,15 +802,20 @@ window.ueCompat = (() => {
     if (benched) return benched;
     benched = (async () => {
       try {
-        const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+        const adapter = (query.get('compat-mode') === '1')
+          ? await navigator.gpu.requestAdapter({ powerPreference: 'high-performance', featureLevel: 'compatibility' })
+          : (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+            || await navigator.gpu.requestAdapter({ powerPreference: 'high-performance', featureLevel: 'compatibility' }));
         if (!adapter) return null;
         const timed = adapter.features.has('timestamp-query');
         const device = await adapter.requestDevice({ requiredFeatures: timed ? ['timestamp-query'] : [] });
         const width = 1920, height = 1080, draws = 6, rounds = 5;
         const target = device.createTexture({ size: [width, height], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        const compileStart = performance.now();
         const module = device.createShaderModule({ code: benchShader });
         const pipeline = await device.createRenderPipelineAsync({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
           fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] }, primitive: { topology: 'triangle-list' } });
+        const wgslCompileMs = Math.round((performance.now() - compileStart) * 100) / 100;
         // timestamps: 0 the pass's begin, 1 its end, 2 the anchor's end
         const querySet = timed ? device.createQuerySet({ type: 'timestamp', count: 3 }) : null;
         const resolve = timed ? device.createBuffer({ size: 24, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
@@ -820,6 +897,7 @@ window.ueCompat = (() => {
         samples.sort((x, y) => x - y);
         const median = samples[Math.floor(samples.length / 2)];
         return { ms: +ms.toFixed(3), median_ms: +median.toFixed(3), total_ms: Math.round(performance.now() - warmStart), mpix_per_ms: +(width * height / 1e6 / ms).toFixed(2),
+          wgsl_compile_ms: wgslCompileMs,
           ...(ipcBaselineMs !== null ? { ipc_ms: +ipcBaselineMs.toFixed(3) } : {}),
           timer, samples: samples.map(x => +x.toFixed(3)) };
       } catch (e) {
@@ -1016,6 +1094,7 @@ window.ueCompat = (() => {
   // runs only where the stage has it (once wasm-tiers.json is read) and the adapter meets its requirements (tierShortfall);
   // a desktop tier that does not run leaves the choice to the deferred switches, a deferred tier that does not run gives forward
   function runningTier(args) {
+    if (adapterNow && adapterNow.compatibility_mode) return 'forward';
     const given = tierSwitches(args);
     const has = stageHas(stageNow);
     const known = !!stageNow && !stageNow.unread;
@@ -1105,6 +1184,7 @@ window.ueCompat = (() => {
     if (!sm5 && !deferred) return forward('this build has the forward renderer only');
     const fell = gpuFallback();
     if (fell) return forward(fallbackWhy(fell));
+    if (adapter && adapter.compatibility_mode) return forward('WebGPU Compatibility Mode (forward tier only)');
     if (choice) {
       const got = resolveChoice(choice, { adapter, stage, desktopMissing: missing, label: 'chosen in the menu' });
       return got.tier === 'desktop' ? desktop(got.why) : got.tier === 'deferred' ? { tier: 'deferred', preset: mobileStep ? mobileStep.preset : null, why: got.why } : forward(got.why);
@@ -1226,6 +1306,11 @@ window.ueCompat = (() => {
     if (domesticMode === 'perf' || domesticMode === 'performance') out.push('-WebGPUDomesticPerfMode');
     else if (domesticMode === 'safe' || domesticMode === 'conservative') out.push('-WebGPUDomesticSafeMode');
     else if (domesticMode === 'off' || domesticMode === '0') out.push('-NoWebGPUDomesticSafeMode');
+
+    const bInfo = browser();
+    const chromiumVer = bInfo.os !== 'iOS' && bInfo.name !== 'Firefox' && bInfo.name !== 'Safari' ? Number((bInfo.ua.match(/Chrome\/(\d+)/) || [])[1]) || 0 : 0;
+    if (chromiumVer >= 124 && chromiumVer < 133) out.push('-WebGPUNoBgraVertexFormat');
+    if (query.get('compat-mode') === '1' || (adapterNow && adapterNow.compatibility_mode)) out.push('-WebGPUCompatibilityMode');
 
     const zeroBlackParam = query.get('zeroblack');
     const zeroBlackEnabled = zeroBlackParam !== null
@@ -1388,12 +1473,26 @@ window.ueCompat = (() => {
     // second device's 0.5-3 s of load there would move their start-up timings
     const wanted = query.get('compat') === '1' || !!query.get('bench') || query.get('gpucheck') === '1';
     const bench = pass && wanted ? await gpuBench() : null;
+    const a = gpu.adapter;
+    const recommendedCommand = (() => {
+      const url = location.href.replace(/[?&]compat=1\b/, '');
+      if (b.os === 'HarmonyOS') return 'ArkWeb M132+ / ASTC + -WasmDualArch (?arch=wasm32)';
+      if (a && a.compatibility_mode) return b.os === 'Windows' ? `launch_chromium_windows_domestic.bat "${url}" --compat-mode` : `bash launch_chromium_uos_kylin.sh "${url}" --compat-mode`;
+      if (a && a.fallback && b.os === 'Linux') return `bash launch_chromium_uos_kylin.sh "${url}" --auto-icd --prime --ignore-blocklist`;
+      if (a && a.shader_compiler === 'fxc (likely)') return `launch_chromium_windows_domestic.bat "${url}" --vulkan`;
+      if (b.os === 'Linux') return `bash launch_chromium_uos_kylin.sh "${url}" --auto-icd`;
+      return `launch_chromium_windows_domestic.bat "${url}"`;
+    })();
     return {
-      version: 1, pass,
+      version: 2, pass,
       reason: t.find(x => !x.pass)?.message || gpu.message || null,
       browser: b,
+      cpu_arch: (window.ueProfile && window.ueProfile.cpuArch) || 'unknown',
+      relaxed_simd: validates(relaxedSimd),
       cpus: navigator.hardwareConcurrency || null,
+      hardware_concurrency: navigator.hardwareConcurrency || null,
       device_memory_gb: navigator.deviceMemory || null,
+      recommended_launch: recommendedCommand,
       screen: { width: screen.width, height: screen.height, dpr: window.devicePixelRatio || 1 },
       tests: Object.fromEntries(t.map(x => [x.id, x.pass])),
       adapter: gpu.adapter,
@@ -1546,10 +1645,11 @@ if (query.get('compat') === '1') {
     const a = r.adapter;
     document.body.innerHTML = `<div class="card" style="margin:24px auto"><h1>Can this browser run ${h(document.title && !document.title.includes('%') ? document.title : 'this game')}?</h1>
       <p class="sub">${r.pass ? 'Yes.' : 'No: ' + h(r.reason)}</p>
-      <p>${h(r.browser.name)} ${h(r.browser.version)} on ${h(r.browser.os)}; ${h(r.cpus)} logical CPUs${r.device_memory_gb ? ', ' + h(r.device_memory_gb) + ' GB' : ''}</p>
-      <p>GPU: ${a ? h([a.vendor, a.architecture, a.device || a.description].filter(Boolean).join(' ') + (a.fallback ? ' (software)' : '') + (a.shader_compiler !== 'n/a' ? '; shader compiler ' + a.shader_compiler : '')) : 'none'}</p>
-      ${a && a.domestic && a.domestic.detected ? `<p>Domestic GPU Profile: <strong>${h(a.domestic.family)}</strong> (${h(a.domestic.profile)})</p>` : ''}
-      ${r.gpu_bench && r.gpu_bench.ms ? `<p>GPU check: ${h(r.gpu_bench.ms)} ms per draw (${h(r.gpu_bench.mpix_per_ms)} Mpix/ms, ${h(r.gpu_bench.timer)}${r.gpu_bench.ipc_ms !== undefined ? ', IPC ' + h(r.gpu_bench.ipc_ms) + ' ms' : ''}); starting resolution ${h(r.screen_percentage ?? 'the default')} %</p>` : ''}
+      <p>${h(r.browser.name)} ${h(r.browser.version)} on ${h(r.browser.os)}${r.browser.osDistro ? ' (' + h(r.browser.osDistro) + ')' : ''}; CPU ${h(r.cpu_arch)}, ${h(r.cpus)} logical CPUs${r.device_memory_gb ? ', ' + h(r.device_memory_gb) + ' GB' : ''}${r.relaxed_simd ? ', relaxed-simd' : ''}</p>
+      <p>GPU: ${a ? h([a.vendor, a.architecture, a.device || a.description].filter(Boolean).join(' ') + (a.fallback ? ' (software)' : '') + (a.compatibility_mode ? ' [Compatibility Mode]' : '') + (a.shader_compiler !== 'n/a' ? '; shader compiler ' + a.shader_compiler : '')) : 'none'}</p>
+      ${a && a.domestic && a.domestic.detected ? `<p>Domestic GPU Profile: <strong>${h(a.domestic.family)}</strong> (${h(a.domestic.profile)}${a.domestic.tbdr ? ', TBDR' : ''})</p>` : ''}
+      ${r.gpu_bench && r.gpu_bench.ms ? `<p>GPU check: ${h(r.gpu_bench.ms)} ms per draw (${h(r.gpu_bench.mpix_per_ms)} Mpix/ms, ${h(r.gpu_bench.timer)}${r.gpu_bench.wgsl_compile_ms !== undefined ? ', WGSL compile ' + h(r.gpu_bench.wgsl_compile_ms) + ' ms' : ''}${r.gpu_bench.ipc_ms !== undefined ? ', IPC ' + h(r.gpu_bench.ipc_ms) + ' ms' : ''}); starting resolution ${h(r.screen_percentage ?? 'the default')} %</p>` : ''}
+      <p style="font-size:12px">Recommended launch: <code id="compat-launch">${h(r.recommended_launch)}</code> <button id="compat-copy-launch" style="margin-left:6px">Copy</button></p>
       ${r.warnings.map(w => `<p style="color:var(--accent)">${h(w)}</p>`).join('')}
       <table>${rows}</table>
       <details><summary>Report (JSON)</summary><pre id="compat-json" style="white-space:pre-wrap;font-size:12px"></pre></details>
@@ -1558,6 +1658,8 @@ if (query.get('compat') === '1') {
     const json = JSON.stringify(r, null, 1);
     document.getElementById('compat-json').textContent = json;
     document.getElementById('compat-copy').onclick = () => navigator.clipboard.writeText(json);
+    const copyLaunch = document.getElementById('compat-copy-launch');
+    if (copyLaunch) copyLaunch.onclick = () => navigator.clipboard.writeText(r.recommended_launch || '');
     document.getElementById('compat-download').onclick = () => {
       const blob = new Blob([json], { type: 'application/json' });
       const dl = document.createElement('a');

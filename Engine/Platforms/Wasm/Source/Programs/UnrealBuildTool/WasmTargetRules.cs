@@ -73,6 +73,12 @@ namespace UnrealBuildTool
 		[RequiresUniqueBuildEnvironment]
 		public bool bSimd128 = true;
 
+		/// <summary>Opt-in WebAssembly Relaxed SIMD (-mrelaxed-simd, requires bSimd128). Default false for compatibility with older Chromium/LoongArch64/Safari engines.</summary>
+		[CommandLine("-WasmRelaxedSimd")]
+		[CommandLine("-NoWasmRelaxedSimd", Value = "false")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bRelaxedSimd = false;
+
 		/// <summary>Emulate SSE through Emscripten's headers (-msse4.1, needs bSimd128): UE's SSE vector math
 		/// (WASM_SSE_EMULATION, PLATFORM_ENABLE_VECTORINTRINSICS); its scalar fallback lacks functions Chaos and VectorVM use</summary>
 		[RequiresUniqueBuildEnvironment]
@@ -318,6 +324,7 @@ namespace UnrealBuildTool
 		public string PthreadPoolSize => Inner.PthreadPoolSize;
 		public string Malloc => Inner.Malloc;
 		public bool bSimd128 => Inner.bSimd128;
+		public bool bRelaxedSimd => Inner.bRelaxedSimd;
 		public bool bSseEmulation => Inner.bSseEmulation;
 		public bool bNodeSmoke => Inner.bNodeSmoke;
 		public bool bSeparateDwarf => Inner.bSeparateDwarf;

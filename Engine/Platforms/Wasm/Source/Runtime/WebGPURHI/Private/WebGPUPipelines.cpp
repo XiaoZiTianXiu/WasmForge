@@ -1184,6 +1184,12 @@ namespace
 		TEXT(" compute ones first, and start as earlier ones finish. Draw-time pipelines are neither counted nor held. 0: no cap"),
 		ECVF_Default);
 
+	/** WasmForge Wave 3: Caps prewarm dispatches launched per PumpPrewarms tick on domestic GPUs to avoid 2s TDR / GPU-process resets. */
+	TAutoConsoleVariable<int32> CVarDomesticPrewarmBatchLimit(
+		TEXT("r.WebGPU.DomesticPrewarmBatchLimit"), -1,
+		TEXT("Max prewarm pipelines launched per pump tick on domestic GPUs (-1: auto = 8 in domestic mode, 0: unlimited, >0: explicit limit)."),
+		ECVF_Default);
+
 	/** The waiting prewarms in list order, [0] compute and [1] render (executor only) */
 	TArray<TUniqueFunction<void()>> GPrewarmBacklog[2];
 	int32 GPrewarmBacklogNext[2] = { 0, 0 };
@@ -1207,15 +1213,20 @@ namespace
 			return;
 		}
 		GPrewarmPumping = true;
-		const int32 Cap = CVarPrewarmMaxInFlight.GetValueOnAnyThread();
+		const int32 RawCap = CVarPrewarmMaxInFlight.GetValueOnAnyThread();
+		const int32 DomesticBatchSetting = CVarDomesticPrewarmBatchLimit.GetValueOnAnyThread();
+		const int32 BatchLimit = (DomesticBatchSetting >= 0) ? DomesticBatchSetting : (GWebGPU.bDomesticSafeMode ? 8 : 0);
+		const int32 Cap = (BatchLimit > 0 && (RawCap <= 0 || BatchLimit < RawCap)) ? BatchLimit : RawCap;
+		int32 StartedThisTick = 0;
 		bool bAllStarted = true;
 		for (int32 Kind = 0; Kind < 2 && bAllStarted; ++Kind)
 		{
 			TArray<TUniqueFunction<void()>>& Backlog = GPrewarmBacklog[Kind];
 			int32& Next = GPrewarmBacklogNext[Kind];
-			while (Next < Backlog.Num() && (Cap <= 0 || GPrewarmInFlight.load() < Cap))
+			while (Next < Backlog.Num() && (Cap <= 0 || GPrewarmInFlight.load() < Cap) && (BatchLimit <= 0 || StartedThisTick < BatchLimit))
 			{
 				TUniqueFunction<void()> Work = MoveTemp(Backlog[Next++]);
+				++StartedThisTick;
 				Work();
 			}
 			if (Next < Backlog.Num())

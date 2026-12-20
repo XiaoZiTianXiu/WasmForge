@@ -1156,6 +1156,13 @@ async function deleteDataCache() {
     // wasm-bench.js already name, whatever their order (the engine reads the first -WebWorkerThreads=, in any case)
     const namesCount = (list) => Array.isArray(list) && list.some((a) => /^-WebWorkerThreads=/i.test(a));
     if (namesCount(window.Module.arguments) || namesCount(window.ueBench && window.ueBench.args)) picked = picked.filter((a) => !/^-WebWorkerThreads=/i.test(a));
+    // WasmForge Wave 2: cap task-graph workers on LoongArch64 / RISC-V / many-core domestic servers (Kunpeng / Phytium / Hygon)
+    // unless explicitly overridden by ?threads=all or -WebWorkerThreads=.
+    if (profile && profile.recommendedWorkerThreads > 0 && query.get('threads') !== 'all'
+      && !namesCount(window.Module.arguments) && !namesCount(window.ueBench && window.ueBench.args) && !namesCount(picked)) {
+      picked.push('-WebWorkerThreads=' + profile.recommendedWorkerThreads);
+      console.log('PAGE PROFILE cpu=' + profile.cpuArch + ' worker cap: -WebWorkerThreads=' + profile.recommendedWorkerThreads);
+    }
     // the pick's cap, where it stays, sizes a desktop's pthread pool for its workers (wasm-compat.js capPool, UE-414332): the
     // build's rule counts the cores, before the engine starts
     const cap = picked.find((a) => /^-WebWorkerThreads=\d+$/.test(a));
@@ -1183,10 +1190,9 @@ async function deleteDataCache() {
     if (profile && Array.isArray(profile.memoryPages) && profile.memoryPages.length && typeof profile.applyMemory === 'function') {
       if (!takesMemory) console.log('PAGE PROFILE memory not applied: ' + (scriptText === null ? 'the page did not read the game script (?blob=0)' : 'this build does not take a page memory'));
       else profile.applyMemory(window.Module, { lowered: selectedArch ? selectedArch.arch === 'wasm32' : pageMeta('ue-memory64') === 'lowered' });
-    } else if (profile && profile.name === 'ios' && takesMemory && typeof profile.applyLinkMemory === 'function') {
-      // An iPhone or iPad without a fixed memory: the link's own memory, made here before the glue starts its pthread pool, and
-      // retried with a lower maximum when the browser refuses it (wasm-profile.js applyLinkMemory, UE-413253). A glue whose
-      // memory the page cannot read makes its own, as before
+    } else if (profile && (typeof profile.shouldUseMemoryLadder === 'function' ? profile.shouldUseMemoryLadder() : profile.name === 'ios') && takesMemory && typeof profile.applyLinkMemory === 'function') {
+      // iOS, LoongArch64, RISC-V, ARM64 Linux, HarmonyOS, and <=8 GB devices without a fixed memory:
+      // allocate the link's own memory before the glue starts its pthread pool, retrying down the ladder on refusal.
       const link = profile.linkMemory(scriptText);
       if (!link) console.log("PAGE PROFILE the link's memory could not be read from the game script: the game makes its own");
       else {

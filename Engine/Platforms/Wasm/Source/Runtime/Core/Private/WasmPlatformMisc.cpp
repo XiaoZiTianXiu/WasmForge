@@ -162,8 +162,16 @@ int32 FWasmPlatformMisc::NumberOfWorkerThreadsToSpawn()
 	{
 		return FMath::Clamp(Override, 1, 12);
 	}
-	// The pthread pool is min(hardwareConcurrency, 16) + 4; leave room for the named threads (render, audio, IO, physics)
-	return FMath::Clamp(NumberOfCoresIncludingHyperthreads() - 4, 2, 12);
+	// The pthread pool is min(hardwareConcurrency, 16) + 4; leave room for the named threads (render, audio, IO, physics).
+	// WasmForge Wave 2: cap default workers to 6 on many-core domestic servers (Kunpeng 920 / Phytium S5000C / Hygon C86 >= 32 logical cores)
+	// to avoid spawning excessive idle pthread Workers and wasting linear heap / 16 KiB page stacks.
+	const int32 LogicalCores = NumberOfCoresIncludingHyperthreads();
+	if (LogicalCores >= 32)
+	{
+		UE_LOGF(LogInit, Display, "Wasm: many-core CPU detected (%d logical cores); capping default worker threads to 6 (override with -WebWorkerThreads=N)", LogicalCores);
+		return 6;
+	}
+	return FMath::Clamp(LogicalCores - 4, 2, 12);
 }
 
 int32 FWasmPlatformMisc::NumberOfIOWorkerThreadsToSpawn()

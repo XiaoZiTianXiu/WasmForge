@@ -183,6 +183,14 @@ void WebGPUSetupPixelFormats()
 		Set(PF_ASTC_10x10, WGPUTextureFormat_ASTC10x10Unorm, WGPUTextureFormat_ASTC10x10UnormSrgb, S::Float, false, false, false, true);
 		Set(PF_ASTC_12x12, WGPUTextureFormat_ASTC12x12Unorm, WGPUTextureFormat_ASTC12x12UnormSrgb, S::Float, false, false, false, true);
 	}
+	// WasmForge Wave 3: ETC2 compressed texture fallback for legacy/domestic OpenGL ES / Compatibility Mode GPUs lacking BC and ASTC.
+	if (GWebGPU.bETC2)
+	{
+		Set(PF_ETC2_RGB, WGPUTextureFormat_ETC2RGB8Unorm, WGPUTextureFormat_ETC2RGB8UnormSrgb, S::Float, false, false, false, true);
+		Set(PF_ETC2_RGBA, WGPUTextureFormat_ETC2RGBA8Unorm, WGPUTextureFormat_ETC2RGBA8UnormSrgb, S::Float, false, false, false, true);
+		Set(PF_ETC2_R11_EAC, WGPUTextureFormat_EACR11Unorm, WGPUTextureFormat_Undefined, S::Float, false, false, false, true);
+		Set(PF_ETC2_RG11_EAC, WGPUTextureFormat_EACRG11Unorm, WGPUTextureFormat_Undefined, S::Float, false, false, false, true);
+	}
 
 	for (int32 Index = 0; Index < PF_MAX; ++Index)
 	{
@@ -281,7 +289,7 @@ WGPUVertexFormat WebGPUVertexFormat(EVertexElementType Type)
 	case VET_PackedNormal: return WGPUVertexFormat_Snorm8x4;
 	case VET_UByte4: return WGPUVertexFormat_Uint8x4;
 	case VET_UByte4N: return WGPUVertexFormat_Unorm8x4;
-	case VET_Color: return WGPUVertexFormat_Unorm8x4BGRA;
+	case VET_Color: return GWebGPU.bSupportsBgraVertexFormat ? WGPUVertexFormat_Unorm8x4BGRA : WGPUVertexFormat_Unorm8x4;
 	case VET_Short2: return WGPUVertexFormat_Sint16x2;
 	case VET_Short4: return WGPUVertexFormat_Sint16x4;
 	case VET_Short2N: return WGPUVertexFormat_Snorm16x2;
