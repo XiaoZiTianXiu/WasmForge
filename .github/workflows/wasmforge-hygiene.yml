@@ -30,7 +30,18 @@ jobs:
       - name: Run template ES2020 syntax floor check
         run: |
           npm --prefix /tmp/wf-acorn install --no-save acorn@8
-          UE_ACORN=/tmp/wf-acorn/node_modules/acorn/dist/acorn.mjs node Engine/Platforms/Wasm/Build/TemplateTests/syntax_floor.mjs Engine/Platforms/Wasm/Build/Template
+          node --input-type=module - <<'EOF'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import * as acorn from '/tmp/wf-acorn/node_modules/acorn/dist/acorn.mjs';
+          const dir = 'Engine/Platforms/Wasm/Build/Template';
+          const files = fs.readdirSync(dir).filter((f) => f.endsWith('.js')).sort();
+          for (const f of files) {
+            const code = fs.readFileSync(path.join(dir, f), 'utf8');
+            acorn.parse(code, { ecmaVersion: 2020, sourceType: 'script', allowHashBang: false });
+          }
+          console.log(`ES2020 syntax floor OK (${files.length} template JS files)`);
+          EOF
       - name: Run domestic Xinchuang 12-scenario matrix test
         run: node Engine/Platforms/Wasm/Build/TemplateTests/domestic_xinchuang_matrix.mjs
       - name: Run WasmMovieCapture muxer self-test
