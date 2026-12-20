@@ -1,0 +1,81 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+#include "/Engine/Private/Common.ush"
+
+#if NIAGARA_CLEAR_INT_BUFFER_3D
+
+int3 GridTextureSize;
+int ResetValue;
+RWStructuredBuffer<int> OutBuffer;
+
+[numthreads(4, 4, 4)]
+void ClearIntBuffer3DCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (all(DispatchThreadId < uint3(GridTextureSize)))
+	{
+		const uint LinearIndex =
+			DispatchThreadId.x +
+			DispatchThreadId.y * uint(GridTextureSize.x) +
+			DispatchThreadId.z * uint(GridTextureSize.x) * uint(GridTextureSize.y);
+		OutBuffer[LinearIndex] = ResetValue;
+	}
+}
+
+#endif // NIAGARA_CLEAR_INT_BUFFER_3D
+
+#if NIAGARA_COPY_INT_BUFFER_TO_TEXTURE_3D
+
+int3 GridTextureSize;
+StructuredBuffer<int> InBuffer;
+RWTexture3D<int> OutTexture;
+
+[numthreads(4, 4, 4)]
+void CopyIntBufferToTexture3DCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (all(DispatchThreadId < uint3(GridTextureSize)))
+	{
+		const uint LinearIndex =
+			DispatchThreadId.x +
+			DispatchThreadId.y * uint(GridTextureSize.x) +
+			DispatchThreadId.z * uint(GridTextureSize.x) * uint(GridTextureSize.y);
+		OutTexture[DispatchThreadId] = InBuffer[LinearIndex];
+	}
+}
+
+#endif // NIAGARA_COPY_INT_BUFFER_TO_TEXTURE_3D
+
+#if NIAGARA_COPY_INT_BUFFER_TO_TEXTURE_2D
+
+int2 TextureSize;
+StructuredBuffer<int> InBuffer;
+RWTexture2D<int> OutTexture;
+
+[numthreads(8, 8, 1)]
+void CopyIntBufferToTexture2DCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (all(DispatchThreadId.xy < uint2(TextureSize)))
+	{
+		const uint LinearIndex = DispatchThreadId.y * uint(TextureSize.x) + DispatchThreadId.x;
+		OutTexture[DispatchThreadId.xy] = InBuffer[LinearIndex];
+	}
+}
+
+#endif // NIAGARA_COPY_INT_BUFFER_TO_TEXTURE_2D
+
+#if NIAGARA_COPY_TEXTURE_2D_TO_INT_BUFFER
+
+int2 TextureSize;
+Texture2D<int> InTexture;
+RWStructuredBuffer<int> OutBuffer;
+
+[numthreads(8, 8, 1)]
+void CopyTexture2DToIntBufferCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (all(DispatchThreadId.xy < uint2(TextureSize)))
+	{
+		const uint LinearIndex = DispatchThreadId.y * uint(TextureSize.x) + DispatchThreadId.x;
+		OutBuffer[LinearIndex] = InTexture.Load(int3(DispatchThreadId.xy, 0));
+	}
+}
+
+#endif // NIAGARA_COPY_TEXTURE_2D_TO_INT_BUFFER

@@ -59,7 +59,7 @@ public class CommonInput : ModuleRules
 		{
 			return "Mac";
 		}
-		else if (TargetPlatform == UnrealTargetPlatform.Linux)
+		else if (TargetPlatform == UnrealTargetPlatform.Linux || TargetPlatform == UnrealTargetPlatform.Wasm)
 		{
 			return "PC";
 		}

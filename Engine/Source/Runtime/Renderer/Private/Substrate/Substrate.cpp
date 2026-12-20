@@ -590,15 +590,20 @@ void InitialiseSubstrateFrameSceneData(FRDGBuilder& GraphBuilder, FScene& Scene,
 		{
 			const bool bIsSubstrateOpaqueMaterialRoughRefractionEnabled = IsOpaqueRoughRefractionEnabled(ShaderPlatform);
 			const FIntPoint OpaqueRoughRefractionSceneExtent		 = bIsSubstrateOpaqueMaterialRoughRefractionEnabled ? SceneTextureExtent : FIntPoint(4, 4);
+			const EPixelFormat OpaqueRoughRefractionFormat =
+				(UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::UAV) &&
+				 UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::RenderTarget))
+				? PF_FloatR11G11B10
+				: PF_FloatRGBA;
 			
 			Out.OpaqueRoughRefractionTexture = GraphBuilder.CreateTexture(
-				FRDGTextureDesc::Create2D(OpaqueRoughRefractionSceneExtent, PF_FloatR11G11B10, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), TEXT("Substrate.OpaqueRoughRefractionTexture"));
+				FRDGTextureDesc::Create2D(OpaqueRoughRefractionSceneExtent, OpaqueRoughRefractionFormat, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), TEXT("Substrate.OpaqueRoughRefractionTexture"));
 			Out.OpaqueRoughRefractionTextureUAV = GraphBuilder.CreateUAV(Out.OpaqueRoughRefractionTexture);
 			
 			Out.SeparatedSubSurfaceSceneColor			= GraphBuilder.CreateTexture(
-				FRDGTextureDesc::Create2D(OpaqueRoughRefractionSceneExtent, PF_FloatR11G11B10, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), TEXT("Substrate.SeparatedSubSurfaceSceneColor"));
+				FRDGTextureDesc::Create2D(OpaqueRoughRefractionSceneExtent, OpaqueRoughRefractionFormat, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), TEXT("Substrate.SeparatedSubSurfaceSceneColor"));
 			Out.SeparatedOpaqueRoughRefractionSceneColor= GraphBuilder.CreateTexture(
-				FRDGTextureDesc::Create2D(OpaqueRoughRefractionSceneExtent, PF_FloatR11G11B10, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), TEXT("Substrate.SeparatedOpaqueRoughRefractionSceneColor"));
+				FRDGTextureDesc::Create2D(OpaqueRoughRefractionSceneExtent, OpaqueRoughRefractionFormat, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), TEXT("Substrate.SeparatedOpaqueRoughRefractionSceneColor"));
 
 			if (bIsSubstrateOpaqueMaterialRoughRefractionEnabled)
 			{
@@ -614,8 +619,14 @@ void InitialiseSubstrateFrameSceneData(FRDGBuilder& GraphBuilder, FScene& Scene,
 		if (IsExperimentalToonUnifiedDiffuseEnabled())
 		{
 			// Prefer 32bits format but fallback more common format if necessary. However, those format must be HDR.
-			EPixelFormat ToonDataFormat0 = GPixelFormats[PF_FloatR11G11B10].Supported	? PF_FloatR11G11B10	: PF_FloatRGBA;
-			EPixelFormat ToonDataFormat1 = GPixelFormats[PF_G16R16F].Supported			? PF_G16R16F		: PF_FloatRGBA;
+			EPixelFormat ToonDataFormat0 =
+				(UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::UAV) &&
+				 UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::RenderTarget))
+				? PF_FloatR11G11B10 : PF_FloatRGBA;
+			EPixelFormat ToonDataFormat1 =
+				(UE::PixelFormat::HasCapabilities(PF_G16R16F, EPixelFormatCapabilities::UAV) &&
+				 UE::PixelFormat::HasCapabilities(PF_G16R16F, EPixelFormatCapabilities::RenderTarget))
+				? PF_G16R16F : PF_FloatRGBA;
 
 			Out.SubstrateSceneToonData0 = GraphBuilder.CreateTexture(
 				FRDGTextureDesc::Create2D(SceneTextureExtent, ToonDataFormat0, FClearValueBinding(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f)), TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), TEXT("Substrate.SubstrateSceneToonData0"));
@@ -657,13 +668,40 @@ void InitialiseSubstrateFrameSceneData(FRDGBuilder& GraphBuilder, FScene& Scene,
 
 		// See AppendSubstrateMRTs
 		check(SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT <= (SliceCount - SliceCountSSS - SliceCountAdvDebug)); // We want enough slice for MRTs but also do not want the SSSData to be a MRT.
-		Out.MaterialTextureArrayUAVWithoutRTs = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Out.MaterialTextureArray, 0, PF_Unknown, SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT, SliceCount - SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT));
+		const uint32 ExtraSliceCount = SliceCount > SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT ? (SliceCount - SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT) : 0u;
+		if (IsWebGPUShaderPlatform(ShaderPlatform) && ExtraSliceCount > 0u)
+		{
+			// WebGPU cannot bind subresources of the same WGPUTexture as both RENDER_ATTACHMENT (MRT slices 0..2)
+			// and STORAGE_BINDING (fragment UAV slices 3..N-1) within one GPURenderPassEncoder. Route fragment UAV writes
+			// to a separate Texture2DArray and synchronize with MaterialTextureArray via AddCopyMaterialExtraToArrayPass.
+			FRDGTextureDesc MaterialExtraDesc = FRDGTextureDesc::Create2DArray(
+				SceneTextureExtent,
+				PF_R32_UINT,
+				FClearValueBinding::Transparent,
+				TexCreate_ShaderResource | TexCreate_UAV,
+				ExtraSliceCount,
+				1,
+				1);
+			Out.MaterialTextureArrayExtra = GraphBuilder.CreateTexture(MaterialExtraDesc, TEXT("Substrate.MaterialExtra"));
+			Out.MaterialTextureArrayUAVWithoutRTs = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Out.MaterialTextureArrayExtra, 0, PF_Unknown, 0, ExtraSliceCount));
+		}
+		else
+		{
+			Out.MaterialTextureArrayUAVWithoutRTs = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Out.MaterialTextureArray, 0, PF_Unknown, SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT, ExtraSliceCount));
+		}
 
 		if (CVarSubstrateClearMaterialBuffer.GetValueOnRenderThread() > 0)
 		{
 			for (uint32 SliceIt=0; SliceIt<SliceCount; ++SliceIt)
 			{
 				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Out.MaterialTextureArray, 0, PF_R32_UINT, SliceIt, 1)), 0u);
+			}
+			if (Out.MaterialTextureArrayExtra != nullptr)
+			{
+				for (uint32 SliceIt = 0; SliceIt < ExtraSliceCount; ++SliceIt)
+				{
+					AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGTextureUAVDesc(Out.MaterialTextureArrayExtra, 0, PF_R32_UINT, SliceIt, 1)), 0u);
+				}
 			}
 		}
 	}
@@ -1636,6 +1674,43 @@ void AppendSubstrateMRTs(const FSceneRenderer& SceneRenderer, uint32& RenderTarg
 			RenderTargetCount++;
 		};
 	}
+}
+
+void AddCopyMaterialExtraToArrayPass(FRDGBuilder& GraphBuilder, const FSubstrateSceneData& SubstrateSceneData, bool bSeedExtraFromArray)
+{
+	if (SubstrateSceneData.MaterialTextureArray == nullptr || SubstrateSceneData.MaterialTextureArrayExtra == nullptr)
+	{
+		return;
+	}
+
+	const uint32 TotalSlices = SubstrateSceneData.MaterialTextureArray->Desc.ArraySize;
+	const uint32 ExtraSlices = SubstrateSceneData.MaterialTextureArrayExtra->Desc.ArraySize;
+	if (TotalSlices <= SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT || ExtraSlices == 0u)
+	{
+		return;
+	}
+
+	const uint32 NumSlices = FMath::Min(ExtraSlices, TotalSlices - SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT);
+	if (NumSlices == 0u)
+	{
+		return;
+	}
+
+	FRDGTextureRef SourceTexture = bSeedExtraFromArray ? SubstrateSceneData.MaterialTextureArray : SubstrateSceneData.MaterialTextureArrayExtra;
+	FRDGTextureRef DestTexture = bSeedExtraFromArray ? SubstrateSceneData.MaterialTextureArrayExtra : SubstrateSceneData.MaterialTextureArray;
+	if (!HasBeenProduced(SourceTexture))
+	{
+		return;
+	}
+
+	FRHICopyTextureInfo CopyInfo;
+	CopyInfo.Size = FIntVector(SubstrateSceneData.MaterialTextureArrayExtra->Desc.Extent.X, SubstrateSceneData.MaterialTextureArrayExtra->Desc.Extent.Y, 1);
+	CopyInfo.SourceSliceIndex = bSeedExtraFromArray ? SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT : 0u;
+	CopyInfo.DestSliceIndex = bSeedExtraFromArray ? 0u : SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT;
+	CopyInfo.NumSlices = NumSlices;
+	CopyInfo.NumMips = 1;
+
+	AddCopyTexturePass(GraphBuilder, SourceTexture, DestTexture, CopyInfo);
 }
 
 void SetBasePassRenderTargetOutputFormat(const EShaderPlatform Platform, const FMaterialShaderParameters& MaterialParameters, FShaderCompilerEnvironment& OutEnvironment, EGBufferLayout GBufferLayout)

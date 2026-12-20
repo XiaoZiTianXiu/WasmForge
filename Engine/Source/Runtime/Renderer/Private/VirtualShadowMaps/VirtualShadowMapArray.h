@@ -65,6 +65,17 @@ bool DoesVSMWantFroxels(EShaderPlatform ShaderPlatform);
 
 bool IsVirtualShadowMapLocalReceiverMaskEnabled();
 
+bool UseEmulatedVSMTextureAtomics(EShaderPlatform ShaderPlatform);
+
+struct FVSMMipPackedLayout
+{
+	uint32 TotalElements = 1u;
+	uint32 NumPackedMips = 0u;
+	FUintVector4 MipOffsets[2] = { FUintVector4(0u, 0u, 0u, 0u), FUintVector4(0u, 0u, 0u, 0u) };
+	FUintVector4 MipStrides[2] = { FUintVector4(1u, 1u, 1u, 1u), FUintVector4(1u, 1u, 1u, 1u) };
+	FIntPoint MipSizes[8] = {};
+};
+
 class FVirtualShadowMap
 {
 public:
@@ -225,6 +236,16 @@ BEGIN_GLOBAL_SHADER_PARAMETER_STRUCT(FVirtualShadowMapUniformParameters, )
 
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CachePrimitiveAsDynamic)
 
+	// WebGPU (VSM_EMULATED_TEXTURE_ATOMICS): sampled-texture mirrors of small read-only VSM lookup buffers
+	// so Nanite culling permutations with VIRTUAL_TEXTURE_TARGET=1 stay within the 16 storage-buffer limit.
+	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint4>, AllocatedPageRectBoundsTex)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint4>, UncachedPageRectBoundsTex)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, CachePrimitiveAsDynamicTex)
+	SHADER_PARAMETER(uint32, PageRectBoundsTexRowShift)
+	SHADER_PARAMETER(uint32, PageRectBoundsTexRowMask)
+	SHADER_PARAMETER(uint32, CachePrimitiveAsDynamicTexRowShift)
+	SHADER_PARAMETER(uint32, CachePrimitiveAsDynamicTexRowMask)
+
 	SHADER_PARAMETER_STRUCT_INCLUDE(FVirtualShadowMapPerViewParameters, PerViewData)
 
 	SHADER_PARAMETER_SAMPLER(SamplerState, BilinearClampedSampler)
@@ -241,6 +262,10 @@ BEGIN_SHADER_PARAMETER_STRUCT(FVirtualShadowMapMarkingParameters, )
 	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FVirtualShadowMapUniformParameters, VirtualShadowMap)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, OutPageRequestFlags)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, OutPageReceiverMasks)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutPageRequestFlagsLinear)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutPageReceiverMasksLinear)
+	SHADER_PARAMETER(FUintVector2, PageRequestFlagsLinearSize)
+	SHADER_PARAMETER(FUintVector2, PageReceiverMasksLinearSize)
 END_SHADER_PARAMETER_STRUCT()
 
 FMatrix CalcTranslatedWorldToShadowUVMatrix(const FMatrix& TranslatedWorldToShadowView, const FMatrix& ViewToClip);
@@ -519,6 +544,30 @@ public:
 
 	// Per-page receiver mask 8x8 bits (stored as 2x2 x 4x4 bits - in 32-bits for now because of atomics, later in true 16-bit words hopefully)
 	FRDGTextureRef PageReceiverMasksRDG = nullptr;
+
+	// WebGPU (VSM_EMULATED_TEXTURE_ATOMICS): linear atomic buffers and tile-indirect dirty-page list
+	FRDGBufferRef PhysicalPagePoolLinearRDG = nullptr;
+	FRDGBufferRef PageRequestFlagsLinearRDG = nullptr;
+	FRDGBufferRef PageReceiverMasksLinearRDG = nullptr;
+	FRDGBufferRef PageFlagsMipLinearRDG = nullptr;
+	FRDGBufferRef PageReceiverMasksMipLinearRDG = nullptr;
+	FIntPoint PageRequestFlagsLinearSize = FIntPoint::ZeroValue;
+	FIntPoint PageReceiverMasksLinearSize = FIntPoint::ZeroValue;
+	FVSMMipPackedLayout PageFlagsMipLayout;
+	FVSMMipPackedLayout PageReceiverMasksMipLayout;
+	FRDGBufferRef EmulatedPoolPagesIndirectArgsRDG = nullptr;
+	FRDGBufferRef EmulatedPoolPagesRDG = nullptr;
+	uint32 MaxEmulatedPoolPages = 0u;
+	uint32 EmulatedPoolArraySize = 0u;
+
+	// Sampled-texture mirrors of small read-only VSM lookup buffers (Nanite culling storage-buffer budget)
+	FRDGTextureRef UncachedPageRectBoundsTexRDG = nullptr;
+	FRDGTextureRef AllocatedPageRectBoundsTexRDG = nullptr;
+	FRDGTextureRef CachePrimitiveAsDynamicTexRDG = nullptr;
+
+	// Resolves PhysicalPagePoolLinearRDG -> PhysicalPagePoolRDG for dirty/uncached pages only (WebGPU).
+	void ResolvePhysicalPagePoolEmulated(FRDGBuilder& GraphBuilder);
+	void SeedPhysicalPagePoolEmulated(FRDGBuilder& GraphBuilder);
 
 	// Buffer that receives stats from Nanite about the geometry that was rendered into each VSM
 	FRDGBufferRef NanitePerformanceFeedbackRDG = nullptr;

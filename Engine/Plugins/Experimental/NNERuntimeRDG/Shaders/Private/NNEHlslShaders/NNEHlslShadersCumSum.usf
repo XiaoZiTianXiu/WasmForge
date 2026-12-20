@@ -1,8 +1,11 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 //
-// Implementation based on Single-pass Parallel Prefix Scan with Decoupled Look-back
+// Desktop (non-WebGPU): Single-pass Parallel Prefix Scan with Decoupled Look-back
 // Original research paper: https://research.nvidia.com/publication/2016-03_single-pass-parallel-prefix-scan-decoupled-look-back
+//
+// WebGPU (WEBGPU_PROFILE): Deadlock-free, subgroup-agnostic Blelloch groupshared prefix scan
+// paired with multi-workgroup RDG partial-sum dispatches (ReducePartials -> ScanPartials -> AddPartials).
 
 #include "/Engine/Public/Platform.ush"
 
@@ -12,26 +15,10 @@
 #define READ(x) x
 #define WRITE(x) x
 
-uint NumThreadGroupsPerScan; // Each group's x-axis refers to a single prefix scan (cumulative sum)
-uint NumThreadGroupsY; // Each group's y-index refers to pre-axis dimensions
-uint NumThreadGroupsZ; // Each group's z-index refers to post-axis dimensions
-
 #define STATUS_INVALID				0
 #define STATUS_AGGREGATE_AVAILABLE  1
 #define STATUS_PREFIX_AVAILABLE  	2
 
-/*
-	For each scan there is a different global partition index.
-	Each group in the same scan lock-step increments the global partition index. 
-	The value before the increment is the partition index assigned to the thread group that did the increment.
-*/
-globallycoherent RWStructuredBuffer<uint> GlobalPartitionIndex;
-/*  
-	Elements to scan are partitioned. Each thread group computes the prefix scan of a partition. 
-	Results to be propagated to the next groups are written in the partition descriptor in device memory.
-	It needs to be `globallycoherent` so that memory fences flush updates across groups.
-	There are as many descriptors as thread groups.
-*/
 struct FPartitionDescriptor
 {
 	int StatusFlag;
@@ -39,12 +26,21 @@ struct FPartitionDescriptor
 	WORK_TYPE InclusivePrefix;
 	int PadToQWord;
 };
-globallycoherent RWStructuredBuffer<FPartitionDescriptor> PartitionDescriptor;
-
 
 #ifdef INIT_SHADER
 
+uint NumThreadGroupsPerScan; // Each group's x-axis refers to a single prefix scan (cumulative sum)
+uint NumThreadGroupsY; // Each group's y-index refers to pre-axis dimensions
+uint NumThreadGroupsZ; // Each group's z-index refers to post-axis dimensions
 uint NumInitThreadGroups;
+
+#if WEBGPU_PROFILE
+RWStructuredBuffer<uint> GlobalPartitionIndex;
+RWStructuredBuffer<FPartitionDescriptor> PartitionDescriptor;
+#else
+globallycoherent RWStructuredBuffer<uint> GlobalPartitionIndex;
+globallycoherent RWStructuredBuffer<FPartitionDescriptor> PartitionDescriptor;
+#endif
 
 [numthreads(INIT_THREADGROUP_SIZE, 1, 1)]
 void InitCumSum(uint3 DispatchThreadID : SV_DispatchThreadID)
@@ -76,29 +72,175 @@ void InitCumSum(uint3 DispatchThreadID : SV_DispatchThreadID)
 	}
 }
 
-#else // !INIT_SHADER
+#elif defined(EXTRACT_PARTIALS_SHADER)
+
+uint TotalCount;
+uint NumExtractThreadGroups;
+StructuredBuffer<FPartitionDescriptor> PartitionDescriptor;
+RWBuffer<BUFFER_TYPE> OutPartials;
+
+[numthreads(EXTRACT_THREADGROUP_SIZE, 1, 1)]
+void CumSumExtractPartials(uint3 DispatchThreadID : SV_DispatchThreadID)
+{
+	const uint Increment = EXTRACT_THREADGROUP_SIZE * NumExtractThreadGroups;
+	for (uint Idx = DispatchThreadID.x; Idx < TotalCount; Idx += Increment)
+	{
+		OutPartials[Idx] = PartitionDescriptor[Idx].Aggregate;
+	}
+}
+
+#elif defined(SCAN_PARTIALS_SHADER)
+
+#define PARTITION_SIZE (THREADGROUP_SIZE * VALUES_PER_THREAD)
+
+uint NumThreadGroupsPerScan;
+uint NumThreadGroupsY;
+uint NumThreadGroupsZ;
+uint NumScanValues;
+
+Buffer<BUFFER_TYPE> Input;
+RWBuffer<BUFFER_TYPE> Output;
+RWBuffer<BUFFER_TYPE> OutBlockTotals;
+
+groupshared WORK_TYPE BlockScan[THREADGROUP_SIZE];
+
+inline WORK_TYPE BlellochScanContiguousPartition(uint GroupThreadID, uint PartitionIndex, uint ScanStartGlobalIdx)
+{
+	const uint PartitionBase = PartitionIndex * PARTITION_SIZE;
+	const uint PartialSize = (PartitionBase < NumScanValues) ? (NumScanValues - PartitionBase) : 0u;
+
+	WORK_TYPE LocalVals[VALUES_PER_THREAD];
+	WORK_TYPE ThreadSum = (WORK_TYPE)0;
+
+	[unroll]
+	for (uint K = 0u; K < VALUES_PER_THREAD; ++K)
+	{
+		const uint LocalIdx = GroupThreadID * VALUES_PER_THREAD + K;
+		const WORK_TYPE Val = (LocalIdx < PartialSize)
+			? Input[ScanStartGlobalIdx + PartitionBase + LocalIdx]
+			: (WORK_TYPE)0;
+		ThreadSum += Val;
+		LocalVals[K] = ThreadSum;
+	}
+
+	BlockScan[GroupThreadID] = ThreadSum;
+	GroupMemoryBarrierWithGroupSync();
+
+	for (uint Offset = 1u; Offset < THREADGROUP_SIZE; Offset <<= 1u)
+	{
+		const uint Index = (GroupThreadID + 1u) * (Offset << 1u) - 1u;
+		if (Index < THREADGROUP_SIZE)
+		{
+			BlockScan[Index] += BlockScan[Index - Offset];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	WORK_TYPE BlockAggregate = (WORK_TYPE)0;
+	if (GroupThreadID == 0u)
+	{
+		BlockAggregate = BlockScan[THREADGROUP_SIZE - 1u];
+		BlockScan[THREADGROUP_SIZE - 1u] = (WORK_TYPE)0;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	for (uint DownOffset = (THREADGROUP_SIZE >> 1u); DownOffset > 0u; DownOffset >>= 1u)
+	{
+		const uint Index = (GroupThreadID + 1u) * (DownOffset << 1u) - 1u;
+		if (Index < THREADGROUP_SIZE)
+		{
+			const WORK_TYPE Left = BlockScan[Index - DownOffset];
+			BlockScan[Index - DownOffset] = BlockScan[Index];
+			BlockScan[Index] += Left;
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	const WORK_TYPE ThreadExclusivePrefix = BlockScan[GroupThreadID];
+	[unroll]
+	for (uint K2 = 0u; K2 < VALUES_PER_THREAD; ++K2)
+	{
+		const uint LocalIdx = GroupThreadID * VALUES_PER_THREAD + K2;
+		if (LocalIdx < PartialSize)
+		{
+			Output[ScanStartGlobalIdx + PartitionBase + LocalIdx] = LocalVals[K2] + ThreadExclusivePrefix;
+		}
+	}
+
+	return BlockAggregate;
+}
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void CumSumScanPartials(in const uint3 GroupID : SV_GroupID, in const uint3 GroupThreadIDVec : SV_GroupThreadID)
+{
+	const uint PartitionIndex = GroupID.x;
+	const uint ScanID = GroupID.y * NumThreadGroupsZ + GroupID.z;
+	const uint ScanStartGlobalIdx = ScanID * NumScanValues;
+
+	const WORK_TYPE BlockAggregate = BlellochScanContiguousPartition(GroupThreadIDVec.x, PartitionIndex, ScanStartGlobalIdx);
+	if (GroupThreadIDVec.x == 0u)
+	{
+		OutBlockTotals[ScanID * NumThreadGroupsPerScan + PartitionIndex] = BlockAggregate;
+	}
+}
+
+#elif defined(ADD_PARTIALS_SHADER)
+
+#define PARTITION_SIZE (THREADGROUP_SIZE * VALUES_PER_THREAD)
+
+uint NumThreadGroupsPerScan;
+uint NumThreadGroupsY;
+uint NumThreadGroupsZ;
+uint NumScanValues;
+uint AxisStride;
+uint bContiguousScans;
+
+Buffer<BUFFER_TYPE> PartialPrefixes;
+RWBuffer<BUFFER_TYPE> Output;
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void CumSumAddPartials(in const uint3 GroupID : SV_GroupID, in const uint3 GroupThreadIDVec : SV_GroupThreadID)
+{
+	const uint PartitionIndex = GroupID.x;
+	if (PartitionIndex == 0u)
+	{
+		return;
+	}
+
+	const uint ScanID = GroupID.y * NumThreadGroupsZ + GroupID.z;
+	const uint ScanStartGlobalIdx = (bContiguousScans != 0u)
+		? (ScanID * NumScanValues)
+		: (GroupID.y * (NumScanValues * NumThreadGroupsZ) + GroupID.z);
+	const uint Stride = (bContiguousScans != 0u) ? 1u : AxisStride;
+	const uint PartitionBase = PartitionIndex * PARTITION_SIZE;
+	const uint PartialSize = (PartitionBase < NumScanValues) ? (NumScanValues - PartitionBase) : 0u;
+	const WORK_TYPE ExclusiveBlockPrefix = PartialPrefixes[ScanID * NumThreadGroupsPerScan + (PartitionIndex - 1u)];
+
+	[unroll]
+	for (uint K = 0u; K < VALUES_PER_THREAD; ++K)
+	{
+		const uint LocalIdx = GroupThreadIDVec.x * VALUES_PER_THREAD + K;
+		if (LocalIdx < PartialSize)
+		{
+			Output[ScanStartGlobalIdx + (PartitionBase + LocalIdx) * Stride] += ExclusiveBlockPrefix;
+		}
+	}
+}
+
+#else // CumSum
+
+uint NumThreadGroupsPerScan; // Each group's x-axis refers to a single prefix scan (cumulative sum)
+uint NumThreadGroupsY; // Each group's y-index refers to pre-axis dimensions
+uint NumThreadGroupsZ; // Each group's z-index refers to post-axis dimensions
 
 Buffer<BUFFER_TYPE> Input;
 RWBuffer<BUFFER_TYPE> Output;
 
-#define STRIDE_IDX 0
-
-#define MIN_WAVE_LANES 4U
 #define PARTITION_SIZE (THREADGROUP_SIZE * VALUES_PER_THREAD)
-#define NUM_WAVEAGGREGATES (THREADGROUP_SIZE / WaveGetLaneCount())
-#define LAST_WAVEAGGREGATE_ID (NUM_WAVEAGGREGATES - 1)
 
 uint NumScanValues;
 uint Axis;
 uint AxisStride;
-
-/* Group shared memory variables */
-
-groupshared uint GroupPartitionIndex;
-groupshared WORK_TYPE GroupExclusivePrefix;
-groupshared WORK_TYPE LocalPrefix[PARTITION_SIZE]; // Wave-local prefixes for each element of the partition (before adding the group's exclusive prefix)
-groupshared WORK_TYPE WaveAggregate[THREADGROUP_SIZE / MIN_WAVE_LANES]; // Wave-wide aggregates (also group-local) to speed up reduction phase
-
 
 inline WORK_TYPE GetScanInput(uint IdxWithinAxis, uint ScanStartGlobalIdx)
 {
@@ -109,6 +251,120 @@ inline void SetScanOutput(uint IdxWithinAxis, WORK_TYPE Value, uint ScanStartGlo
 {
 	Output[ ScanStartGlobalIdx + IdxWithinAxis * AxisStride ] = Value;
 }
+
+inline uint GetPDIdx(uint PartitionIndex, uint ScanID)
+{
+	return ScanID * NumThreadGroupsPerScan + PartitionIndex;
+}
+
+#if WEBGPU_PROFILE
+
+RWStructuredBuffer<uint> GlobalPartitionIndex;
+RWStructuredBuffer<FPartitionDescriptor> PartitionDescriptor;
+
+groupshared WORK_TYPE BlockScan[THREADGROUP_SIZE];
+
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void CumSum(in const uint3 GroupID : SV_GroupID, in const uint3 GroupThreadIDVec : SV_GroupThreadID)
+{
+	const uint PartitionIndex = GroupID.x;
+	const uint PreAxisGroupID = GroupID.y;
+	const uint PostAxisGroupID = GroupID.z;
+	const uint GroupThreadID = GroupThreadIDVec.x;
+	const uint ScanID = PreAxisGroupID * NumThreadGroupsZ + PostAxisGroupID;
+	const uint ScanStartGlobalIdx = PreAxisGroupID * (NumScanValues * NumThreadGroupsZ) + PostAxisGroupID;
+
+	const uint PartitionBase = PartitionIndex * PARTITION_SIZE;
+	const uint PartialSize = (PartitionBase < NumScanValues) ? (NumScanValues - PartitionBase) : 0u;
+
+	WORK_TYPE LocalVals[VALUES_PER_THREAD];
+	WORK_TYPE ThreadSum = (WORK_TYPE)0;
+
+	[unroll]
+	for (uint K = 0u; K < VALUES_PER_THREAD; ++K)
+	{
+		const uint LocalIdx = GroupThreadID * VALUES_PER_THREAD + K;
+		const WORK_TYPE Val = (LocalIdx < PartialSize)
+			? GetScanInput(PartitionBase + LocalIdx, ScanStartGlobalIdx)
+			: (WORK_TYPE)0;
+		ThreadSum += Val;
+		LocalVals[K] = ThreadSum;
+	}
+
+	BlockScan[GroupThreadID] = ThreadSum;
+	GroupMemoryBarrierWithGroupSync();
+
+	// Blelloch up-sweep (reduce) with strictly uniform barriers.
+	for (uint Offset = 1u; Offset < THREADGROUP_SIZE; Offset <<= 1u)
+	{
+		const uint Index = (GroupThreadID + 1u) * (Offset << 1u) - 1u;
+		if (Index < THREADGROUP_SIZE)
+		{
+			BlockScan[Index] += BlockScan[Index - Offset];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	if (GroupThreadID == 0u)
+	{
+		PartitionDescriptor[GetPDIdx(PartitionIndex, ScanID)].Aggregate = BlockScan[THREADGROUP_SIZE - 1u];
+		BlockScan[THREADGROUP_SIZE - 1u] = (WORK_TYPE)0;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// Blelloch down-sweep (exclusive scan) with strictly uniform barriers.
+	for (uint DownOffset = (THREADGROUP_SIZE >> 1u); DownOffset > 0u; DownOffset >>= 1u)
+	{
+		const uint Index = (GroupThreadID + 1u) * (DownOffset << 1u) - 1u;
+		if (Index < THREADGROUP_SIZE)
+		{
+			const WORK_TYPE Left = BlockScan[Index - DownOffset];
+			BlockScan[Index - DownOffset] = BlockScan[Index];
+			BlockScan[Index] += Left;
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	const WORK_TYPE ThreadExclusivePrefix = BlockScan[GroupThreadID];
+	[unroll]
+	for (uint K2 = 0u; K2 < VALUES_PER_THREAD; ++K2)
+	{
+		const uint LocalIdx = GroupThreadID * VALUES_PER_THREAD + K2;
+		if (LocalIdx < PartialSize)
+		{
+			SetScanOutput(PartitionBase + LocalIdx, LocalVals[K2] + ThreadExclusivePrefix, ScanStartGlobalIdx);
+		}
+	}
+}
+
+#else // !WEBGPU_PROFILE
+
+/*
+	For each scan there is a different global partition index.
+	Each group in the same scan lock-step increments the global partition index. 
+	The value before the increment is the partition index assigned to the thread group that did the increment.
+*/
+globallycoherent RWStructuredBuffer<uint> GlobalPartitionIndex;
+/*  
+	Elements to scan are partitioned. Each thread group computes the prefix scan of a partition. 
+	Results to be propagated to the next groups are written in the partition descriptor in device memory.
+	It needs to be `globallycoherent` so that memory fences flush updates across groups.
+	There are as many descriptors as thread groups.
+*/
+globallycoherent RWStructuredBuffer<FPartitionDescriptor> PartitionDescriptor;
+
+#define STRIDE_IDX 0
+
+#define MIN_WAVE_LANES 4U
+#define NUM_WAVEAGGREGATES (THREADGROUP_SIZE / WaveGetLaneCount())
+#define LAST_WAVEAGGREGATE_ID (NUM_WAVEAGGREGATES - 1)
+
+/* Group shared memory variables */
+
+groupshared uint GroupPartitionIndex;
+groupshared WORK_TYPE GroupExclusivePrefix;
+groupshared WORK_TYPE LocalPrefix[PARTITION_SIZE]; // Wave-local prefixes for each element of the partition (before adding the group's exclusive prefix)
+groupshared WORK_TYPE WaveAggregate[THREADGROUP_SIZE / MIN_WAVE_LANES]; // Wave-wide aggregates (also group-local) to speed up reduction phase
 
 inline uint GetWaveIndex(uint GroupThreadID)
 {
@@ -204,10 +460,6 @@ inline void SetPartitionAggregate(uint PDIdx, WORK_TYPE Value)
 	PartitionDescriptor[PDIdx].StatusFlag = STATUS_AGGREGATE_AVAILABLE;
 }
 
-inline uint GetPDIdx(uint PartitionIndex, uint ScanID)
-{
-	return ScanID * NumThreadGroupsPerScan + PartitionIndex;
-}
 /*
 	Updates the current group's partition descriptor in device memory once the partition aggregate has been computed.
 */
@@ -319,5 +571,7 @@ void CumSum(in const uint3 GroupID : SV_GroupID, in const uint3 GroupThreadIDVec
 	SeededWaveScan(GroupThreadID, PartitionIndex, ExclusivePrefix, ScanStartGlobalIdx, /* bPartial */ PartitionIndex == NumThreadGroupsPerScan - 1);
 
 }
+
+#endif // WEBGPU_PROFILE
 
 #endif //ifdef INIT_SHADER

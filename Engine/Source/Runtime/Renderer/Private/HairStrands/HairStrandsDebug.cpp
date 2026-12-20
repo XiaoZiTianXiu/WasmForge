@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "CanvasTypes.h"
 #include "CommonRenderResources.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "Containers/ArrayView.h"
 #include "Containers/StringView.h"
 #include "ExtensibleUniformBuffer.h"
@@ -880,8 +881,11 @@ class FHairVisibilityDebugPPLLCS : public FGlobalShader
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, ViewUniformBuffer)
 		SHADER_PARAMETER(float, PPLLMeanListElementCountPerPixel)
 		SHADER_PARAMETER(float, PPLLMaxTotalListElementCount)
+		SHADER_PARAMETER(FIntPoint, PPLLResolution)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, PPLLCounter)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, PPLLNodeIndex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, PPLLCounterBuffer)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, PPLLNodeIndexBuffer)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer, PPLLNodeData)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D, SceneColorTextureUAV)
 		SHADER_PARAMETER_STRUCT_INCLUDE(ShaderPrint::FShaderParameters, ShaderPrintParameters)
@@ -1071,12 +1075,16 @@ static void InternalRenderHairStrandsDebugInfo(
 		ShaderPrint::SetEnabled(true);
 		ShaderPrint::RequestSpaceForCharacters(256);
 
-		const FIntPoint PPLLResolution = HairData.DebugData.PPLLData.NodeIndexTexture->Desc.Extent;
+		const bool bUseBufferPPLL = HairData.DebugData.PPLLData.NodeCounterBuffer != nullptr && HairData.DebugData.PPLLData.NodeIndexBuffer != nullptr;
+		const FIntPoint PPLLResolution = bUseBufferPPLL ? HairData.DebugData.PPLLData.Resolution : HairData.DebugData.PPLLData.NodeIndexTexture->Desc.Extent;
 		FHairVisibilityDebugPPLLCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FHairVisibilityDebugPPLLCS::FParameters>();
 		PassParameters->PPLLMeanListElementCountPerPixel = GetHairStrandsMeanSamplePerPixel(View.GetShaderPlatform());
 		PassParameters->PPLLMaxTotalListElementCount = HairData.DebugData.PPLLData.NodeDataBuffer->Desc.NumElements;
+		PassParameters->PPLLResolution = PPLLResolution;
 		PassParameters->PPLLCounter = HairData.DebugData.PPLLData.NodeCounterTexture;
 		PassParameters->PPLLNodeIndex = HairData.DebugData.PPLLData.NodeIndexTexture;
+		PassParameters->PPLLCounterBuffer = bUseBufferPPLL ? GraphBuilder.CreateSRV(HairData.DebugData.PPLLData.NodeCounterBuffer) : nullptr;
+		PassParameters->PPLLNodeIndexBuffer = bUseBufferPPLL ? GraphBuilder.CreateSRV(HairData.DebugData.PPLLData.NodeIndexBuffer) : nullptr;
 		PassParameters->PPLLNodeData = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(HairData.DebugData.PPLLData.NodeDataBuffer));
 		PassParameters->ViewUniformBuffer = View.ViewUniformBuffer;
 		PassParameters->SceneColorTextureUAV = GraphBuilder.CreateUAV(Params.SceneColorTexture);

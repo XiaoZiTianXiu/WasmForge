@@ -107,6 +107,29 @@ FTessellationTable::FTessellationTable()
 	*Ar << VertsAndIndexes;
 }
 
+uint32 FTessellationTable::GetPackedTextureData( TArray< uint32 >& OutData, FIntPoint& OutExtent ) const
+{
+	static_assert(sizeof(FUintVector2) == sizeof(uint32) * 2, "Unexpected FUintVector2 layout");
+
+	const uint32 OffsetElementCount = static_cast<uint32>(OffsetTable.Num()) * 2u;
+	const uint32 TotalElements = OffsetElementCount + static_cast<uint32>(VertsAndIndexes.Num());
+	const uint32 TextureHeight = FMath::Max(1u, FMath::DivideAndRoundUp(TotalElements, PackedTextureWidth));
+
+	OutExtent = FIntPoint(static_cast<int32>(PackedTextureWidth), static_cast<int32>(TextureHeight));
+	OutData.SetNumZeroed(static_cast<int32>(PackedTextureWidth * TextureHeight));
+
+	if (OffsetElementCount > 0u)
+	{
+		FMemory::Memcpy(OutData.GetData(), OffsetTable.GetData(), OffsetElementCount * sizeof(uint32));
+	}
+	if (!VertsAndIndexes.IsEmpty())
+	{
+		FMemory::Memcpy(OutData.GetData() + OffsetElementCount, VertsAndIndexes.GetData(), VertsAndIndexes.Num() * sizeof(uint32));
+	}
+
+	return OffsetElementCount;
+}
+
 int32 FTessellationTable::GetPattern( FIntVector TessFactors ) const
 {
 	checkSlow( 0 < TessFactors[0] && TessFactors[0] <= int32(NANITE_TESSELLATION_TABLE_SIZE) );

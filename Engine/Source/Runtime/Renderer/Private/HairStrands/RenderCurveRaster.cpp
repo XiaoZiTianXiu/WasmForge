@@ -3,6 +3,7 @@
 
 #include "SceneRendering.h"
 #include "ScenePrivate.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "RenderGraphUtils.h"
 #include "RenderCurveSceneExtension.h"
 
@@ -78,7 +79,8 @@ inline bool IsRenderCurveSupported(EShaderPlatform In)
 		FDataDrivenShaderPlatformInfo::GetSupportsMeshShadersTier1(In) && 
 		IsHairStrandsSupported(EHairStrandsShaderType::Strands, In) && 
 		!IsVulkanPlatform(In) && 
-		!IsMetalPlatform(In);
+		!IsMetalPlatform(In) &&
+		!IsWebGPUShaderPlatform(In);
 }
 
 /////////////////////////////////////////////////////////////////////////////////////////

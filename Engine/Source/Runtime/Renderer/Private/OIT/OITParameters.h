@@ -15,8 +15,13 @@ BEGIN_SHADER_PARAMETER_STRUCT(FOITBasePassUniformParameters, )
 	SHADER_PARAMETER(uint32, MaxSideSamplePerPixel)
 	SHADER_PARAMETER(uint32, MaxSamplePerPixel)
 	SHADER_PARAMETER(float, TransmittanceThreshold)
+	SHADER_PARAMETER(FIntPoint, OITBufferExtent)
+	SHADER_PARAMETER(uint32, OITMaxNodes)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RasterizerOrderedTexture2D<uint>, OutOITSampleCount)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2DArray<uint>, OutOITSampleData)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutOITHeadPointer)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutOITNodeCounter)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, OutOITNodeBuffer)
 END_SHADER_PARAMETER_STRUCT()
 
 class FViewInfo;

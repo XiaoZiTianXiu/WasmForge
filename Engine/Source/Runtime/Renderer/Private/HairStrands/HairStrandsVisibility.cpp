@@ -227,6 +227,10 @@ static bool IsHairVisibilityTextureAtomicsSupported(EShaderPlatform InPlatform)
 
 inline EHairVisibilityRenderMode GetHairVisibilityRenderMode(EShaderPlatform InPlatform)
 {
+	if (IsWebGPUShaderPlatform(InPlatform))
+	{
+		return HairVisibilityRenderMode_PPLL;
+	}
 	if (!IsHairVisibilityTextureAtomicsSupported(InPlatform))
 	{
 		return HairVisibilityRenderMode_MSAA_Visibility;
@@ -312,7 +316,7 @@ static uint32 GetMaxSamplePerPixel(EShaderPlatform InPlatform)
 		case HairVisibilityRenderMode_PPLL:
 		{
 			// The following must match the FPPLL permutation of FHairVisibilityPrimitiveIdCompactionCS.
-			if (GHairVisibilityPPLL_MaxSamplePerPixel == 0)
+			if (GHairVisibilityPPLL_MaxSamplePerPixel == 0 && !IsWebGPUShaderPlatform(InPlatform))
 			{
 				return 0;
 			}
@@ -378,7 +382,8 @@ struct FRasterComputeOutput
 
 static uint32 GetTotalSampleCountForAllocation(FIntPoint Resolution, EShaderPlatform InPlatform)
 {
-	return Resolution.X * Resolution.Y * GetMeanSamplePerPixel(InPlatform);
+	const uint64 TotalCount = uint64(FMath::Max(1, Resolution.X)) * uint64(FMath::Max(1, Resolution.Y)) * uint64(GetMeanSamplePerPixel(InPlatform));
+	return uint32(FMath::Min<uint64>(TotalCount, MAX_uint32));
 }
 
 void SetUpViewHairRenderInfo(const FViewInfo& ViewInfo, bool bEnableMSAA, FVector4f& OutHairRenderInfo, uint32& OutHairRenderInfoBits, uint32& OutHairComponents, float FinalResolutionScale)
@@ -1436,8 +1441,12 @@ static void AddHairVelocityPass(
 /////////////////////////////////////////////////////////////////////////////////////////
 BEGIN_GLOBAL_SHADER_PARAMETER_STRUCT(FVisibilityPassUniformParameters, )
 	SHADER_PARAMETER(uint32, MaxPPLLNodeCount)
+	SHADER_PARAMETER(FUintVector2, PPLLResolution)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneDepthTexture)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, PPLLCounter)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, PPLLNodeIndex)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, PPLLCounterBuffer)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, PPLLNodeIndexBuffer)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FPackedHairVisPPLL>, PPLLNodeData)
 END_GLOBAL_SHADER_PARAMETER_STRUCT()
 IMPLEMENT_STATIC_UNIFORM_BUFFER_STRUCT(FVisibilityPassUniformParameters, "HairVisibilityPass", SceneTextures);
@@ -1462,9 +1471,14 @@ TRDGUniformBufferRef<FVisibilityPassUniformParameters> CreatePassDummyTextures(F
 	FVisibilityPassUniformParameters* UniformParameters = GraphBuilder.AllocParameters<FVisibilityPassUniformParameters>();
 
 	FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(FIntPoint(1,1), PF_R32_UINT, FClearValueBinding::None, TexCreate_UAV | TexCreate_ShaderResource);
-	UniformParameters->PPLLCounter		= GraphBuilder.CreateUAV(GraphBuilder.CreateTexture(Desc, TEXT("Hair.VisibilityPPLLNodeCounter")));
-	UniformParameters->PPLLNodeIndex	= GraphBuilder.CreateUAV(GraphBuilder.CreateTexture(Desc, TEXT("Hair.VisibilityPPLLNodeIndex")));
-	UniformParameters->PPLLNodeData		= GraphBuilder.CreateUAV(GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FPackedHairVisPPLL), 1), TEXT("Hair.DummyPPLLNodeData")));
+	UniformParameters->MaxPPLLNodeCount		= 0u;
+	UniformParameters->PPLLResolution		= FUintVector2(1u, 1u);
+	UniformParameters->SceneDepthTexture	= GSystemTextures.GetBlackDummy(GraphBuilder);
+	UniformParameters->PPLLCounter			= GraphBuilder.CreateUAV(GraphBuilder.CreateTexture(Desc, TEXT("Hair.VisibilityPPLLNodeCounter")));
+	UniformParameters->PPLLNodeIndex		= GraphBuilder.CreateUAV(GraphBuilder.CreateTexture(Desc, TEXT("Hair.VisibilityPPLLNodeIndex")));
+	UniformParameters->PPLLCounterBuffer	= GraphBuilder.CreateUAV(GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("Hair.DummyPPLLCounterBuffer")));
+	UniformParameters->PPLLNodeIndexBuffer	= GraphBuilder.CreateUAV(GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("Hair.DummyPPLLNodeIndexBuffer")));
+	UniformParameters->PPLLNodeData			= GraphBuilder.CreateUAV(GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FPackedHairVisPPLL), 1), TEXT("Hair.DummyPPLLNodeData")));
 
 	return GraphBuilder.CreateUniformBuffer(UniformParameters);
 }
@@ -1550,10 +1564,10 @@ public:
 			return false;
 		}
 
-		// Disable PPLL rendering for non-PC platform
+		// Disable PPLL rendering for non-PC platform (WebGPU SM5 implements PPLL via buffer atomics).
 		if (RenderMode == HairVisibilityRenderMode_PPLL)
 		{
-			return IsCompatibleWithHairStrands(Parameters.Platform, Parameters.MaterialParameters) && IsPCPlatform(Parameters.Platform) && !IsMobilePlatform(Parameters.Platform) && IsHairVisibilityTextureAtomicsSupported(Parameters.Platform);
+			return IsCompatibleWithHairStrands(Parameters.Platform, Parameters.MaterialParameters) && IsPCPlatform(Parameters.Platform) && !IsMobilePlatform(Parameters.Platform) && (IsHairVisibilityTextureAtomicsSupported(Parameters.Platform) || IsWebGPUShaderPlatform(Parameters.Platform));
 		}
 		else
 		{
@@ -1829,8 +1843,11 @@ void FHairVisibilityProcessor::CollectPSOInitializers(
 	const ERasterizerFillMode MeshFillMode = ComputeMeshFillMode(Material, OverrideSettings);
 	const ERasterizerCullMode MeshCullMode = ComputeMeshCullMode(Material, OverrideSettings);
 
-	AddPSOInitializer<HairVisibilityRenderMode_MSAA_Visibility, true>(SceneTexturesConfig, Material, VertexFactoryData, PreCacheParams, MeshFillMode, MeshCullMode, PSOInitializers);
-	AddPSOInitializer<HairVisibilityRenderMode_MSAA_Visibility, false>(SceneTexturesConfig, Material, VertexFactoryData, PreCacheParams, MeshFillMode, MeshCullMode, PSOInitializers);
+	if (!IsWebGPUShaderPlatform(GetFeatureLevelShaderPlatform(FeatureLevel)))
+	{
+		AddPSOInitializer<HairVisibilityRenderMode_MSAA_Visibility, true>(SceneTexturesConfig, Material, VertexFactoryData, PreCacheParams, MeshFillMode, MeshCullMode, PSOInitializers);
+		AddPSOInitializer<HairVisibilityRenderMode_MSAA_Visibility, false>(SceneTexturesConfig, Material, VertexFactoryData, PreCacheParams, MeshFillMode, MeshCullMode, PSOInitializers);
+	}
 	AddPSOInitializer<HairVisibilityRenderMode_Transmittance>(SceneTexturesConfig, Material, VertexFactoryData, PreCacheParams, MeshFillMode, MeshCullMode, PSOInitializers);
 	AddPSOInitializer<HairVisibilityRenderMode_TransmittanceAndHairCount>(SceneTexturesConfig, Material, VertexFactoryData, PreCacheParams, MeshFillMode, MeshCullMode, PSOInitializers);
 	AddPSOInitializer<HairVisibilityRenderMode_PPLL>(SceneTexturesConfig, Material, VertexFactoryData, PreCacheParams, MeshFillMode, MeshCullMode, PSOInitializers);
@@ -2124,6 +2141,8 @@ class FHairVisibilityControlPointIdCompactionCS : public FGlobalShader
 		// Available for the PPLL path
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, PPLLCounter)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, PPLLNodeIndex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, PPLLCounterBuffer)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, PPLLNodeIndexBuffer)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer, PPLLNodeData)
 
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ViewTransmittanceTexture)
@@ -2162,6 +2181,10 @@ public:
 		{
 			return false;
 		}
+		if (IsWebGPUShaderPlatform(Parameters.Platform) && PermutationVector.Get<FPPLL>() == 0 && PermutationVector.Get<FMSAACount>() > 1)
+		{
+			return false;
+		}
 		return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform);
 	}
 };
@@ -2186,8 +2209,16 @@ static void AddHairVisibilityControlPointIdCompactionPass(
 	uint32& OutMaxRenderNodeCount)
 {
 	const uint32 MaxSamplePerPixel = GetMaxSamplePerPixel(View.GetShaderPlatform());
+	const bool bUseBufferPPLL = bUsePPLL && IsWebGPUShaderPlatform(View.GetShaderPlatform());
 	FIntPoint Resolution;
-	if (bUsePPLL)
+	if (bUseBufferPPLL)
+	{
+		check(PassParameters->PPLLCounterBuffer);
+		check(PassParameters->PPLLNodeIndexBuffer);
+		check(PassParameters->PPLLNodeData);
+		Resolution = TileData.BufferResolution;
+	}
+	else if (bUsePPLL)
 	{
 		check(PassParameters->PPLLCounter);
 		check(PassParameters->PPLLNodeIndex);
@@ -2228,7 +2259,13 @@ static void AddHairVisibilityControlPointIdCompactionPass(
 	// Select render node count according to current mode
 	const uint32 MSAASampleCount = GetHairVisibilityRenderMode(View.GetShaderPlatform()) == HairVisibilityRenderMode_MSAA_Visibility ? MaxSamplePerPixel : 1;
 	const uint32 PPLLMaxRenderNodePerPixel = MaxSamplePerPixel;
-	const uint32 MaxRenderNodeCount = GetTotalSampleCountForAllocation(EffectiveResolution, View.GetShaderPlatform());
+	uint32 MaxRenderNodeCount = GetTotalSampleCountForAllocation(EffectiveResolution, View.GetShaderPlatform());
+	if (IsWebGPUShaderPlatform(View.GetShaderPlatform()))
+	{
+		// Keep OutCompactNodeVis safely within WebGPU's 1 GiB maxBufferSize cap.
+		const uint32 MaxWebGPURenderNodes = (512u * 1024u * 1024u) / sizeof(HairStrandsVisibilityInternal::NodeVis);
+		MaxRenderNodeCount = FMath::Clamp(MaxRenderNodeCount, 1u, MaxWebGPURenderNodes);
+	}
 	check(TileData.IsValid());
 
 	OutCompactNodeVis = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(HairStrandsVisibilityInternal::NodeVis), MaxRenderNodeCount), TEXT("Hair.VisibilityNodeVis"));
@@ -2323,7 +2360,7 @@ public:
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform);	
+		return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform);
 	}
 };
 
@@ -2609,41 +2646,86 @@ static void AddHairVisibilityPPLLPass(
 	FRDGTextureRef& InViewZDepthTexture,
 	FRDGTextureRef& OutVisibilityPPLLNodeCounter,
 	FRDGTextureRef& OutVisibilityPPLLNodeIndex,
+	FRDGBufferRef&  OutVisibilityPPLLNodeCounterBuffer,
+	FRDGBufferRef&  OutVisibilityPPLLNodeIndexBuffer,
 	FRDGBufferRef&  OutVisibilityPPLLNodeData)
 {
-	{
-		FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(FIntPoint(1,1), PF_R32_UINT, FClearValueBinding::None, TexCreate_UAV | TexCreate_ShaderResource);
-		OutVisibilityPPLLNodeCounter = GraphBuilder.CreateTexture(Desc, TEXT("Hair.VisibilityPPLLCounter"));
-	}
-
-	{
-		FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(Resolution, PF_R32_UINT, FClearValueBinding::None, TexCreate_UAV | TexCreate_ShaderResource);
-		OutVisibilityPPLLNodeIndex = GraphBuilder.CreateTexture(Desc, TEXT("Hair.VisibilityPPLLNodeIndex"));
-	}
+	const bool bUseBufferAtomics = IsWebGPUShaderPlatform(ViewInfo->GetShaderPlatform());
 
 	// Don't use CPU bounds projection to drive PPLL buffer allocation (ComputeVisibleHairStrandsMacroGroupsRect), 
 	// as it often underestimate allocation needs and causes flickering
 	const FIntRect HairRect = ViewInfo->ViewRect;
 	const FIntPoint EffectiveResolution(HairRect.Width(), HairRect.Height());
 
-	const uint32 PPLLMaxTotalListElementCount = GetTotalSampleCountForAllocation(EffectiveResolution, ViewInfo->GetShaderPlatform());
+	uint32 PPLLMaxTotalListElementCount = GetTotalSampleCountForAllocation(EffectiveResolution, ViewInfo->GetShaderPlatform());
+	if (bUseBufferAtomics)
+	{
+		// WebGPU caps maxBufferSize at 1 GiB; clamp PPLLNodeData to <= 512 MiB so 4K/high-DPR views never fail allocation.
+		const uint32 MaxWebGPUPPLLNodes = (512u * 1024u * 1024u) / sizeof(FPackedHairVisPPLL);
+		PPLLMaxTotalListElementCount = FMath::Clamp(PPLLMaxTotalListElementCount, 1u, MaxWebGPUPPLLNodes);
+	}
 	{
 		OutVisibilityPPLLNodeData = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FPackedHairVisPPLL), PPLLMaxTotalListElementCount), TEXT("Hair.VisibilityPPLLNodeData"));
 	}
-	const uint32 ClearValue0[4] = { 0,0,0,0 };
-	const uint32 ClearValueInvalid[4] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(OutVisibilityPPLLNodeCounter), ClearValue0);
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(OutVisibilityPPLLNodeIndex), ClearValueInvalid);
 
 	FVisibilityPassParameters* PassParameters = GraphBuilder.AllocParameters<FVisibilityPassParameters>();
 
+	if (bUseBufferAtomics)
 	{
+		OutVisibilityPPLLNodeCounter = nullptr;
+		OutVisibilityPPLLNodeIndex = nullptr;
+
+		const uint32 NumPixels = FMath::Max(1u, uint32(Resolution.X) * uint32(Resolution.Y));
+		OutVisibilityPPLLNodeCounterBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1u), TEXT("Hair.VisibilityPPLLCounterBuffer"));
+		OutVisibilityPPLLNodeIndexBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumPixels), TEXT("Hair.VisibilityPPLLNodeIndexBuffer"));
+
+		// PPLLNodeIndexBuffer uses 1-based node pointers (0u == null) so both buffers clear via native wgpuCommandEncoderClearBuffer(0).
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(OutVisibilityPPLLNodeCounterBuffer), 0u);
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(OutVisibilityPPLLNodeIndexBuffer), 0u);
+
+		FVisibilityPassUniformParameters* UniformParameters = GraphBuilder.AllocParameters<FVisibilityPassUniformParameters>();
+		FRDGTextureDesc DummyDesc = FRDGTextureDesc::Create2D(FIntPoint(1, 1), PF_R32_UINT, FClearValueBinding::None, TexCreate_UAV | TexCreate_ShaderResource);
+		UniformParameters->PPLLCounter = GraphBuilder.CreateUAV(GraphBuilder.CreateTexture(DummyDesc, TEXT("Hair.DummyVisibilityPPLLCounter")));
+		UniformParameters->PPLLNodeIndex = GraphBuilder.CreateUAV(GraphBuilder.CreateTexture(DummyDesc, TEXT("Hair.DummyVisibilityPPLLNodeIndex")));
+		UniformParameters->PPLLCounterBuffer = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(OutVisibilityPPLLNodeCounterBuffer));
+		UniformParameters->PPLLNodeIndexBuffer = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(OutVisibilityPPLLNodeIndexBuffer));
+		UniformParameters->PPLLNodeData = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(OutVisibilityPPLLNodeData));
+		UniformParameters->MaxPPLLNodeCount = PPLLMaxTotalListElementCount;
+		UniformParameters->PPLLResolution = FUintVector2(uint32(Resolution.X), uint32(Resolution.Y));
+		UniformParameters->SceneDepthTexture = InViewZDepthTexture;
+
+		PassParameters->UniformBuffer = GraphBuilder.CreateUniformBuffer(UniformParameters);
+	}
+	else
+	{
+		OutVisibilityPPLLNodeCounterBuffer = nullptr;
+		OutVisibilityPPLLNodeIndexBuffer = nullptr;
+
+		{
+			FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(FIntPoint(1,1), PF_R32_UINT, FClearValueBinding::None, TexCreate_UAV | TexCreate_ShaderResource);
+			OutVisibilityPPLLNodeCounter = GraphBuilder.CreateTexture(Desc, TEXT("Hair.VisibilityPPLLCounter"));
+		}
+
+		{
+			FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(Resolution, PF_R32_UINT, FClearValueBinding::None, TexCreate_UAV | TexCreate_ShaderResource);
+			OutVisibilityPPLLNodeIndex = GraphBuilder.CreateTexture(Desc, TEXT("Hair.VisibilityPPLLNodeIndex"));
+		}
+
+		const uint32 ClearValue0[4] = { 0,0,0,0 };
+		const uint32 ClearValueInvalid[4] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(OutVisibilityPPLLNodeCounter), ClearValue0);
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(OutVisibilityPPLLNodeIndex), ClearValueInvalid);
+
 		FVisibilityPassUniformParameters* UniformParameters = GraphBuilder.AllocParameters<FVisibilityPassUniformParameters>();
 
 		UniformParameters->PPLLCounter = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutVisibilityPPLLNodeCounter, 0));
 		UniformParameters->PPLLNodeIndex = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutVisibilityPPLLNodeIndex, 0));
+		UniformParameters->PPLLCounterBuffer = GraphBuilder.CreateUAV(GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1u), TEXT("Hair.DummyPPLLCounterBuffer")));
+		UniformParameters->PPLLNodeIndexBuffer = GraphBuilder.CreateUAV(GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1u), TEXT("Hair.DummyPPLLNodeIndexBuffer")));
 		UniformParameters->PPLLNodeData = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(OutVisibilityPPLLNodeData));
 		UniformParameters->MaxPPLLNodeCount = PPLLMaxTotalListElementCount;
+		UniformParameters->PPLLResolution = FUintVector2(uint32(Resolution.X), uint32(Resolution.Y));
+		UniformParameters->SceneDepthTexture = GSystemTextures.GetBlackDummy(GraphBuilder);
 
 		PassParameters->UniformBuffer = GraphBuilder.CreateUniformBuffer(UniformParameters);
 	}
@@ -3393,7 +3475,7 @@ class FVisiblityRasterClassificationCS : public FGlobalShader
 	END_SHADER_PARAMETER_STRUCT()
 
 public:
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters &Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform); }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters &Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform); }
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters &Parameters, FShaderCompilerEnvironment &OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -3465,7 +3547,7 @@ class FVisiblityRasterComputeCompactionCS : public FGlobalShader
 		END_SHADER_PARAMETER_STRUCT()
 
 public:
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters &Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform); }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters &Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform); }
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters &Parameters, FShaderCompilerEnvironment &OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -3572,7 +3654,7 @@ class FVisiblityRasterComputeDebugCS : public FGlobalShader
 	END_SHADER_PARAMETER_STRUCT()
 
 public:
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform); }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform); }
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -3610,7 +3692,7 @@ class FVisiblityRasterHWVS : public FGlobalShader
 	END_SHADER_PARAMETER_STRUCT()
 
 public:
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform); }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && !IsWebGPUShaderPlatform(Parameters.Platform); }
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -4654,20 +4736,34 @@ void DrawHitProxies(
 	}
 	else if (RenderMode == HairVisibilityRenderMode_PPLL)
 	{
+		const bool bUseBufferPPLL = IsWebGPUShaderPlatform(View.GetShaderPlatform());
+
 		// Linked list generation pass
-		FRDGTextureRef PPLLNodeCounterTexture;
-		FRDGTextureRef PPLLNodeIndexTexture;
-		FRDGBufferRef PPLLNodeDataBuffer;
-		AddHairVisibilityPPLLPass(GraphBuilder, &Scene, &View, MacroGroupDatas, Resolution, InstanceCullingManager, SceneDepthTexture, PPLLNodeCounterTexture, PPLLNodeIndexTexture, PPLLNodeDataBuffer);
+		FRDGTextureRef PPLLNodeCounterTexture = nullptr;
+		FRDGTextureRef PPLLNodeIndexTexture = nullptr;
+		FRDGBufferRef PPLLNodeCounterBuffer = nullptr;
+		FRDGBufferRef PPLLNodeIndexBuffer = nullptr;
+		FRDGBufferRef PPLLNodeDataBuffer = nullptr;
+		AddHairVisibilityPPLLPass(GraphBuilder, &Scene, &View, MacroGroupDatas, Resolution, InstanceCullingManager, SceneDepthTexture, PPLLNodeCounterTexture, PPLLNodeIndexTexture, PPLLNodeCounterBuffer, PPLLNodeIndexBuffer, PPLLNodeDataBuffer);
 
 		// Generate Tile data
-		check(PPLLNodeIndexTexture)
-		TileData = AddHairStrandsGenerateTilesPass(GraphBuilder, View, PPLLNodeIndexTexture);
+		if (bUseBufferPPLL)
+		{
+			check(PPLLNodeIndexBuffer);
+			TileData = AddHairStrandsGenerateTilesPass(GraphBuilder, View, Resolution, PPLLNodeIndexBuffer);
+		}
+		else
+		{
+			check(PPLLNodeIndexTexture);
+			TileData = AddHairStrandsGenerateTilesPass(GraphBuilder, View, PPLLNodeIndexTexture);
+		}
 
 		// Linked list sorting pass and compaction into common representation
 		FHairVisibilityControlPointIdCompactionCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FHairVisibilityControlPointIdCompactionCS::FParameters>();
-		PassParameters->PPLLCounter  = PPLLNodeCounterTexture;
-		PassParameters->PPLLNodeIndex= PPLLNodeIndexTexture;
+		PassParameters->PPLLCounter = PPLLNodeCounterTexture;
+		PassParameters->PPLLNodeIndex = PPLLNodeIndexTexture;
+		PassParameters->PPLLCounterBuffer = PPLLNodeCounterBuffer ? GraphBuilder.CreateSRV(PPLLNodeCounterBuffer) : nullptr;
+		PassParameters->PPLLNodeIndexBuffer = PPLLNodeIndexBuffer ? GraphBuilder.CreateSRV(PPLLNodeIndexBuffer) : nullptr;
 		PassParameters->PPLLNodeData = GraphBuilder.CreateSRV(PPLLNodeDataBuffer);
 		PassParameters->ViewTransmittanceTexture = nullptr;
 
@@ -5274,23 +5370,36 @@ void RenderHairStrandsVisibilityBuffer(
 				// This with up to width * height * GHairVisibilityPPLLGlobalMaxPixelNodeCount node total maximum.
 				// After we have that a node sorting pass happening and we finally output all the data once into the common compaction node list.
 
-				FRDGTextureRef PPLLNodeCounterTexture;
-				FRDGTextureRef PPLLNodeIndexTexture;
-				FRDGBufferRef PPLLNodeDataBuffer;
+				const bool bUseBufferPPLL = IsWebGPUShaderPlatform(View.GetShaderPlatform());
+				FRDGTextureRef PPLLNodeCounterTexture = nullptr;
+				FRDGTextureRef PPLLNodeIndexTexture = nullptr;
+				FRDGBufferRef PPLLNodeCounterBuffer = nullptr;
+				FRDGBufferRef PPLLNodeIndexBuffer = nullptr;
+				FRDGBufferRef PPLLNodeDataBuffer = nullptr;
 				FRDGTextureRef ViewZDepthTexture = SceneDepthTexture;
 
 				// Linked list generation pass
-				AddHairVisibilityPPLLPass(GraphBuilder, Scene, &View, MacroGroupDatas, Resolution, InstanceCullingManager, ViewZDepthTexture, PPLLNodeCounterTexture, PPLLNodeIndexTexture, PPLLNodeDataBuffer);
+				AddHairVisibilityPPLLPass(GraphBuilder, Scene, &View, MacroGroupDatas, Resolution, InstanceCullingManager, ViewZDepthTexture, PPLLNodeCounterTexture, PPLLNodeIndexTexture, PPLLNodeCounterBuffer, PPLLNodeIndexBuffer, PPLLNodeDataBuffer);
 
 				// Generate Tile data
-				check(PPLLNodeIndexTexture)
-				VisibilityData.TileData = AddHairStrandsGenerateTilesPass(GraphBuilder, View, PPLLNodeIndexTexture);
+				if (bUseBufferPPLL)
+				{
+					check(PPLLNodeIndexBuffer);
+					VisibilityData.TileData = AddHairStrandsGenerateTilesPass(GraphBuilder, View, Resolution, PPLLNodeIndexBuffer);
+				}
+				else
+				{
+					check(PPLLNodeIndexTexture);
+					VisibilityData.TileData = AddHairStrandsGenerateTilesPass(GraphBuilder, View, PPLLNodeIndexTexture);
+				}
 
 				// Linked list sorting pass and compaction into common representation
 				{
 					FHairVisibilityControlPointIdCompactionCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FHairVisibilityControlPointIdCompactionCS::FParameters>();
 					PassParameters->PPLLCounter  = PPLLNodeCounterTexture;
 					PassParameters->PPLLNodeIndex= PPLLNodeIndexTexture;
+					PassParameters->PPLLCounterBuffer = PPLLNodeCounterBuffer ? GraphBuilder.CreateSRV(PPLLNodeCounterBuffer) : nullptr;
+					PassParameters->PPLLNodeIndexBuffer = PPLLNodeIndexBuffer ? GraphBuilder.CreateSRV(PPLLNodeIndexBuffer) : nullptr;
 					PassParameters->PPLLNodeData = GraphBuilder.CreateSRV(PPLLNodeDataBuffer);
 					PassParameters->ViewTransmittanceTexture = nullptr;
 
@@ -5413,6 +5522,9 @@ void RenderHairStrandsVisibilityBuffer(
 				{
 					View.HairStrandsViewData.DebugData.PPLLData.NodeCounterTexture = PPLLNodeCounterTexture;
 					View.HairStrandsViewData.DebugData.PPLLData.NodeIndexTexture = PPLLNodeIndexTexture;
+					View.HairStrandsViewData.DebugData.PPLLData.NodeCounterBuffer = PPLLNodeCounterBuffer;
+					View.HairStrandsViewData.DebugData.PPLLData.NodeIndexBuffer = PPLLNodeIndexBuffer;
+					View.HairStrandsViewData.DebugData.PPLLData.Resolution = Resolution;
 					View.HairStrandsViewData.DebugData.PPLLData.NodeDataBuffer = PPLLNodeDataBuffer;
 				}
 			#endif

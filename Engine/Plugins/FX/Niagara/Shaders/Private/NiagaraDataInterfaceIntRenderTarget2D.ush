@@ -2,23 +2,76 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 float4				{ParameterName}_TextureSizeAndInvSize;
+#if WEBGPU_PROFILE
+RWStructuredBuffer<int>	{ParameterName}_RWBufferUAV;
+
+bool IsValidCoord_{ParameterName}(int X, int Y, out uint OutLinearIndex)
+{
+	const uint Width = uint({ParameterName}_TextureSizeAndInvSize.x);
+	const uint Height = uint({ParameterName}_TextureSizeAndInvSize.y);
+	if (uint(X) < Width && uint(Y) < Height)
+	{
+		OutLinearIndex = uint(Y) * Width + uint(X);
+		return true;
+	}
+	OutLinearIndex = 0u;
+	return false;
+}
+#else
 RWTexture2D<int>	{ParameterName}_RWTextureUAV;
+#endif
 
 void GetValue_{ParameterName}(int X, int Y, out int CurrValue)
 {
+#if WEBGPU_PROFILE
+	CurrValue = 0;
+	uint LinearIndex;
+	if (IsValidCoord_{ParameterName}(X, Y, LinearIndex))
+	{
+		InterlockedAdd({ParameterName}_RWBufferUAV[LinearIndex], 0, CurrValue);
+	}
+#else
 	CurrValue = {ParameterName}_RWTextureUAV[int2(X, Y)];
+#endif
 }
 
 void SetValue_{ParameterName}_UEImpureCall(in bool bExecute, int X, int Y, int Value)
 {
 	if ( bExecute )
 	{
+	#if WEBGPU_PROFILE
+		uint LinearIndex;
+		if (IsValidCoord_{ParameterName}(X, Y, LinearIndex))
+		{
+			int UnusedPrev;
+			InterlockedExchange({ParameterName}_RWBufferUAV[LinearIndex], Value, UnusedPrev);
+		}
+	#else
 		{ParameterName}_RWTextureUAV[int2(X, Y)] = Value;
+	#endif
 	}
 }
 
 void AtomicAdd_{ParameterName}_UEImpureCall(in bool bExecute, int X, int Y, int Amount, out int CurrValue, out int PrevValue)
 {
+#if WEBGPU_PROFILE
+	PrevValue = 0;
+	CurrValue = 0;
+	uint LinearIndex;
+	if (IsValidCoord_{ParameterName}(X, Y, LinearIndex))
+	{
+		if ( bExecute )
+		{
+			InterlockedAdd({ParameterName}_RWBufferUAV[LinearIndex], Amount, PrevValue);
+			CurrValue = PrevValue + Amount;
+		}
+		else
+		{
+			InterlockedAdd({ParameterName}_RWBufferUAV[LinearIndex], 0, PrevValue);
+			CurrValue = PrevValue;
+		}
+	}
+#else
 	if ( bExecute )
 	{
 		InterlockedAdd({ParameterName}_RWTextureUAV[int2(X, Y)], Amount, PrevValue);
@@ -29,10 +82,26 @@ void AtomicAdd_{ParameterName}_UEImpureCall(in bool bExecute, int X, int Y, int 
 		PrevValue = {ParameterName}_RWTextureUAV[int2(X, Y)];
 		CurrValue = PrevValue;
 	}
+#endif
 }
 
 void AtomicCompareAndExchange_{ParameterName}_UEImpureCall(in bool bExecute, int X, int Y, int ComparisonValue, int Value, out int OriginalValue)
 {
+#if WEBGPU_PROFILE
+	OriginalValue = 0;
+	uint LinearIndex;
+	if (IsValidCoord_{ParameterName}(X, Y, LinearIndex))
+	{
+		if ( bExecute )
+		{
+			InterlockedCompareExchange({ParameterName}_RWBufferUAV[LinearIndex], ComparisonValue, Value, OriginalValue);
+		}
+		else
+		{
+			InterlockedAdd({ParameterName}_RWBufferUAV[LinearIndex], 0, OriginalValue);
+		}
+	}
+#else
 	if ( bExecute )
 	{
 		InterlockedCompareExchange({ParameterName}_RWTextureUAV[int2(X, Y)], ComparisonValue, Value, OriginalValue);
@@ -41,10 +110,29 @@ void AtomicCompareAndExchange_{ParameterName}_UEImpureCall(in bool bExecute, int
 	{
 		OriginalValue = {ParameterName}_RWTextureUAV[int2(X, Y)];
 	}
+#endif
 }
 
 void AtomicMax_{ParameterName}_UEImpureCall(in bool bExecute, int X, int Y, int InValue, out int CurrValue, out int PrevValue)
 {
+#if WEBGPU_PROFILE
+	PrevValue = 0;
+	CurrValue = 0;
+	uint LinearIndex;
+	if (IsValidCoord_{ParameterName}(X, Y, LinearIndex))
+	{
+		if ( bExecute )
+		{
+			InterlockedMax({ParameterName}_RWBufferUAV[LinearIndex], InValue, PrevValue);
+			CurrValue = max(PrevValue, InValue);
+		}
+		else
+		{
+			InterlockedAdd({ParameterName}_RWBufferUAV[LinearIndex], 0, PrevValue);
+			CurrValue = PrevValue;
+		}
+	}
+#else
 	if ( bExecute )
 	{
 		InterlockedMax({ParameterName}_RWTextureUAV[int2(X, Y)], InValue, PrevValue);
@@ -55,10 +143,29 @@ void AtomicMax_{ParameterName}_UEImpureCall(in bool bExecute, int X, int Y, int 
 		PrevValue = {ParameterName}_RWTextureUAV[int2(X, Y)];
 		CurrValue = PrevValue;
 	}
+#endif
 }
 
 void AtomicMin_{ParameterName}_UEImpureCall(in bool bExecute, int X, int Y, int InValue, out int CurrValue, out int PrevValue)
 {
+#if WEBGPU_PROFILE
+	PrevValue = 0;
+	CurrValue = 0;
+	uint LinearIndex;
+	if (IsValidCoord_{ParameterName}(X, Y, LinearIndex))
+	{
+		if ( bExecute )
+		{
+			InterlockedMin({ParameterName}_RWBufferUAV[LinearIndex], InValue, PrevValue);
+			CurrValue = min(PrevValue, InValue);
+		}
+		else
+		{
+			InterlockedAdd({ParameterName}_RWBufferUAV[LinearIndex], 0, PrevValue);
+			CurrValue = PrevValue;
+		}
+	}
+#else
 	if ( bExecute )
 	{
 		InterlockedMin({ParameterName}_RWTextureUAV[int2(X, Y)], InValue, PrevValue);
@@ -69,6 +176,7 @@ void AtomicMin_{ParameterName}_UEImpureCall(in bool bExecute, int X, int Y, int 
 		PrevValue = {ParameterName}_RWTextureUAV[int2(X, Y)];
 		CurrValue = PrevValue;
 	}
+#endif
 }
 
 void GetRenderTargetSize_{ParameterName}(out int Width, out int Height)

@@ -166,7 +166,7 @@ void MarkPageFroxel(
 				if (LocalRectMask != 0u)
 				{
 					uint2 SubMaskAddress = PageTableLevelOffset.LevelTexelOffset * 2u + uint2(x, y);
-					InterlockedOr(OutPageReceiverMasks[SubMaskAddress], LocalRectMask);
+					VSMInterlockedOrPageReceiverMask(SubMaskAddress, LocalRectMask);
 				}
 			}
 		}

@@ -22,6 +22,7 @@ namespace UE::NNEHlslShaders::Internal
 		static const int32 THREADGROUP_SIZE{ 256 };
 		static const int32 VALUES_PER_THREAD{ 12 };
 		static const int32 INIT_THREADGROUP_SIZE{ 768 };
+		static const int32 EXTRACT_THREADGROUP_SIZE{ 256 };
 	};
 
 	struct FPartitionDescriptor
@@ -76,6 +77,73 @@ namespace UE::NNEHlslShaders::Internal
 			SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FPartitionDescriptor>, PartitionDescriptor)
 		END_SHADER_PARAMETER_STRUCT()
 
+		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& InParameters, FShaderCompilerEnvironment& OutEnvironment);
+	};
+
+	class NNEHLSLSHADERS_API TCumSumExtractPartialsCS : public FHlslShaderBase
+	{
+		DECLARE_GLOBAL_SHADER(TCumSumExtractPartialsCS);
+		SHADER_USE_PARAMETER_STRUCT(TCumSumExtractPartialsCS, FHlslShaderBase)
+
+		using FPermutationDomain = TShaderPermutationDomain<>;
+
+	public:
+
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(uint32, TotalCount)
+			SHADER_PARAMETER(uint32, NumExtractThreadGroups)
+			SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FPartitionDescriptor>, PartitionDescriptor)
+			SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float>, OutPartials)
+		END_SHADER_PARAMETER_STRUCT()
+
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters);
+		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& InParameters, FShaderCompilerEnvironment& OutEnvironment);
+	};
+
+	class NNEHLSLSHADERS_API TCumSumScanPartialsCS : public FHlslShaderBase
+	{
+		DECLARE_GLOBAL_SHADER(TCumSumScanPartialsCS);
+		SHADER_USE_PARAMETER_STRUCT(TCumSumScanPartialsCS, FHlslShaderBase)
+
+		using FPermutationDomain = TShaderPermutationDomain<>;
+
+	public:
+
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(uint32, NumThreadGroupsPerScan)
+			SHADER_PARAMETER(uint32, NumThreadGroupsY)
+			SHADER_PARAMETER(uint32, NumThreadGroupsZ)
+			SHADER_PARAMETER(uint32, NumScanValues)
+			SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<float>, Input)
+			SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float>, Output)
+			SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float>, OutBlockTotals)
+		END_SHADER_PARAMETER_STRUCT()
+
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters);
+		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& InParameters, FShaderCompilerEnvironment& OutEnvironment);
+	};
+
+	class NNEHLSLSHADERS_API TCumSumAddPartialsCS : public FHlslShaderBase
+	{
+		DECLARE_GLOBAL_SHADER(TCumSumAddPartialsCS);
+		SHADER_USE_PARAMETER_STRUCT(TCumSumAddPartialsCS, FHlslShaderBase)
+
+		using FPermutationDomain = TShaderPermutationDomain<>;
+
+	public:
+
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(uint32, NumThreadGroupsPerScan)
+			SHADER_PARAMETER(uint32, NumThreadGroupsY)
+			SHADER_PARAMETER(uint32, NumThreadGroupsZ)
+			SHADER_PARAMETER(uint32, NumScanValues)
+			SHADER_PARAMETER(uint32, AxisStride)
+			SHADER_PARAMETER(uint32, bContiguousScans)
+			SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<float>, PartialPrefixes)
+			SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float>, Output)
+		END_SHADER_PARAMETER_STRUCT()
+
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters);
 		static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& InParameters, FShaderCompilerEnvironment& OutEnvironment);
 	};
 } // UE::NNEHlslShaders::Internal

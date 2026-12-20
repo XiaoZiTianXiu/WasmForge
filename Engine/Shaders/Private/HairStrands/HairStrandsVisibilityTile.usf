@@ -12,6 +12,7 @@
 
 #if SHADER_TILE_GENERATION
 int2 BufferResolution;
+uint2 InputBufferResolution;
 uint bUintTexture;
 uint bForceOutputAllTiles;
 float TransmittanceThreshold;
@@ -20,6 +21,8 @@ uint IntCoverageThreshold;
 Texture2D<float> InputFloatTexture;
 #elif PERMUTATION_INPUT_TYPE == 1
 Texture2D<uint> InputUintTexture;
+#elif PERMUTATION_INPUT_TYPE == 2
+StructuredBuffer<uint> InputUintBuffer;
 #else
 	#error Input type not defined
 #endif
@@ -67,6 +70,13 @@ void TileMainCS(uint2 DispatchThreadId : SV_DispatchThreadID, uint LinearIndex :
 			const uint Coverage = InputUintTexture.Load(uint3(PixelCoord, 0));
 			fHair = Coverage >= IntCoverageThreshold;
 			pHair = Coverage > 0;//&& Coverage < IntCoverageThreshold; //this is now consistent with non-int branch below
+		}
+		#elif PERMUTATION_INPUT_TYPE == 2
+		{
+			// WebGPU PPLL node head buffer uses 1-based node pointers (0u == empty pixel).
+			const uint NodeHead = all(PixelCoord < InputBufferResolution) ? InputUintBuffer[PixelCoord.y * InputBufferResolution.x + PixelCoord.x] : 0u;
+			fHair = false;
+			pHair = NodeHead != 0u;
 		}
 		#endif
 	}

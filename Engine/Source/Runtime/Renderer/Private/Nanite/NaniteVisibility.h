@@ -8,6 +8,20 @@
 
 struct FNaniteVisibilityQuery;
 
+struct FNaniteVisibilityViewDistanceInfo
+{
+	FVector CullingOrigin = FVector::ZeroVector;
+	float MaxDrawDistanceScale = 1.0f;
+	float ViewDistanceScale = 1.0f;
+	float MinScreenBoundsRadiusSq = 0.0f;
+	float MinScreenBoundsIgnoreDistance = 0.0f;
+	float MinScreenBoundsSphereRadiusCutoff = 1.0f;
+	float MaxProjScaleSq = 1.0f;
+	bool bAllowDistanceCulling = false;
+	bool bDistanceCullToSphereEdge = true;
+	bool bCullAllFoliage = false;
+};
+
 class FNaniteVisibilityResults
 {
 	friend class FNaniteVisibility;
@@ -126,7 +140,8 @@ public:
 		const TConstArrayView<FConvexVolume>& ViewList,
 		const class FNaniteRasterPipelines* RasterPipelines,
 		const class FNaniteShadingPipelines* ShadingPipelines,
-		const UE::Tasks::FTask& PrerequisiteTask = {}
+		const UE::Tasks::FTask& PrerequisiteTask = {},
+		const TConstArrayView<FNaniteVisibilityViewDistanceInfo>& ViewDistanceInfos = {}
 	);
 
 	PrimitiveRasterBinType*   GetRasterBinReferences(const FPrimitiveSceneInfo* SceneInfo);

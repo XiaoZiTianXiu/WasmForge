@@ -3,6 +3,7 @@
 
 #include "NNEHlslShadersConvWinogradOutputCS.h"
 
+#include "DataDrivenShaderPlatformInfo.h"
 #include "NNEHlslShadersTypeHelper.h"
 #include "NNE.h"
 #include "ShaderCompilerCore.h"
@@ -17,7 +18,12 @@ namespace UE::NNEHlslShaders::Internal
 		}
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 		ENNEShaderDataType DataType = PermutationVector.Get<FConvWinogradOutputCS::FDataType>();
-		return DataType == ENNEShaderDataType::FLOAT16 || DataType == ENNEShaderDataType::FLOAT32;
+		if (DataType == ENNEShaderDataType::FLOAT16)
+		{
+			return FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) != ERHIFeatureSupport::Unsupported
+				&& !IsWebGPUShaderPlatform(Parameters.Platform);
+		}
+		return DataType == ENNEShaderDataType::FLOAT32;
 	}
 
 	void FConvWinogradOutputCS::ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& InParameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -28,7 +34,10 @@ namespace UE::NNEHlslShaders::Internal
 
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE_X"), FConvWinogradOutputConstants::THREADGROUP_SIZE_X);
 		FGlobalShader::ModifyCompilationEnvironment(InParameters, OutEnvironment);
-		OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		if (DataType == ENNEShaderDataType::FLOAT16)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		}
 	}
 
 	IMPLEMENT_GLOBAL_SHADER(FConvWinogradOutputCS, "/NNEHlslShaders/NNEHlslShadersConvWinogradOutput.usf", "ConvWinogradOutput", SF_Compute);

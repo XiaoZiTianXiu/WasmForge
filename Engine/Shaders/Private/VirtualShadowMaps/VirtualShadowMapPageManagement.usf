@@ -78,6 +78,26 @@ uint MipMask4x4(uint Mask4x4, uint2 FracPos)
 Texture2D<uint> InPageFlags;
 Texture2D<uint> InPageReceiverMasks;
 
+#if VSM_EMULATED_TEXTURE_ATOMICS
+RWStructuredBuffer<uint> OutPageFlagsMipLinear;
+RWStructuredBuffer<uint> OutPageReceiverMasksMipLinear;
+uint4 PageFlagsMipOffsets[2];
+uint4 PageFlagsMipStrides[2];
+uint4 PageReceiverMasksMipOffsets[2];
+uint4 PageReceiverMasksMipStrides[2];
+
+bool ProcessMipLevelLinear(uint Flag, FVSMPageOffset PageOffset, uint HMipLevel)
+{
+	uint2 MipTexelAddress = PageOffset.TexelAddress >> HMipLevel;
+	uint MipSlot = HMipLevel - 1u;
+	uint LinearIdx = VSMGetMipPackedOffset(PageFlagsMipOffsets, MipSlot)
+		+ VSMPageTableLinearIndex(MipTexelAddress, VSMGetMipPackedStride(PageFlagsMipStrides, MipSlot));
+
+	uint PreviousValue = 0;
+	InterlockedOr(OutPageFlagsMipLinear[LinearIdx], Flag, PreviousValue);
+	return PreviousValue == Flag;
+}
+#else
 // The NUM_MIP_LEVELS includes the base level, which is not included in the UAV array
 #if VSM_MAX_MIP_LEVELS > 1
 RWTexture2D<uint> OutPageReceiverMaskMips_0; // Mip 1
@@ -119,6 +139,7 @@ bool ProcessMipLevel(RWTexture2D<uint> OutPageFlagMip, uint Flag, FVSMPageOffset
 	// If this was already the value for this HMip, then whoever did that will continue up the hierarhcy.
 	return PreviousValue == Flag;
 }
+#endif // VSM_EMULATED_TEXTURE_ATOMICS
 
 
 bool IntersectMask8x8(uint4 Mask2x2, uint2 Min, uint2 Max)
@@ -157,6 +178,17 @@ bool IntersectMask8x8(uint4 Mask2x2, uint2 Min, uint2 Max)
 }
 
 
+#if VSM_EMULATED_TEXTURE_ATOMICS
+void ProcessMaskMip4x4Linear(uint MipSlot, inout uint Mask4x4, inout uint2 MaskAddress)
+{
+	Mask4x4 = MipMask4x4(Mask4x4, MaskAddress & 1u);
+	MaskAddress = MaskAddress >> 1u;
+	uint LinearIdx = VSMGetMipPackedOffset(PageReceiverMasksMipOffsets, MipSlot)
+		+ VSMPageTableLinearIndex(MaskAddress, VSMGetMipPackedStride(PageReceiverMasksMipStrides, MipSlot));
+	uint PrevMask = 0u;
+	InterlockedOr(OutPageReceiverMasksMipLinear[LinearIdx], Mask4x4, PrevMask);
+}
+#else
 void ProcessMaskMip4x4(RWTexture2D<uint> OutPageReceiverMaskMip, inout uint Mask4x4, inout uint2 MaskAddress)
 {
 	Mask4x4 = MipMask4x4(Mask4x4, MaskAddress & 1u);
@@ -164,6 +196,7 @@ void ProcessMaskMip4x4(RWTexture2D<uint> OutPageReceiverMaskMip, inout uint Mask
 	uint PrevMask = 0u;
 	InterlockedOr(OutPageReceiverMaskMip[MaskAddress], Mask4x4, PrevMask);
 }
+#endif
 
 // Gather a 2x2 footprint given the upper-left coordinate
 uint4 GatherReceiverMask(uint2 TexelCoord)
@@ -241,10 +274,17 @@ void GenerateHierarchicalPageFlags(uint ThreadId : SV_DispatchThreadID)
 // NOTE: returns when done!
 		bool bDone = false;
 		// Slot L is mip L+1 of PageFlags; it exists iff VSM_MAX_MIP_LEVELS > L+2
+#if VSM_EMULATED_TEXTURE_ATOMICS
+#define PROCESS_LEVEL(_Level_) \
+		if (_Level_ < MaxHLevel && !bDone) { \
+			bDone = ProcessMipLevelLinear(Flag, GlobalPageTableEntryIndex, _Level_ + 1); \
+		}
+#else
 #define PROCESS_LEVEL(_Level_) \
 		if (_Level_ < MaxHLevel && !bDone) { \
 			bDone = ProcessMipLevel(OutPageFlagMips_##_Level_, Flag, GlobalPageTableEntryIndex, _Level_ + 1);	\
 		}
+#endif
 
 		PROCESS_LEVEL(0);
 #if VSM_MAX_MIP_LEVELS > 3
@@ -279,6 +319,33 @@ void GenerateHierarchicalPageFlags(uint ThreadId : SV_DispatchThreadID)
 			//   Store back
 			MaskAddress = MaskAddress >> 1u;
 			uint PreviousMask4x4 = 0u;
+#if VSM_EMULATED_TEXTURE_ATOMICS
+			{
+				uint LinearIdx = VSMGetMipPackedOffset(PageReceiverMasksMipOffsets, 0u)
+					+ VSMPageTableLinearIndex(MaskAddress, VSMGetMipPackedStride(PageReceiverMasksMipStrides, 0u));
+				InterlockedOr(OutPageReceiverMasksMipLinear[LinearIdx], Mask4x4, PreviousMask4x4);
+			}
+			// 2. propagate upwards, at this point it is all self-similar as we shrink a 4x4 -> 2x2 word and store back
+			// Slot L is mip L+1 of PageReceiverMasks; it exists iff VSM_MAX_MIP_LEVELS > L+1
+#if VSM_MAX_MIP_LEVELS > 2
+			ProcessMaskMip4x4Linear(1u, Mask4x4, MaskAddress);
+#endif
+#if VSM_MAX_MIP_LEVELS > 3
+			ProcessMaskMip4x4Linear(2u, Mask4x4, MaskAddress);
+#endif
+#if VSM_MAX_MIP_LEVELS > 4
+			ProcessMaskMip4x4Linear(3u, Mask4x4, MaskAddress);
+#endif
+#if VSM_MAX_MIP_LEVELS > 5
+			ProcessMaskMip4x4Linear(4u, Mask4x4, MaskAddress);
+#endif
+#if VSM_MAX_MIP_LEVELS > 6
+			ProcessMaskMip4x4Linear(5u, Mask4x4, MaskAddress);
+#endif
+#if VSM_MAX_MIP_LEVELS > 7
+			ProcessMaskMip4x4Linear(6u, Mask4x4, MaskAddress);
+#endif
+#else
 			InterlockedOr(OutPageReceiverMaskMips_0[MaskAddress], Mask4x4, PreviousMask4x4);
 			// early out if PreviousMask4x4 == Mask4x4? Will it ever?
 
@@ -301,6 +368,7 @@ void GenerateHierarchicalPageFlags(uint ThreadId : SV_DispatchThreadID)
 #endif
 #if VSM_MAX_MIP_LEVELS > 7
 			ProcessMaskMip4x4(OutPageReceiverMaskMips_6, Mask4x4, MaskAddress);
+#endif
 #endif
 		}
 #endif // VSM_MAX_MIP_LEVELS > 1
@@ -473,8 +541,26 @@ void PropagateMappedMips(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 #ifdef PropagateFilterableRequestsCS
 
+#if VSM_EMULATED_TEXTURE_ATOMICS
+RWStructuredBuffer<uint> InOutPageRequestFlagsLinear;
+RWStructuredBuffer<uint> InOutPageReceiverMasksLinear;
+uint2 PageRequestFlagsLinearSize;
+uint2 PageReceiverMasksLinearSize;
+
+uint4 GatherPageTableRWLinear(uint2 TexelCoord)
+{
+	uint4 TexelRect = uint4(TexelCoord.xy, TexelCoord.xy + uint2(1u, 1u));
+	return uint4(
+		InOutPageReceiverMasksLinear[VSMPageTableLinearIndex(TexelRect.xw, PageReceiverMasksLinearSize.x)],
+		InOutPageReceiverMasksLinear[VSMPageTableLinearIndex(TexelRect.zw, PageReceiverMasksLinearSize.x)],
+		InOutPageReceiverMasksLinear[VSMPageTableLinearIndex(TexelRect.zy, PageReceiverMasksLinearSize.x)],
+		InOutPageReceiverMasksLinear[VSMPageTableLinearIndex(TexelRect.xy, PageReceiverMasksLinearSize.x)]
+	);
+}
+#else
 RWTexture2D<uint> InOutPageRequestFlags;
 RWTexture2D<uint> InOutPageReceiverMasks;
+#endif
 
 struct FRequestPropagator
 {
@@ -505,14 +591,22 @@ struct FRequestPropagator
 					// There's some redundant work of course, but this shader is pretty cheap overall
 
 					FVSMPageOffset Page0Offset = CalcPageOffset(Setup.VirtualShadowMapHandle, 0, Level0Page);
+#if VSM_EMULATED_TEXTURE_ATOMICS
+					uint Page0Flags = InOutPageRequestFlagsLinear[VSMPageTableLinearIndex(Page0Offset.GetResourceAddress(), PageRequestFlagsLinearSize.x)];
+#else
 					uint Page0Flags = InOutPageRequestFlags[Page0Offset.GetResourceAddress()];
+#endif
 
 					uint Mask4x4 = 0u;
 					if (ProjectionData.bUseReceiverMask)
 					{
 						uint2 MaskAddress = Page0Offset.GetResourceAddress() * 2u;
 						// 1. load 2x2 mask from level 0
+#if VSM_EMULATED_TEXTURE_ATOMICS
+						uint4 Mask8x8 = GatherPageTableRWLinear(MaskAddress);
+#else
 						uint4 Mask8x8 = GatherPageTableRW(InOutPageReceiverMasks, MaskAddress); 
+#endif
 						//   construct 4x4 mask
 						Mask4x4 = MipMask8x8(Mask8x8);
 					}
@@ -540,14 +634,22 @@ struct FRequestPropagator
 								FVSMPageOffset LevelPageOffset = CalcPageOffset(ClipmapLevelHandle, 0, uint2(LevelPage));
 								uint PrevFlags = 0u;
 								uint2 PageTableAddress = LevelPageOffset.GetResourceAddress();
+#if VSM_EMULATED_TEXTURE_ATOMICS
+								InterlockedOr(InOutPageRequestFlagsLinear[VSMPageTableLinearIndex(PageTableAddress, PageRequestFlagsLinearSize.x)], VSM_FLAG_SECONDARY_REQUEST | VSM_FLAG_DETAIL_GEOMETRY, PrevFlags);
+#else
 								InterlockedOr(InOutPageRequestFlags[LevelPageOffset.GetResourceAddress()], VSM_FLAG_SECONDARY_REQUEST | VSM_FLAG_DETAIL_GEOMETRY, PrevFlags);
+#endif
 								bool bResultUnchanged = (PrevFlags & VSM_FLAG_SECONDARY_REQUEST) != 0u;
 
 								if (ProjectionData.bUseReceiverMask)
 								{
 									uint2 PageTableMaskAddress = PageTableAddress * 2u + FractPage;
 									uint PrevMask = 0u;
+#if VSM_EMULATED_TEXTURE_ATOMICS
+									InterlockedOr(InOutPageReceiverMasksLinear[VSMPageTableLinearIndex(PageTableMaskAddress, PageReceiverMasksLinearSize.x)], Mask4x4, PrevMask);
+#else
 									InterlockedOr(InOutPageReceiverMasks[PageTableMaskAddress], Mask4x4, PrevMask);
+#endif
 									bResultUnchanged = bResultUnchanged && PrevMask == Mask4x4;
 
 									Mask4x4 = MipMask4x4(Mask4x4, FractPage);

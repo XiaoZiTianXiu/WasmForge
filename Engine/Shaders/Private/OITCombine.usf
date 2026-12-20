@@ -16,14 +16,17 @@
 #include "ColorMap.ush"
 
 int2 Resolution;
-uint MaxSideSampleCount;
 uint MaxSampleCount;
-uint Method;
 uint PassType;
+
+#if SHADER_OIT_COMBINE || (SHADER_OIT_DEBUG && !WEBGPU_PROFILE)
+uint MaxSideSampleCount;
+uint Method;
 uint SupportedPass;
 
 Texture2DArray<uint> SampleDataTexture;
 Texture2D<uint>	SampleCountTexture;
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Combine
@@ -114,6 +117,139 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 #endif // SHADER_OIT_COMBINE
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+// Combine (WebGPU 32-bit Buffer-Atomic PPLL Fullscreen Resolve PS)
+
+#if SHADER_OIT_COMBINE_PPLL
+
+#define MAX_PPLL_WALK 24u
+#define MAX_PPLL_SAMPLE_COUNT 8u
+
+int2 OITBufferExtent;
+uint OITMaxNodes;
+
+StructuredBuffer<uint> OITHeadPointer;
+StructuredBuffer<uint4> OITNodeBuffer;
+
+void MainPS(
+	in float4 SvPosition : SV_Position
+#if PERMUTATION_MODULATE
+	, out float4 OutLighting      : SV_Target0
+	, out float4 OutTransmittance : SV_Target1
+#else
+	, out float4 OutAddColor      DUAL_SOURCE_BLENDING_SLOT(0) : SV_Target0
+	, out float4 OutMultiplyColor DUAL_SOURCE_BLENDING_SLOT(1) : SV_Target1
+#endif
+)
+{
+#if PERMUTATION_MODULATE
+	OutLighting = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	OutTransmittance = float4(1.0f, 1.0f, 1.0f, 1.0f);
+#else
+	OutAddColor = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	OutMultiplyColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
+#endif
+
+	const uint2 PixelCoord = uint2(SvPosition.xy);
+	if (any(PixelCoord >= uint2(Resolution)) || any(PixelCoord >= uint2(OITBufferExtent)))
+	{
+		discard;
+		return;
+	}
+
+	const uint LinearPix = PixelCoord.y * uint(OITBufferExtent.x) + PixelCoord.x;
+	uint NodePtr = OITHeadPointer[LinearPix];
+	if (NodePtr == OIT_PPLL_NULL)
+	{
+		discard;
+		return;
+	}
+
+	FOITSample Samples[MAX_PPLL_SAMPLE_COUNT];
+	const uint EffectiveMaxSamples = clamp(MaxSampleCount, 1u, MAX_PPLL_SAMPLE_COUNT);
+
+	UNROLL
+	for (uint InitIt = 0u; InitIt < MAX_PPLL_SAMPLE_COUNT; ++InitIt)
+	{
+		Samples[InitIt].Color = float3(0.0f, 0.0f, 0.0f);
+		Samples[InitIt].Depth = 1e28f;
+		Samples[InitIt].Trans = float3(1.0f, 1.0f, 1.0f);
+		Samples[InitIt].Pad = 0.0f;
+	}
+
+	uint SampleCount = 0u;
+	uint WalkCount = 0u;
+	while (NodePtr != OIT_PPLL_NULL && WalkCount < MAX_PPLL_WALK)
+	{
+		const uint NodeIdx = NodePtr - 1u;
+		if (NodeIdx >= OITMaxNodes)
+		{
+			break;
+		}
+
+		const uint4 RawNode = OITNodeBuffer[NodeIdx];
+		NodePtr = RawNode.w;
+		++WalkCount;
+
+		FOITSample Current = UnpackOITSample(RawNode.xyz);
+
+		// Insertion sort nearest EffectiveMaxSamples front-to-back (smaller linear scene depth = closer).
+		const uint InsertLimit = min(SampleCount, EffectiveMaxSamples);
+		for (uint Slot = 0u; Slot < InsertLimit; ++Slot)
+		{
+			if (Current.Depth < Samples[Slot].Depth)
+			{
+				OITSwap(Samples[Slot], Current);
+			}
+		}
+
+		if (SampleCount < EffectiveMaxSamples)
+		{
+			Samples[SampleCount] = Current;
+			++SampleCount;
+		}
+		else
+		{
+			// Conservative overflow merge into the farthest kept slot (Samples[LastSlot] is closer than Current).
+			const uint LastSlot = EffectiveMaxSamples - 1u;
+			Samples[LastSlot].Color = Samples[LastSlot].Color + Samples[LastSlot].Trans * Current.Color;
+			Samples[LastSlot].Trans = saturate(Samples[LastSlot].Trans * Current.Trans);
+		}
+	}
+
+	if (SampleCount == 0u)
+	{
+		discard;
+		return;
+	}
+
+	// Combine all kept samples front-to-back.
+	float3 FinalColor = float3(0.0f, 0.0f, 0.0f);
+	float3 Transmittance = float3(1.0f, 1.0f, 1.0f);
+	for (uint CompIt = 0u; CompIt < SampleCount; ++CompIt)
+	{
+		FinalColor += Samples[CompIt].Color * Transmittance;
+		Transmittance = saturate(Transmittance * Samples[CompIt].Trans);
+	}
+
+#if PERMUTATION_MODULATE
+	// Match the ROV compute path: ComposeSeparateTranslucency multiplies the background by BOTH the color
+	// target's alpha and the modulate rgb, so with a modulate target the attenuation lives in OutTransmittance.rgb
+	// alone and alpha passes the background through.
+	OutLighting = float4(FinalColor, 1.0f);
+	OutTransmittance = float4(Transmittance, 1.0f);
+#else
+	const float AdjustedAlpha = saturate(dot(Transmittance, float3(1.0f, 1.0f, 1.0f) / 3.0f));
+	// Hardware dual-source blending:
+	//   Dst.rgb = Src0.rgb * 1 + Dst.rgb * Src1.rgb = FinalColor + Dst.rgb * Transmittance
+	//   Dst.a   = Src0.a   * 1 + Dst.a   * Src1.a   = (Separate ? AdjustedAlpha : Dst.a)
+	const bool bIsSeparate = (PassType == OIT_PASS_SEPARATE);
+	OutAddColor = float4(FinalColor, bIsSeparate ? AdjustedAlpha : 0.0f);
+	OutMultiplyColor = float4(Transmittance, bIsSeparate ? 0.0f : 1.0f);
+#endif
+}
+#endif // SHADER_OIT_COMBINE_PPLL
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
 // Debug
 
 #if SHADER_OIT_DEBUG
@@ -121,6 +257,20 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 #include "ShaderPrint.ush"
 
 int2 CursorCoord;
+
+#if WEBGPU_PROFILE
+#define MAX_PPLL_DEBUG_WALK 24u
+
+int2 OITBufferExtent;
+uint OITMaxNodes;
+uint MaxSideSampleCount;
+uint Method;
+uint SupportedPass;
+
+StructuredBuffer<uint> OITHeadPointer;
+StructuredBuffer<uint> OITNodeCounter;
+StructuredBuffer<uint4> OITNodeBuffer;
+#endif
 
 void WriteEnable(inout FShaderPrintContext Context, bool bEnable)
 {
@@ -140,6 +290,86 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	if (all(DispatchThreadId == 0) && all(CursorCoord > 0) && all(CursorCoord < Resolution-1))
 	{
 		const uint2 PixelCoord	= CursorCoord;
+#if WEBGPU_PROFILE
+		const uint TotalNodeCount = OITNodeCounter[0];
+		uint NodePtr = all(PixelCoord < uint2(OITBufferExtent))
+			? OITHeadPointer[PixelCoord.y * uint(OITBufferExtent.x) + PixelCoord.x]
+			: OIT_PPLL_NULL;
+
+		// Global info
+		{
+			FShaderPrintContext Context = InitShaderPrintContext(true, uint2(50, 80));
+
+			Print(Context, TEXT("Method          : Buffer-Atomic PPLL"), FontOrange);
+			Newline(Context);
+
+			Print(Context, TEXT("Max Sample Count: "), FontWhite);
+			Print(Context, MaxSampleCount, FontYellow);
+			Newline(Context);
+
+			FFontColor PoolColor = FontEmerald;
+			if (TotalNodeCount > OITMaxNodes)
+			{
+				PoolColor = FontRed;
+			}
+			Print(Context, TEXT("PPLL Nodes      : "), FontWhite);
+			Print(Context, TotalNodeCount, PoolColor);
+			Print(Context, TEXT(" / "), FontWhite);
+			Print(Context, OITMaxNodes, PoolColor);
+			Newline(Context);
+
+			Print(Context, TEXT("Current Pass    : "), FontWhite);
+			if (!!(PassType & OIT_PASS_REGULAR))
+			{
+				Print(Context, TEXT("Regular Translucency"), FontYellow);
+			}
+			else if (!!(PassType & OIT_PASS_SEPARATE))
+			{
+				Print(Context, TEXT("Separate Translucency"), FontYellow);
+			}
+			Newline(Context);
+
+			Print(Context, TEXT("Transp. Regular : "), FontWhite); WriteEnable(Context, (SupportedPass & OIT_PASS_REGULAR) > 0);
+			Newline(Context);
+
+			Print(Context, TEXT("Transp. Separate: "), FontWhite); WriteEnable(Context, (SupportedPass & OIT_PASS_SEPARATE) > 0);
+			Newline(Context);
+		}
+
+		FShaderPrintContext Context = InitShaderPrintContext(true, PixelCoord);
+
+		Print(Context, TEXT("Pixel Coord.: "), FontWhite);
+		Print(Context, PixelCoord, FontYellow);
+		Newline(Context);
+
+		uint WalkCount = 0u;
+		while (NodePtr != OIT_PPLL_NULL && WalkCount < MAX_PPLL_DEBUG_WALK)
+		{
+			const uint NodeIdx = NodePtr - 1u;
+			if (NodeIdx >= OITMaxNodes)
+			{
+				break;
+			}
+
+			const uint4 RawNode = OITNodeBuffer[NodeIdx];
+			NodePtr = RawNode.w;
+			++WalkCount;
+
+			const FOITSample Sample = UnpackOITSample(RawNode.xyz);
+
+			Print(Context, TEXT("Depth "), FontYellow);
+			Print(Context, Sample.Depth, FontYellow);
+			Newline(Context);
+
+			Print(Context, TEXT("Color "), FontEmerald);
+			Print(Context, Sample.Color, InitFontColor(Sample.Color));
+			Newline(Context);
+
+			Print(Context, TEXT("Trans."), FontOrange);
+			Print(Context, Sample.Trans, InitFontColor(Sample.Trans));
+			Newline(Context);
+		}
+#else
 		uint  SampleCount		= SampleCountTexture.Load(uint3(PixelCoord, 0));
 		uint2 SampleBaseCoord	= PixelCoord * MaxSideSampleCount;
 		
@@ -230,6 +460,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			Print(Context, Sample.Trans, InitFontColor(Sample.Trans));
 			Newline(Context);
 		}
+#endif // WEBGPU_PROFILE
 	}
 }
 #endif

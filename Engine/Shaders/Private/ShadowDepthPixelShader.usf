@@ -101,7 +101,12 @@ void Main(
 		uint2 pAddress = Page.PhysicalAddress * VSM_PAGE_SIZE + (vAddress & VSM_PAGE_SIZE_MASK);
 		// If requested, render to the static page
 		const int ArrayIndex = PageInfo.bStaticPage ? GetVirtualShadowMapStaticArrayIndex() : 0;
+#if VSM_EMULATED_TEXTURE_ATOMICS
+		const uint ByteAddress = VSMPhysicalPoolLinearIndex( uint3( pAddress, ArrayIndex ), uint2( PassStruct.PhysicalPoolSize ) ) * 4u;
+		PassStruct.OutDepthBufferArrayLinear.InterlockedMax( ByteAddress, asuint( DeviceZ ) );
+#else
 		InterlockedMax( PassStruct.OutDepthBufferArray[ uint3( pAddress, ArrayIndex ) ], asuint( DeviceZ ) );
+#endif
 	}
 #endif
 }

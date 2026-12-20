@@ -333,12 +333,15 @@ struct FHairStrandsDebugData
 	{
 		FRDGTextureRef	NodeCounterTexture = nullptr;
 		FRDGTextureRef	NodeIndexTexture = nullptr;
+		FRDGBufferRef	NodeCounterBuffer = nullptr;
+		FRDGBufferRef	NodeIndexBuffer = nullptr;
+		FIntPoint		Resolution = FIntPoint::ZeroValue;
 		FRDGBufferRef	NodeDataBuffer = nullptr;
 	} PPLLData;
 
 	bool IsPPLLDataValid() const 
 	{ 
-		return PPLLData.NodeCounterTexture && PPLLData.NodeIndexTexture && PPLLData.NodeDataBuffer;
+		return ((PPLLData.NodeCounterTexture && PPLLData.NodeIndexTexture) || (PPLLData.NodeCounterBuffer && PPLLData.NodeIndexBuffer)) && PPLLData.NodeDataBuffer;
 	}
 
 	// Instance cull data

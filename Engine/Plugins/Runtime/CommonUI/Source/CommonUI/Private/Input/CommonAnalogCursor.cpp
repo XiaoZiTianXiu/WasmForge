@@ -709,7 +709,7 @@ bool FCommonAnalogCursor::IsGameViewportInFocusPathWithoutCapture() const
 			const bool bBypassCaptureCheck = bIsInGameInputMode && IsUsingVirtualPointer();
 			if (SlateUser && (bBypassCaptureCheck || !SlateUser->DoesWidgetHaveCursorCapture(GameViewportWidget)))
 			{
-#if PLATFORM_DESKTOP
+#if PLATFORM_DESKTOP || PLATFORM_WASM
 				// Not captured - is it in the focus path?
 				return SlateUser->IsWidgetInFocusPath(GameViewportWidget);
 #else

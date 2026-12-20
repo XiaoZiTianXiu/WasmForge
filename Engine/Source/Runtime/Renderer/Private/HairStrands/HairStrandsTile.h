@@ -44,6 +44,12 @@ FHairStrandsTiles AddHairStrandsGenerateTilesPass(
 FHairStrandsTiles AddHairStrandsGenerateTilesPass(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo& View,
+	const FIntPoint& Resolution,
+	FRDGBufferRef InputUintBuffer);
+
+FHairStrandsTiles AddHairStrandsGenerateTilesPass(
+	FRDGBuilder& GraphBuilder,
+	const FViewInfo& View,
 	const FIntPoint& Extent);
 
 void AddHairStrandsTileClearPass(

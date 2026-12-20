@@ -54,8 +54,13 @@ Buffer<uint> TileCountBuffer;
 Buffer<uint2> TileDataBuffer;
 
 int2 TileCountXY;
+#if WEBGPU_PROFILE
+StructuredBuffer<uint> PPLLCounterBuffer;
+StructuredBuffer<uint> PPLLNodeIndexBuffer;
+#else
 Texture2D<uint> PPLLCounter;
 Texture2D<uint> PPLLNodeIndex;
+#endif
 StructuredBuffer<FPackedHairVisPPLL> PPLLNodeData;
 
 
@@ -76,10 +81,18 @@ void MainCS(
 	const uint2 TileCoord = TileDataBuffer[LinearIndex];
 	const uint2 PixelCoord = TileCoord * TileSize + GroupThreadId.xy;
 
+#if WEBGPU_PROFILE
+	const bool bInBounds = all(PixelCoord < uint2(OutputResolution));
+	const uint FirstNodePtr = bInBounds ? PPLLNodeIndexBuffer[PixelCoord.y * uint(OutputResolution.x) + PixelCoord.x] : 0u;
+	float PixelCoverage = 0;
+
+	const bool bExecute = FirstNodePtr != 0u && bInBounds;
+#else
 	const uint FirstNodeIndex = PPLLNodeIndex[PixelCoord];
 	float PixelCoverage = 0;
 	
 	const bool bExecute = FirstNodeIndex != 0xFFFFFFFF && all(PixelCoord < uint2(OutputResolution));
+#endif
 
 	uint SortedIndex[PPLL_MAX_RENDER_NODE_COUNT];
 	float SortedDepth[PPLL_MAX_RENDER_NODE_COUNT];
@@ -94,9 +107,16 @@ void MainCS(
 	{
 		//////////
 		// First pass: sort PPLL element into nodes we are going to render
+#if WEBGPU_PROFILE
+		uint NodePtr = FirstNodePtr;
+		while (NodePtr != 0u)
+		{
+			const uint NodeIndex = NodePtr - 1u;
+#else
 		uint NodeIndex = FirstNodeIndex;
 		while (NodeIndex != 0xFFFFFFFF)
 		{
+#endif
 			const FPackedHairVisPPLL PackedHairVis = PPLLNodeData[NodeIndex];
 			const FHairVis HairVis = UnpackHairVisPPLL(PackedHairVis);
 
@@ -135,7 +155,11 @@ void MainCS(
 				PixelNodeCount++;
 			}
 
+#if WEBGPU_PROFILE
+			NodePtr = PackedHairVis.NextNodeIndex;
+#else
 			NodeIndex = PackedHairVis.NextNodeIndex;
+#endif
 		}
 	}
 

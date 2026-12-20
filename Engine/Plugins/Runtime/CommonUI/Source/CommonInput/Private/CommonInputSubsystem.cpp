@@ -550,7 +550,7 @@ void UCommonInputSubsystem::ShouldShowInputKeysChanged(IConsoleVariable* Var)
 
 bool UCommonInputSubsystem::PlatformSupportsHardwareCursor() const
 {
-#if PLATFORM_DESKTOP
+#if PLATFORM_DESKTOP || PLATFORM_WASM
 	return true;
 #else
 	return false;

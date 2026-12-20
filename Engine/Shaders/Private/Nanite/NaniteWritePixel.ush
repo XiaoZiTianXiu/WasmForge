@@ -9,12 +9,30 @@
 #include "../VirtualShadowMaps/VirtualShadowMapPageAccessCommon.ush"
 #endif
 
+#ifndef VSM_EMULATED_TEXTURE_ATOMICS
+#if WEBGPU_PROFILE
+#define VSM_EMULATED_TEXTURE_ATOMICS 1
+#else
+#define VSM_EMULATED_TEXTURE_ATOMICS 0
+#endif
+#endif
+
 RWTexture2D<uint>		OutDepthBuffer;
+#if !(VIRTUAL_TEXTURE_TARGET && VSM_EMULATED_TEXTURE_ATOMICS)
 RWTexture2DArray<uint>	OutDepthBufferArray;
+#endif
 RWTexture2D<UlongType>	OutVisBuffer64;
 #if NANITE_WEBGPU_EMULATED_VISBUFFER
 RWStructuredBuffer<uint> OutEmulatedVisBuffer;
 uint2 EmulatedVisBufferSize;
+#endif
+#if VIRTUAL_TEXTURE_TARGET && VSM_EMULATED_TEXTURE_ATOMICS
+RWByteAddressBuffer		OutEmulatedVSMDepth;
+
+uint GetEmulatedVSMAddress(uint3 PhysicalPos)
+{
+	return VSMPhysicalPoolLinearIndex(PhysicalPos, uint2(VirtualShadowMap.PhysicalPoolSize.xy)) * 4u;
+}
 #endif
 
 #if VISUALIZE
@@ -79,7 +97,11 @@ struct FVisBufferPixel
 		const uint DepthInt = asuint( Depth );
 
 #if VIRTUAL_TEXTURE_TARGET
+	#if VSM_EMULATED_TEXTURE_ATOMICS
+		return OutEmulatedVSMDepth.Load( GetEmulatedVSMAddress( PhysicalPosition ) ) < DepthInt;
+	#else
 		return OutDepthBufferArray[ PhysicalPosition ] < DepthInt;
+	#endif
 #elif NANITE_WEBGPU_EMULATED_VISBUFFER
 		const uint Base = (Position.y * EmulatedVisBufferSize.x + Position.x) * 2u;
 		return OutEmulatedVisBuffer[Base + 0u] < DepthInt;
@@ -98,7 +120,11 @@ struct FVisBufferPixel
 	#if VISUALIZE
 		#if VIRTUAL_TEXTURE_TARGET
 		// For VSM output we store this in an extra array item of the page pool
+		#if VSM_EMULATED_TEXTURE_ATOMICS
+		OutEmulatedVSMDepth.InterlockedAdd(GetEmulatedVSMAddress(uint3(PhysicalPosition.xy, 2u)), VisualizeValues.y);
+		#else
 		InterlockedAdd(OutDepthBufferArray[uint3(PhysicalPosition.xy, 2)], VisualizeValues.y);
+		#endif
 		#else
 		InterlockedAdd(OutDbgBuffer32[Position], VisualizeValues.y);
 		#endif
@@ -113,7 +139,11 @@ struct FVisBufferPixel
 		const uint DepthInt = asuint( Depth );
 
 #if VIRTUAL_TEXTURE_TARGET
+	#if VSM_EMULATED_TEXTURE_ATOMICS
+		OutEmulatedVSMDepth.InterlockedMax( GetEmulatedVSMAddress( PhysicalPosition ), DepthInt );
+	#else
 		InterlockedMax( OutDepthBufferArray[ PhysicalPosition ], DepthInt );
+	#endif
 #else
 		WritePixel( OutVisBuffer64, Value, Position, DepthInt );
 

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "HairStrandsUtils.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "LightSceneProxy.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "HairStrandsData.h"
@@ -511,6 +512,9 @@ void AddTransitionPass(
 		ArrayCounts[PermutationIndex] = 0;
 	};
 
+	// WebGPU Compute stage has a 16 storage buffer limit (15 SRVs + 1 RW DummyOutput).
+	const int32 PlatformMaxBufferCount = IsWebGPUShaderPlatform(InPlatform) ? (FHairResourceTransitionPass::MaxBufferCount - 1) : FHairResourceTransitionPass::MaxBufferCount;
+
 	// Sort the transitions into each of the arrays based on the shader permutation required to transition them
 	for (int32 TransitionIndex = 0; TransitionIndex < Transitions.Num(); ++TransitionIndex)
 	{
@@ -524,9 +528,9 @@ void AddTransitionPass(
 
 		SortedTransitions[PermutationIndex][ArrayCounts[PermutationIndex]++] = Transitions[TransitionIndex];
 
-		if (ArrayCounts[PermutationIndex] >= FHairResourceTransitionPass::MaxBufferCount)
+		if (ArrayCounts[PermutationIndex] >= PlatformMaxBufferCount)
 		{
-			FlushArray(PermutationIndex, FHairResourceTransitionPass::MaxBufferCount);
+			FlushArray(PermutationIndex, PlatformMaxBufferCount);
 		}
 	}
 

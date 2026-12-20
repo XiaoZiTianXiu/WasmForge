@@ -1201,6 +1201,11 @@ bool FVirtualShadowMapArrayCacheManager::IsCacheEnabled()
 
 bool FVirtualShadowMapArrayCacheManager::IsCacheDataAvailable()
 {
+	const bool bEmulatedReady = !UseEmulatedVSMTextureAtomics(Scene.GetShaderPlatform()) ||
+		(PrevBuffers.PageRequestFlagsLinear &&
+		 PrevBuffers.UncachedPageRectBoundsTex &&
+		 PrevBuffers.AllocatedPageRectBoundsTex);
+
 	return IsCacheEnabled() &&
 		PhysicalPagePool &&
 		PhysicalPageMetaData &&
@@ -1210,7 +1215,8 @@ bool FVirtualShadowMapArrayCacheManager::IsCacheDataAvailable()
 		PrevBuffers.AllocatedPageRectBounds &&
 		PrevBuffers.ProjectionData &&
 		PrevBuffers.PhysicalPageLists &&
-		PrevBuffers.PageRequestFlags;
+		PrevBuffers.PageRequestFlags &&
+		bEmulatedReady;
 }
 
 bool FVirtualShadowMapArrayCacheManager::IsHZBDataAvailable()
@@ -1457,6 +1463,17 @@ void FVirtualShadowMapArrayCacheManager::ExtractFrameData(
 		GraphBuilder.QueueTextureExtraction(VirtualShadowMapArray.PageTableRDG, &PrevBuffers.PageTable);
 		GraphBuilder.QueueBufferExtraction(VirtualShadowMapArray.UncachedPageRectBoundsRDG, &PrevBuffers.UncachedPageRectBounds);
 		GraphBuilder.QueueBufferExtraction(VirtualShadowMapArray.AllocatedPageRectBoundsRDG, &PrevBuffers.AllocatedPageRectBounds);
+		if (UseEmulatedVSMTextureAtomics(Scene.GetShaderPlatform()))
+		{
+			if (VirtualShadowMapArray.UncachedPageRectBoundsTexRDG)
+			{
+				GraphBuilder.QueueTextureExtraction(VirtualShadowMapArray.UncachedPageRectBoundsTexRDG, &PrevBuffers.UncachedPageRectBoundsTex);
+			}
+			if (VirtualShadowMapArray.AllocatedPageRectBoundsTexRDG)
+			{
+				GraphBuilder.QueueTextureExtraction(VirtualShadowMapArray.AllocatedPageRectBoundsTexRDG, &PrevBuffers.AllocatedPageRectBoundsTex);
+			}
+		}
 		GraphBuilder.QueueTextureExtraction(VirtualShadowMapArray.PageFlagsRDG, &PrevBuffers.PageFlags);
 		GraphBuilder.QueueBufferExtraction(VirtualShadowMapArray.NanitePerformanceFeedbackRDG, &PrevBuffers.NanitePerformanceFeedback);
 		GraphBuilder.QueueBufferExtraction(VirtualShadowMapArray.ThrottleBufferRDG, &PrevBuffers.ThrottleBuffer);
@@ -1481,6 +1498,11 @@ void FVirtualShadowMapArrayCacheManager::ExtractFrameData(
 		{
 			GraphBuilder.QueueBufferExtraction(VirtualShadowMapArray.PhysicalPageListsRDG, &PrevBuffers.PhysicalPageLists);
 			GraphBuilder.QueueTextureExtraction(VirtualShadowMapArray.PageRequestFlagsRDG, &PrevBuffers.PageRequestFlags);
+			if (UseEmulatedVSMTextureAtomics(Scene.GetShaderPlatform()) && VirtualShadowMapArray.PageRequestFlagsLinearRDG)
+			{
+				GraphBuilder.QueueBufferExtraction(VirtualShadowMapArray.PageRequestFlagsLinearRDG, &PrevBuffers.PageRequestFlagsLinear);
+				PrevBuffers.PageRequestFlagsLinearSize = VirtualShadowMapArray.PageRequestFlagsLinearSize;
+			}
 			
 			// Store but drop any temp references embedded in the uniform parameters this frame
 			PrevUniformParameters = VirtualShadowMapArray.UniformParameters;
@@ -1488,11 +1510,14 @@ void FVirtualShadowMapArrayCacheManager::ExtractFrameData(
 			PrevUniformParameters.PageTable = nullptr;
 			PrevUniformParameters.UncachedPageRectBounds = nullptr;
 			PrevUniformParameters.AllocatedPageRectBounds = nullptr;
+			PrevUniformParameters.AllocatedPageRectBoundsTex = nullptr;
+			PrevUniformParameters.UncachedPageRectBoundsTex = nullptr;
 			PrevUniformParameters.PageFlags = nullptr;
 			PrevUniformParameters.PerViewData.LightGridData = nullptr;
 			PrevUniformParameters.PerViewData.NumCulledLightsGrid = nullptr;
 			PrevUniformParameters.PerViewData.DirectionalLightIds = nullptr;
 			PrevUniformParameters.CachePrimitiveAsDynamic = nullptr;
+			PrevUniformParameters.CachePrimitiveAsDynamicTex = nullptr;
 		}
 
 		// propagate current-frame primitive state to cache entry
@@ -1699,10 +1724,13 @@ BEGIN_SHADER_PARAMETER_STRUCT(FInvalidatePagesParameters, )
 	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FVirtualShadowMapUniformParameters, VirtualShadowMap)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FPhysicalPageMetaData>, PhysicalPageMetaDataOut)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, OutPageRequestFlags)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutPageRequestFlagsLinear)
+	SHADER_PARAMETER(uint32, PageRequestFlagsLinearWidth)
 
 	// When USE_HZB_OCCLUSION
 	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, HZBPageTable)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, HZBPageRectBounds)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint4>, HZBPageRectBoundsTex)
 	SHADER_PARAMETER_RDG_TEXTURE(Texture2DArray, HZBTextureArray)
 	SHADER_PARAMETER_SAMPLER(SamplerState, HZBSampler)
 	SHADER_PARAMETER(FVector2f, HZBSize)
@@ -1933,7 +1961,35 @@ FVirtualShadowMapArrayCacheManager::FInvalidationPassCommon FVirtualShadowMapArr
 		UniformParameters->PageFlags = GraphBuilder.RegisterExternalTexture(PrevBuffers.PageFlags, TEXT("Shadow.Virtual.PrevPageFlags"));
 		UniformParameters->UncachedPageRectBounds = RegExtCreateSrv(PrevBuffers.UncachedPageRectBounds, TEXT("Shadow.Virtual.PrevUncachedPageRectBounds"));
 		UniformParameters->AllocatedPageRectBounds = RegExtCreateSrv(PrevBuffers.AllocatedPageRectBounds, TEXT("Shadow.Virtual.PrevAllocatedPageRectBounds"));
-		UniformParameters->CachePrimitiveAsDynamic = GraphBuilder.CreateSRV(UploadCachePrimitiveAsDynamic(GraphBuilder));
+		FRDGBufferRef CachePrimitiveAsDynamicRDG = UploadCachePrimitiveAsDynamic(GraphBuilder);
+		UniformParameters->CachePrimitiveAsDynamic = GraphBuilder.CreateSRV(CachePrimitiveAsDynamicRDG);
+		if (UseEmulatedVSMTextureAtomics(Scene.GetShaderPlatform()))
+		{
+			UniformParameters->UncachedPageRectBoundsTex = GraphBuilder.RegisterExternalTexture(PrevBuffers.UncachedPageRectBoundsTex, TEXT("Shadow.Virtual.PrevUncachedPageRectBoundsTex"));
+			UniformParameters->AllocatedPageRectBoundsTex = GraphBuilder.RegisterExternalTexture(PrevBuffers.AllocatedPageRectBoundsTex, TEXT("Shadow.Virtual.PrevAllocatedPageRectBoundsTex"));
+			UniformParameters->PageRectBoundsTexRowShift = VSMTexLookupRowShift;
+			UniformParameters->PageRectBoundsTexRowMask = VSMTexLookupRowMask;
+			const uint32 NumWords = CachePrimitiveAsDynamicRDG->Desc.NumElements;
+			const uint32 TexHeight = FMath::Max(1u, FMath::DivideAndRoundUp(NumWords, VSMTexLookupRowWidth));
+			FRDGTextureRef CachePrimitiveAsDynamicTexRDG = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(FIntPoint(VSMTexLookupRowWidth, TexHeight), PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV),
+				TEXT("Shadow.Virtual.PrevCachePrimitiveAsDynamicTex"));
+			VSMAddCopyUintBufferToTex2DPass(GraphBuilder, GetGlobalShaderMap(Scene.GetShaderPlatform()), CachePrimitiveAsDynamicRDG, NumWords, CachePrimitiveAsDynamicTexRDG, VSMTexLookupRowShift, VSMTexLookupRowMask, TEXT("CopyPrevCachePrimitiveAsDynamicToTex"));
+			UniformParameters->CachePrimitiveAsDynamicTex = CachePrimitiveAsDynamicTexRDG;
+			UniformParameters->CachePrimitiveAsDynamicTexRowShift = VSMTexLookupRowShift;
+			UniformParameters->CachePrimitiveAsDynamicTexRowMask = VSMTexLookupRowMask;
+		}
+		else
+		{
+			FRDGTextureRef DummyBoundsTex = GSystemTextures.GetDefaultTexture2D(GraphBuilder, PF_R32G32B32A32_UINT, FUintVector4(0u, 0u, 0u, 0u));
+			UniformParameters->UncachedPageRectBoundsTex = DummyBoundsTex;
+			UniformParameters->AllocatedPageRectBoundsTex = DummyBoundsTex;
+			UniformParameters->PageRectBoundsTexRowShift = 0u;
+			UniformParameters->PageRectBoundsTexRowMask = 0u;
+			UniformParameters->CachePrimitiveAsDynamicTex = GSystemTextures.GetDefaultTexture2D(GraphBuilder, PF_R32_UINT, 0u);
+			UniformParameters->CachePrimitiveAsDynamicTexRowShift = 0u;
+			UniformParameters->CachePrimitiveAsDynamicTexRowMask = 0u;
+		}
 
 		// Unused in this path... may be a better way to handle this
 		UniformParameters->PhysicalPagePool = GSystemTextures.GetZeroUIntArrayAtomicCompatDummy(GraphBuilder);
@@ -1960,6 +2016,11 @@ void FVirtualShadowMapArrayCacheManager::SetInvalidateInstancePagesParameters(
 	PassParameters->VirtualShadowMap = InvalidationPassCommon.VirtualShadowMapUniformBuffer;
 	PassParameters->PhysicalPageMetaDataOut = GraphBuilder.CreateUAV(GraphBuilder.RegisterExternalBuffer(PhysicalPageMetaData));
 	PassParameters->OutPageRequestFlags = GraphBuilder.CreateUAV(GraphBuilder.RegisterExternalTexture(PrevBuffers.PageRequestFlags));
+	if (UseEmulatedVSMTextureAtomics(Scene.GetShaderPlatform()) && PrevBuffers.PageRequestFlagsLinear)
+	{
+		PassParameters->OutPageRequestFlagsLinear = GraphBuilder.CreateUAV(GraphBuilder.RegisterExternalBuffer(PrevBuffers.PageRequestFlagsLinear));
+		PassParameters->PageRequestFlagsLinearWidth = uint32(PrevBuffers.PageRequestFlagsLinearSize.X);
+	}
 
 	const bool bUseHZB = (CVarCacheVsmUseHzb.GetValueOnRenderThread() != 0);
 	const TRefCountPtr<IPooledRenderTarget> HZBPhysical = (bUseHZB && HZBPhysicalPagePoolArray) ? HZBPhysicalPagePoolArray : nullptr;
@@ -1968,6 +2029,7 @@ void FVirtualShadowMapArrayCacheManager::SetInvalidateInstancePagesParameters(
 		// Same, since we are not producing a new frame just yet
 		PassParameters->HZBPageTable = InvalidationPassCommon.UniformParameters->PageTable;
 		PassParameters->HZBPageRectBounds = InvalidationPassCommon.UniformParameters->AllocatedPageRectBounds;		// TODO: Uncached?
+		PassParameters->HZBPageRectBoundsTex = InvalidationPassCommon.UniformParameters->AllocatedPageRectBoundsTex;
 		PassParameters->HZBTextureArray = GraphBuilder.RegisterExternalTexture(HZBPhysical);
 		PassParameters->HZBSize = HZBPhysical->GetDesc().Extent;
 		PassParameters->HZBSampler = TStaticSamplerState< SF_Point, AM_Clamp, AM_Clamp, AM_Clamp >::GetRHI();

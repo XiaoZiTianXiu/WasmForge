@@ -284,7 +284,13 @@ void Main(uint3 DispatchThreadId : SV_DispatchThreadID, uint ThreadIndex : SV_Gr
 
 	// 2. Mark valid point and compute their final position
 	{
+	#if WEBGPU_PROFILE
+		// WGSL uniformity requires workgroupBarrier inside a loop to depend only on uniform values.
+		// HAIR_MAX_NUM_POINT_PER_CURVE is 255 (4 iterations at GROUP_SIZE=64); out-of-range lanes skip memory reads.
+		const uint LoopCount = DivideAndRoundUp(HAIR_MAX_NUM_POINT_PER_CURVE, GROUP_SIZE);
+	#else
 		const uint LoopCount = DivideAndRoundUp(CurvePointCount, GROUP_SIZE);
+	#endif
 		for (uint LoopIt = 0; LoopIt < LoopCount; ++LoopIt)
 		{		
 			const uint CurrentPointIndex = ThreadIndex + LoopIt * GROUP_SIZE;

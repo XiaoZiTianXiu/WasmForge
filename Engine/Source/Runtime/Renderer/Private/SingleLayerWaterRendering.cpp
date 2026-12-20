@@ -1993,6 +1993,8 @@ void FDeferredShadingSceneRenderer::RenderSingleLayerWaterInner(
 	}
 
 	const bool bEnableSkylight = Scene->ShouldRenderSkylightInBasePass(/*bIsTranslucent*/true);
+	const bool bUseSubstrateExtraCopy = SceneTextures.SubstrateSceneData.IsValid() && SceneTextures.SubstrateSceneData->MaterialTextureArrayExtra != nullptr;
+	bool bRenderedAnyWaterView = false;
 
 	for (int32 ViewIndex = 0; ViewIndex < InViews.Num(); ++ViewIndex)
 	{
@@ -2004,6 +2006,12 @@ void FDeferredShadingSceneRenderer::RenderSingleLayerWaterInner(
 		{
 			continue;
 		}
+
+		if (bUseSubstrateExtraCopy && !bRenderedAnyWaterView)
+		{
+			Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/true);
+		}
+		bRenderedAnyWaterView = true;
 
 		RDG_GPU_MASK_SCOPE(GraphBuilder, View.GPUMask);
 		RDG_EVENT_SCOPE_CONDITIONAL(GraphBuilder, InViews.Num() > 1, "View%d", ViewIndex);
@@ -2052,6 +2060,11 @@ void FDeferredShadingSceneRenderer::RenderSingleLayerWaterInner(
 				Pass->Draw(RHICmdList, &PassParameters->InstanceCullingDrawParams);
 			});
 		}
+	}
+
+	if (bUseSubstrateExtraCopy && bRenderedAnyWaterView)
+	{
+		Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/false);
 	}
 
 	if (bHasDepthPrepass)

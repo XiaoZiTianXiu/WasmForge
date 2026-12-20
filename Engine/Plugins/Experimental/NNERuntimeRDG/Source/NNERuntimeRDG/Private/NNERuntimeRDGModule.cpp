@@ -35,16 +35,21 @@ namespace UE::NNERuntimeRDG::Private::Details
 			bResult = false;
 		}
 
-		if (!GRHISupportsWaveOperations)
-		{
-			UE_LOGF(LogNNERuntimeRDGHlsl, Display, "Current RHI platform doesn't support wave operations.");
-			bResult = false;
-		}
+		const bool bIsWebGPU = IsWebGPUShaderPlatform(GMaxRHIShaderPlatform);
 
-		if (!GRHIGlobals.SupportsNative16BitOps)
+		if (!bIsWebGPU)
 		{
-			UE_LOGF(LogNNERuntimeRDGHlsl, Display, "Current RHI platform doesn't support native 16-bit operations.");
-			bResult = false;
+			if (!GRHISupportsWaveOperations)
+			{
+				UE_LOGF(LogNNERuntimeRDGHlsl, Display, "Current RHI platform doesn't support wave operations.");
+				bResult = false;
+			}
+
+			if (!GRHIGlobals.SupportsNative16BitOps)
+			{
+				UE_LOGF(LogNNERuntimeRDGHlsl, Display, "Current RHI platform doesn't support native 16-bit operations.");
+				bResult = false;
+			}
 		}
 #endif
 

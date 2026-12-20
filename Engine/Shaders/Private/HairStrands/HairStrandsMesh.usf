@@ -333,6 +333,25 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 #if SHADER_RESOURCE_TRANSITION
 
+#if WEBGPU_PROFILE
+// WebGPU Compute stage supports at most 16 storage buffers (15 SRVs + 1 RW DummyOutput).
+#define TEMPLATE_BUFFERS(TPrefix, TSuffix) \
+	TPrefix##Buffers_0##TSuffix;\
+	TPrefix##Buffers_1##TSuffix;\
+	TPrefix##Buffers_2##TSuffix;\
+	TPrefix##Buffers_3##TSuffix;\
+	TPrefix##Buffers_4##TSuffix;\
+	TPrefix##Buffers_5##TSuffix;\
+	TPrefix##Buffers_6##TSuffix;\
+	TPrefix##Buffers_7##TSuffix;\
+	TPrefix##Buffers_8##TSuffix;\
+	TPrefix##Buffers_9##TSuffix;\
+	TPrefix##Buffers_10##TSuffix;\
+	TPrefix##Buffers_11##TSuffix;\
+	TPrefix##Buffers_12##TSuffix;\
+	TPrefix##Buffers_13##TSuffix;\
+	TPrefix##Buffers_14##TSuffix;
+#else
 #define TEMPLATE_BUFFERS(TPrefix, TSuffix) \
 	TPrefix##Buffers_0##TSuffix;\
 	TPrefix##Buffers_1##TSuffix;\
@@ -350,6 +369,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	TPrefix##Buffers_13##TSuffix;\
 	TPrefix##Buffers_14##TSuffix;\
 	TPrefix##Buffers_15##TSuffix;
+#endif
 
 TEMPLATE_BUFFERS(StructuredBuffer<float4> Structured, )
 TEMPLATE_BUFFERS(Buffer<uint> VertexUInt, )

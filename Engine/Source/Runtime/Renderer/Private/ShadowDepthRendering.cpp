@@ -249,6 +249,9 @@ void SetupShadowDepthPassUniformBuffer(
 	FRDGTextureRef DepthBufferArray = GraphBuilder.CreateTexture( FRDGTextureDesc::Create2DArray( FIntPoint(4,4), PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV, 1 ), TEXT("Dummy-OutDepthBuffer") );
 	
 	ShadowDepthPassParameters.OutDepthBufferArray = GraphBuilder.CreateUAV( DepthBufferArray );
+	FRDGBufferRef DepthBufferArrayLinear = GraphBuilder.CreateBuffer( FRDGBufferDesc::CreateByteAddressDesc(4u), TEXT("Dummy-OutDepthBufferLinear") );
+	ShadowDepthPassParameters.OutDepthBufferArrayLinear = GraphBuilder.CreateUAV( DepthBufferArrayLinear );
+	ShadowDepthPassParameters.PhysicalPoolSize = FIntPoint(4, 4);
 }
 
 void SetupShadowDepthPassUniformBuffer(

@@ -44,8 +44,26 @@ float3 DecodeBarycentrics( uint Encoded )
 }
 
 
+#ifndef NANITE_PACKED_TESSELLATION_TABLE
+#if WEBGPU_PROFILE
+#define NANITE_PACKED_TESSELLATION_TABLE 1
+#else
+#define NANITE_PACKED_TESSELLATION_TABLE 0
+#endif
+#endif
+
+#if NANITE_PACKED_TESSELLATION_TABLE
+Texture2D<uint>	TessellationTable_PackedTex;
+uint			TessellationTable_VertsAndIndexesOffset;
+
+uint LoadTessellationTableUint( uint ElementIndex )
+{
+	return TessellationTable_PackedTex.Load( int3( ElementIndex & 255u, ElementIndex >> 8u, 0 ) );
+}
+#else
 ByteAddressBuffer TessellationTable_Offsets;
 ByteAddressBuffer TessellationTable_VertsAndIndexes;
+#endif
 
 float CalcDisplacementLowTessDistance(FPrimitiveSceneData PrimitiveData, FInstanceSceneData InstanceData, FNaniteView NaniteView)
 {
@@ -188,7 +206,12 @@ struct FTessellatedPatch
 	void Init( uint InPattern, bool bImmediateTable)
 	{
 		const uint Offset = bImmediateTable ? (NANITE_TESSELLATION_TABLE_PO2_SIZE * NANITE_TESSELLATION_TABLE_PO2_SIZE * NANITE_TESSELLATION_TABLE_PO2_SIZE) : 0u;
+#if NANITE_PACKED_TESSELLATION_TABLE
+		const uint BaseIdx = 2u * ( Offset + ( InPattern & 0xfff ) );
+		const uint2 Tmp = uint2( LoadTessellationTableUint( BaseIdx ), LoadTessellationTableUint( BaseIdx + 1u ) );
+#else
 		const uint2 Tmp = TessellationTable_Offsets.Load2( 4 * 2 * ( Offset + ( InPattern & 0xfff ) ) );
+#endif
 		TableOffset = Tmp.x;
 		Pattern_NumVerts_NumTris = InPattern | Tmp.y;
 	}
@@ -199,14 +222,22 @@ struct FTessellatedPatch
 	
 	float3 GetVert( uint VertIndex )
 	{
+#if NANITE_PACKED_TESSELLATION_TABLE
+		uint BarycentricsEncoded = LoadTessellationTableUint( TessellationTable_VertsAndIndexesOffset + TableOffset + VertIndex );
+#else
 		uint BarycentricsEncoded = TessellationTable_VertsAndIndexes.Load( 4 * ( TableOffset + VertIndex ) );
+#endif
 
 		return DecodeBarycentrics( BarycentricsEncoded );
 	}
 
 	uint3 GetIndexes( uint TriIndex )
 	{
-		uint  PackedIndexes	= TessellationTable_VertsAndIndexes.Load( 4 * ( TableOffset + GetNumVerts() + TriIndex ) );
+#if NANITE_PACKED_TESSELLATION_TABLE
+		uint PackedIndexes = LoadTessellationTableUint( TessellationTable_VertsAndIndexesOffset + TableOffset + GetNumVerts() + TriIndex );
+#else
+		uint PackedIndexes = TessellationTable_VertsAndIndexes.Load( 4 * ( TableOffset + GetNumVerts() + TriIndex ) );
+#endif
 
 		uint3 VertIndexes;
 		VertIndexes[0] = ( PackedIndexes >>  0 ) & 1023;
@@ -238,7 +269,11 @@ struct FTessellatedPatch
 		uint3 Encoded;
 		for( int i = 0; i < 3; i++ )
 		{
+#if NANITE_PACKED_TESSELLATION_TABLE
+			uint BarycentricsEncoded = LoadTessellationTableUint( TessellationTable_VertsAndIndexesOffset + TableOffset + VertIndexes[i] );
+#else
 			uint BarycentricsEncoded = TessellationTable_VertsAndIndexes.Load( 4 * ( TableOffset + VertIndexes[i] ) );
+#endif
 
 			uint3 Barycentrics;
 			Barycentrics.x = BarycentricsEncoded & 0xffff;
@@ -325,6 +360,75 @@ FSplitPatch WaveReadLaneAt(FSplitPatch In, uint SrcIndex)
 #define THREADGROUP_SIZE	32
 #include "../WorkDistribution.ush"
 
+#ifndef PATCH_SPLIT_PACKED_CONTROL
+#define PATCH_SPLIT_PACKED_CONTROL 0
+#endif
+
+#if PATCH_SPLIT_PACKED_CONTROL
+RWByteAddressBuffer PatchSplitControlBuffer;
+
+struct FPackedOutputQueue
+{
+	RWByteAddressBuffer	DataBuffer;
+	uint				ControlByteOffset;
+	uint				Size;
+
+	uint Add()
+	{
+		const uint Num = WaveActiveCountBits( true );
+		uint WriteOffset = 0u;
+		if( WaveIsFirstLane() )
+		{
+			PatchSplitControlBuffer.InterlockedAdd( ControlByteOffset + 4u, Num, WriteOffset );
+			PatchSplitControlBuffer.InterlockedAdd( ControlByteOffset + 8u, Num );
+		}
+		return WaveReadLaneFirst( WriteOffset ) + WavePrefixCountBits( true );
+	}
+
+	void ReleaseTask()
+	{
+		const uint Num = WaveActiveCountBits( true );
+		if( WaveIsFirstLane() )
+		{
+			PatchSplitControlBuffer.InterlockedAdd( ControlByteOffset + 8u, 0u - Num );
+		}
+	}
+
+	uint DataBuffer_Load( uint Address )
+	{
+		return DataBuffer.Load( Address );
+	}
+
+	uint4 DataBuffer_Load4( uint Address )
+	{
+		return DataBuffer.Load4( Address );
+	}
+
+	void DataBuffer_Store4( uint Address, uint4 Values )
+	{
+		DataBuffer.Store4( Address, Values );
+	}
+};
+
+#if SPLIT_WORK_QUEUE
+RWByteAddressBuffer	SplitWorkQueue_DataBuffer;
+RWByteAddressBuffer	GetSplitWorkQueue_DataBuffer() { return SplitWorkQueue_DataBuffer; }
+static const FPackedOutputQueue SplitWorkQueue = { GetSplitWorkQueue_DataBuffer(), 0u, NaniteRaster.MaxCandidatePatches };
+#endif
+
+RWByteAddressBuffer	OccludedPatches_DataBuffer;
+#if OCCLUDED_PATCHES_QUEUE
+RWByteAddressBuffer	GetOccludedPatches_DataBuffer() { return OccludedPatches_DataBuffer; }
+static const FPackedOutputQueue OccludedPatches = { GetOccludedPatches_DataBuffer(), 16u, NaniteRaster.MaxCandidatePatches };
+#endif
+
+ByteAddressBuffer	VisiblePatches;
+Buffer< uint >		VisiblePatchesArgs;
+uint				VisiblePatchesSize;
+
+RWByteAddressBuffer	RWVisiblePatches;
+#else // !PATCH_SPLIT_PACKED_CONTROL
+
 #if SPLIT_WORK_QUEUE	// TODO: Remove once shader rewriter has been fixed (UE-202409)
 RWByteAddressBuffer						SplitWorkQueue_DataBuffer;
 RWStructuredBuffer< FWorkQueueState >	SplitWorkQueue_StateBuffer;
@@ -354,5 +458,6 @@ uint				VisiblePatchesSize;
 
 RWByteAddressBuffer	RWVisiblePatches;
 RWBuffer< uint >	RWVisiblePatchesArgs;
+#endif
 
 #endif

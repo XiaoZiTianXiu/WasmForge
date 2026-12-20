@@ -177,7 +177,13 @@ bool IsHairStrandsSupported(EHairStrandsShaderType Type, EShaderPlatform Platfor
 {
 	if (!IsGroomEnabled()) return false;
 
-	const bool Cards_Meshes_All = true;
+	// WebGPU ES3.1 has a 10-storage-buffer budget and runs no hair shaders.
+	// WebGPU SM5 (desktop tier, 16 storage buffers) enables Hair Cards/Meshes and shared interpolation/skin-update
+	// passes (HairStrandsInterpolation.usf stays <= 16 storage buffers under WEBGPU_PROFILE), while Strands
+	// are controlled by bSupportsHairStrandGeometry (using buffer-atomic PPLL visibility and voxelization on WebGPU).
+	const bool Cards_Meshes_All = Platform == EShaderPlatform::SP_NumPlatforms
+		|| !IsWebGPUShaderPlatform(Platform)
+		|| IsFeatureLevelSupported(Platform, ERHIFeatureLevel::SM5);
 
 	switch (Type)
 	{

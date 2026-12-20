@@ -42,9 +42,16 @@ uint ThreadCountX;
 #define MODE_LINEAR 1
 #define MODE_CUBIC 2
 
+#if WEBGPU_PROFILE
+// Avoid unrolling 2^NUM_DIMENSIONS (up to 256) nested loops which exceeds WGSL/Tint expression recursion depth.
+#define STATIC_LOOP(Var, From, To) \
+[loop] \
+for(uint Var = From; Var < To; ++Var)
+#else
 #define STATIC_LOOP(Var, From, To) \
 [unroll] \
 for(uint Var = From; Var < To; ++Var)
+#endif
 
 void FromIdxToIterator(const uint Idx, const uint4 TensorInfo[NUM_DIMENSIONS], out uint Iterator[NUM_DIMENSIONS])
 {

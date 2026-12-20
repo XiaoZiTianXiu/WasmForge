@@ -123,6 +123,9 @@ struct FSubstrateSceneData
 	// Resources allocated and updated each frame
 
 	FRDGTextureRef MaterialTextureArray = nullptr;
+	// On WebGPU Adaptive GBuffer, slices [SUBSTRATE_BASE_PASS_MRT_OUTPUT_COUNT .. SliceCount-1] are written via a separate
+	// Texture2DArray during raster passes so MRT slices 0..2 on MaterialTextureArray never alias the fragment storage UAV.
+	FRDGTextureRef MaterialTextureArrayExtra = nullptr;
 	FRDGTextureUAVRef MaterialTextureArrayUAVWithoutRTs = nullptr;
 	FRDGTextureUAVRef MaterialTextureArrayUAV = nullptr;
 	FRDGTextureSRVRef MaterialTextureArraySRV = nullptr;
@@ -257,6 +260,7 @@ void BindSubstrateMobileForwardPasslUniformParameters(FRDGBuilder& GraphBuilder,
 TRDGUniformBufferRef<FSubstrateGlobalUniformParameters> BindSubstrateGlobalUniformParameters(const FViewInfo& View);
 
 void AppendSubstrateMRTs(const FSceneRenderer& SceneRenderer, uint32& BasePassTextureCount, TArrayView<FTextureRenderTargetBinding> BasePassTextures);
+void AddCopyMaterialExtraToArrayPass(FRDGBuilder& GraphBuilder, const FSubstrateSceneData& SubstrateSceneData, bool bSeedExtraFromArray);
 void SetBasePassRenderTargetOutputFormat(const EShaderPlatform Platform, const FMaterialShaderParameters& MaterialParameters, FShaderCompilerEnvironment& OutEnvironment, EGBufferLayout GBufferLayout);
 
 void BindSubstratePublicGlobalUniformParameters(FRDGBuilder& GraphBuilder, const FSubstrateSceneData* SubstrateSceneData, FSubstratePublicParameters& OutSubstrateUniformParameters);

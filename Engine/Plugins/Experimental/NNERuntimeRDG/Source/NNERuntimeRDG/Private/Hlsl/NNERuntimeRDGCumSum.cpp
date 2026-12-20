@@ -5,8 +5,8 @@
 #include "NNEHlslShadersCumSumCS.h"
 
 #include "Helper/NNERuntimeRDGOperatorHelper.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "NNEHlslShadersLog.h"
-#include "NNERuntimeRDGCumSum.h"
 #include "NNERuntimeRDGHlslHelper.h"
 #include "NNERuntimeRDGTensor.h"
 #include "NNETypes.h"
@@ -177,6 +177,174 @@ namespace UE::NNERuntimeRDG::Private::Hlsl
 			const FRDGBufferDesc PartitionDescriptorBufferDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FPartitionDescriptor), ThreadGroupCountTotal);
 			FRDGBufferRef PartitionDescriptorBuffer = GraphBuilder.CreateBuffer(PartitionDescriptorBufferDesc, TEXT("NNE.Operator.Hlsl.CumSum.PartitionDescriptorBuffer"));
 
+			const uint32 NumScanValues = Input.GetShape().GetData()[Axis];
+			uint32 AxisStride = 1;
+			for (int32 Idx = Input.GetShape().Rank() - 1; Idx > Axis; --Idx)
+			{
+				AxisStride *= Input.GetShape().GetData()[Idx];
+			}
+
+			const bool bIsWebGPU = IsWebGPUShaderPlatform(GMaxRHIShaderPlatform);
+
+			if (bIsWebGPU)
+			{
+				// Level 0: Lock-free Blelloch prefix sum per partition (writes local inclusive prefix to Output
+				// and partition total to PartitionDescriptor[...].Aggregate).
+				{
+					TCumSumCS::FParameters* Params = GraphBuilder.AllocParameters<TCumSumCS::FParameters>();
+					Params->Input = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(Input.GetBuffer(), PF_R32_FLOAT));
+					Params->Output = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Output.GetBuffer(), PF_R32_FLOAT));
+					Params->GlobalPartitionIndex = GraphBuilder.CreateUAV(GPIBuffer);
+					Params->PartitionDescriptor = GraphBuilder.CreateUAV(PartitionDescriptorBuffer);
+					Params->NumThreadGroupsPerScan = ThreadGroupCount.X;
+					Params->NumThreadGroupsY = ThreadGroupCount.Y;
+					Params->NumThreadGroupsZ = ThreadGroupCount.Z;
+					Params->NumScanValues = NumScanValues;
+					Params->Axis = (uint32)Axis;
+					Params->AxisStride = AxisStride;
+
+					TCumSumCS::FPermutationDomain PermutationVector;
+					TShaderMapRef<TCumSumCS> ComputeShader(GetGlobalShaderMap(GMaxRHIShaderPlatform), PermutationVector);
+
+					FComputeShaderUtils::AddPass(
+						GraphBuilder,
+						RDG_EVENT_NAME("NNE.Operator.Hlsl.CumSum.WebGPU.LocalScan"),
+						ERDGPassFlags::Compute | ERDGPassFlags::NeverCull,
+						ComputeShader,
+						Params,
+						ThreadGroupCount);
+				}
+
+				if (ThreadGroupCount.X > 1)
+				{
+					const uint32 PartitionSize = (uint32)(FCumSumConstants::THREADGROUP_SIZE * FCumSumConstants::VALUES_PER_THREAD);
+
+					// Extract partition aggregates into a contiguous float buffer.
+					FRDGBufferRef Level0Partials = GraphBuilder.CreateBuffer(
+						FRDGBufferDesc::CreateBufferDesc(sizeof(float), ThreadGroupCountTotal),
+						TEXT("NNE.Operator.Hlsl.CumSum.Level0Partials"));
+					{
+						const uint32 ExtractGroupsX = FMath::Min<uint32>(
+							FMath::DivideAndRoundUp(ThreadGroupCountTotal, (uint32)FCumSumConstants::EXTRACT_THREADGROUP_SIZE),
+							(uint32)GRHIMaxDispatchThreadGroupsPerDimension.X);
+						TCumSumExtractPartialsCS::FParameters* Params = GraphBuilder.AllocParameters<TCumSumExtractPartialsCS::FParameters>();
+						Params->TotalCount = ThreadGroupCountTotal;
+						Params->NumExtractThreadGroups = ExtractGroupsX;
+						Params->PartitionDescriptor = GraphBuilder.CreateSRV(PartitionDescriptorBuffer);
+						Params->OutPartials = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Level0Partials, PF_R32_FLOAT));
+
+						TShaderMapRef<TCumSumExtractPartialsCS> ComputeShader(GetGlobalShaderMap(GMaxRHIShaderPlatform));
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("NNE.Operator.Hlsl.CumSum.WebGPU.ExtractPartials"),
+							ERDGPassFlags::Compute | ERDGPassFlags::NeverCull,
+							ComputeShader,
+							Params,
+							FIntVector((int32)ExtractGroupsX, 1, 1));
+					}
+
+					// Multi-level recursive Blelloch partial scan (no cross-workgroup spinlocks, no wave ops).
+					struct FPartialScanLevel
+					{
+						FRDGBufferRef ScannedBuffer = nullptr;
+						uint32 NumValues = 0;
+						uint32 NumGroupsX = 0;
+					};
+					TArray<FPartialScanLevel, TInlineAllocator<4>> Levels;
+
+					FRDGBufferRef CurrentInput = Level0Partials;
+					uint32 CurrentCount = (uint32)ThreadGroupCount.X;
+					while (true)
+					{
+						const uint32 GroupsX = FMath::DivideAndRoundUp(CurrentCount, PartitionSize);
+						const uint64 ScannedElements = (uint64)NumParallelScans * (uint64)CurrentCount;
+						const uint64 BlockTotalElements = (uint64)NumParallelScans * (uint64)GroupsX;
+
+						FRDGBufferRef ScannedBuffer = GraphBuilder.CreateBuffer(
+							FRDGBufferDesc::CreateBufferDesc(sizeof(float), (uint32)ScannedElements),
+							TEXT("NNE.Operator.Hlsl.CumSum.ScannedPartials"));
+						FRDGBufferRef BlockTotalsBuffer = GraphBuilder.CreateBuffer(
+							FRDGBufferDesc::CreateBufferDesc(sizeof(float), (uint32)BlockTotalElements),
+							TEXT("NNE.Operator.Hlsl.CumSum.BlockTotals"));
+
+						TCumSumScanPartialsCS::FParameters* Params = GraphBuilder.AllocParameters<TCumSumScanPartialsCS::FParameters>();
+						Params->NumThreadGroupsPerScan = GroupsX;
+						Params->NumThreadGroupsY = ThreadGroupCount.Y;
+						Params->NumThreadGroupsZ = ThreadGroupCount.Z;
+						Params->NumScanValues = CurrentCount;
+						Params->Input = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(CurrentInput, PF_R32_FLOAT));
+						Params->Output = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(ScannedBuffer, PF_R32_FLOAT));
+						Params->OutBlockTotals = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(BlockTotalsBuffer, PF_R32_FLOAT));
+
+						TShaderMapRef<TCumSumScanPartialsCS> ComputeShader(GetGlobalShaderMap(GMaxRHIShaderPlatform));
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("NNE.Operator.Hlsl.CumSum.WebGPU.ScanPartials"),
+							ERDGPassFlags::Compute | ERDGPassFlags::NeverCull,
+							ComputeShader,
+							Params,
+							FIntVector((int32)GroupsX, ThreadGroupCount.Y, ThreadGroupCount.Z));
+
+						Levels.Add({ ScannedBuffer, CurrentCount, GroupsX });
+						if (GroupsX <= 1u)
+						{
+							break;
+						}
+						CurrentInput = BlockTotalsBuffer;
+						CurrentCount = GroupsX;
+					}
+
+					// Propagate scanned block prefixes back down to finer levels.
+					for (int32 LevelIdx = Levels.Num() - 2; LevelIdx >= 0; --LevelIdx)
+					{
+						const FPartialScanLevel& TargetLevel = Levels[LevelIdx];
+						const FPartialScanLevel& PrefixLevel = Levels[LevelIdx + 1];
+
+						TCumSumAddPartialsCS::FParameters* Params = GraphBuilder.AllocParameters<TCumSumAddPartialsCS::FParameters>();
+						Params->NumThreadGroupsPerScan = TargetLevel.NumGroupsX;
+						Params->NumThreadGroupsY = ThreadGroupCount.Y;
+						Params->NumThreadGroupsZ = ThreadGroupCount.Z;
+						Params->NumScanValues = TargetLevel.NumValues;
+						Params->AxisStride = 1u;
+						Params->bContiguousScans = 1u;
+						Params->PartialPrefixes = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(PrefixLevel.ScannedBuffer, PF_R32_FLOAT));
+						Params->Output = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(TargetLevel.ScannedBuffer, PF_R32_FLOAT));
+
+						TShaderMapRef<TCumSumAddPartialsCS> ComputeShader(GetGlobalShaderMap(GMaxRHIShaderPlatform));
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("NNE.Operator.Hlsl.CumSum.WebGPU.AddPartialsLevel"),
+							ERDGPassFlags::Compute | ERDGPassFlags::NeverCull,
+							ComputeShader,
+							Params,
+							FIntVector((int32)TargetLevel.NumGroupsX, ThreadGroupCount.Y, ThreadGroupCount.Z));
+					}
+
+					// Final add-back of level-0 exclusive partition prefixes into Output.
+					{
+						TCumSumAddPartialsCS::FParameters* Params = GraphBuilder.AllocParameters<TCumSumAddPartialsCS::FParameters>();
+						Params->NumThreadGroupsPerScan = ThreadGroupCount.X;
+						Params->NumThreadGroupsY = ThreadGroupCount.Y;
+						Params->NumThreadGroupsZ = ThreadGroupCount.Z;
+						Params->NumScanValues = NumScanValues;
+						Params->AxisStride = AxisStride;
+						Params->bContiguousScans = 0u;
+						Params->PartialPrefixes = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(Levels[0].ScannedBuffer, PF_R32_FLOAT));
+						Params->Output = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Output.GetBuffer(), PF_R32_FLOAT));
+
+						TShaderMapRef<TCumSumAddPartialsCS> ComputeShader(GetGlobalShaderMap(GMaxRHIShaderPlatform));
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("NNE.Operator.Hlsl.CumSum.WebGPU.AddPartials"),
+							ERDGPassFlags::Compute | ERDGPassFlags::NeverCull,
+							ComputeShader,
+							Params,
+							ThreadGroupCount);
+					}
+				}
+				return;
+			}
+
 			{
 				TInitCumSumCS::FParameters* Params = GraphBuilder.AllocParameters<TInitCumSumCS::FParameters>();
 				Params->GlobalPartitionIndex = GraphBuilder.CreateUAV(GPIBuffer);
@@ -216,17 +384,9 @@ namespace UE::NNERuntimeRDG::Private::Hlsl
 				Params->NumThreadGroupsPerScan = ThreadGroupCount.X;
 				Params->NumThreadGroupsY = ThreadGroupCount.Y;
 				Params->NumThreadGroupsZ = ThreadGroupCount.Z;
-				Params->NumScanValues = Input.GetShape().GetData()[Axis];
+				Params->NumScanValues = NumScanValues;
 				Params->Axis = (uint32) Axis;
-				// Compute Axis' stride
-				{
-					uint32 Stride = 1;
-					for (int32 Idx = Input.GetShape().Rank() - 1; Idx > Axis; --Idx)
-					{
-						Stride *= Input.GetShape().GetData()[Idx];
-					}
-					Params->AxisStride = Stride;
-				}
+				Params->AxisStride = AxisStride;
 
 				TCumSumCS::FPermutationDomain PermutationVector;
 

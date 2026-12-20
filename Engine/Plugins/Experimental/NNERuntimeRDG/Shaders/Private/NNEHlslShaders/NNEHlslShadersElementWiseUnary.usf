@@ -67,7 +67,11 @@ float softsign(float x)
 float acosh(float x)
 {
 	//https://mathworld.wolfram.com/InverseHyperbolicCosine.html
+#if WEBGPU_PROFILE
+	const float NaN = asfloat(0x7FC00000u);
+#else
 	const static float NaN = 0.0f / 0.0f;
+#endif
 	float yAboveOne = log( x + sqrt( x + 1.0f ) + sqrt( x - 1.0f ) );
 	return (x == 1.0f) ? 0.0f : (x >= 1.0f) ? yAboveOne : NaN;
 }
@@ -142,6 +146,22 @@ float clipOp(float x)
 	return clamp(x, GetAlpha(), GetBeta());
 }
 
+
+#if WEBGPU_PROFILE
+// WGSL/Tint SPIR-V reader rejects OpIsInf/OpIsNan; evaluate IEEE-754 exponent/mantissa bits directly.
+float WebGPU_IsInf(float x)
+{
+	return ((asuint(x) & 0x7FFFFFFFu) == 0x7F800000u) ? 1.0f : 0.0f;
+}
+
+float WebGPU_IsNan(float x)
+{
+	return ((asuint(x) & 0x7FFFFFFFu) > 0x7F800000u) ? 1.0f : 0.0f;
+}
+
+#define isinf(X) WebGPU_IsInf(X)
+#define isnan(X) WebGPU_IsNan(X)
+#endif
 
 [numthreads(THREADGROUP_SIZE_X, 1, 1)]
 void ElementWiseUnary(in const uint3 DispatchThreadID : SV_DispatchThreadID)

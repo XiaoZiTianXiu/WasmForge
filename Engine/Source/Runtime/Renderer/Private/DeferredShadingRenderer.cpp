@@ -1865,12 +1865,38 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 		if (bNaniteEnabled)
 		{
 			TArray<FConvexVolume, TInlineAllocator<2>> NaniteCullingViews;
+			TArray<FNaniteVisibilityViewDistanceInfo, TInlineAllocator<2>> NaniteViewDistanceInfos;
+
+			static const auto* CVarDistanceCullToSphereEdgePtr = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DistanceCullToSphereEdge"));
+			static const auto* CVarFoliageCullAllPtr = IConsoleManager::Get().FindConsoleVariable(TEXT("foliage.CullAll"));
+			static const auto* CVarMinScreenIgnoreDistPtr = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MinScreenBoundsIgnoreDistance.Experimental"));
+			static const auto* CVarMinScreenRadiusCutoffPtr = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MinScreenBoundsSphereRadiusCutoff.Experimental"));
+
+			const bool bDistanceCullToSphereEdge = CVarDistanceCullToSphereEdgePtr ? (CVarDistanceCullToSphereEdgePtr->GetInt() != 0) : true;
+			const bool bCullAllFoliage = CVarFoliageCullAllPtr ? (CVarFoliageCullAllPtr->GetInt() >= 1) : false;
+			const float MinScreenIgnoreDist = CVarMinScreenIgnoreDistPtr ? CVarMinScreenIgnoreDistPtr->GetFloat() : 0.0f;
+			const float MinScreenRadiusCutoff = CVarMinScreenRadiusCutoffPtr ? CVarMinScreenRadiusCutoffPtr->GetFloat() : 1.0f;
+			const float ViewDistanceScale = GetCachedScalabilityCVars().ViewDistanceScale;
 
 			// For now we'll share the same visibility results across all views
 			for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ViewIndex++)
 			{
 				FViewInfo& View = Views[ViewIndex];
 				NaniteCullingViews.Add(View.ViewFrustum);
+
+				FNaniteVisibilityViewDistanceInfo DistInfo;
+				DistInfo.CullingOrigin = View.CullingOrigin;
+				DistInfo.MaxDrawDistanceScale = ViewDistanceScale * GetCachedScalabilityCVars().CalculateFieldOfViewDistanceScale(View.DesiredFOV);
+				DistInfo.ViewDistanceScale = ViewDistanceScale;
+				DistInfo.MinScreenBoundsRadiusSq = ScreenVisibilityGetMinScreenBoundsRadiusSquared(View);
+				DistInfo.MinScreenBoundsIgnoreDistance = MinScreenIgnoreDist;
+				DistInfo.MinScreenBoundsSphereRadiusCutoff = MinScreenRadiusCutoff;
+				const FMatrix& ViewToClip = View.ViewMatrices.GetViewToClip();
+				DistInfo.MaxProjScaleSq = FMath::Max(FMath::Square(float(ViewToClip.M[0][0])), FMath::Square(float(ViewToClip.M[1][1])));
+				DistInfo.bAllowDistanceCulling = !View.Family->EngineShowFlags.DistanceCulledPrimitives;
+				DistInfo.bDistanceCullToSphereEdge = bDistanceCullToSphereEdge;
+				DistInfo.bCullAllFoliage = bCullAllFoliage;
+				NaniteViewDistanceInfos.Add(DistInfo);
 			}
 
 			FNaniteVisibility& NaniteVisibility = Scene->NaniteVisibility[ENaniteMeshPass::BasePass];
@@ -1886,7 +1912,8 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 				NaniteCullingViews,
 				&NaniteRasterPipelines,
 				&NaniteShadingPipelines,
-				InitViewTaskDatas.VisibilityTaskData->GetComputeRelevanceTask()
+				InitViewTaskDatas.VisibilityTaskData->GetComputeRelevanceTask(),
+				NaniteViewDistanceInfos
 			);
 		}
 	}

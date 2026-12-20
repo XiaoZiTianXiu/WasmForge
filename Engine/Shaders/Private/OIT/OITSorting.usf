@@ -162,6 +162,7 @@ float4x4 LocalToWorld; // GPU scene buffer instead? How?
 float4x4 LocalToView;
 
 uint SourcePrimitiveType;
+uint SourceIndexStrideBytes;
 uint NumPrimitives;
 uint NumIndices;
 uint SourceFirstIndex;
@@ -175,7 +176,24 @@ float ViewBoundMaxZ;
 float ViewBoundMinZ;
 
 Buffer<float> PositionBuffer;
+#if WEBGPU_PROFILE
+ByteAddressBuffer IndexBuffer;
+uint LoadSourceIndex(uint Idx)
+{
+	if (SourceIndexStrideBytes == 2u)
+	{
+		const uint Word = IndexBuffer.Load((Idx & ~1u) * 2u);
+		return (Word >> ((Idx & 1u) * 16u)) & 0xFFFFu;
+	}
+	return IndexBuffer.Load(Idx * 4u);
+}
+#else
 Buffer<uint> IndexBuffer;
+uint LoadSourceIndex(uint Idx)
+{
+	return IndexBuffer[Idx];
+}
+#endif
 
 RWBuffer<uint> OutIndexBuffer;
 RWBuffer<uint> OutSliceCounterBuffer;
@@ -206,9 +224,9 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID, uint GroupThreadId : S
 	if (bIsValid)
 	{
 		const FTriIndex Tri = GetTriangleIndices(PrimitiveId, SourceFirstIndex, SourcePrimitiveType);
-		const uint I0 = 3 * clamp(IndexBuffer[Tri.I0] + SourceBaseVertexIndex, SourceMinVertexIndex, SourceMaxVertexIndex);
-		const uint I1 = 3 * clamp(IndexBuffer[Tri.I1] + SourceBaseVertexIndex, SourceMinVertexIndex, SourceMaxVertexIndex);
-		const uint I2 = 3 * clamp(IndexBuffer[Tri.I2] + SourceBaseVertexIndex, SourceMinVertexIndex, SourceMaxVertexIndex);
+		const uint I0 = 3 * clamp(LoadSourceIndex(Tri.I0) + SourceBaseVertexIndex, SourceMinVertexIndex, SourceMaxVertexIndex);
+		const uint I1 = 3 * clamp(LoadSourceIndex(Tri.I1) + SourceBaseVertexIndex, SourceMinVertexIndex, SourceMaxVertexIndex);
+		const uint I2 = 3 * clamp(LoadSourceIndex(Tri.I2) + SourceBaseVertexIndex, SourceMinVertexIndex, SourceMaxVertexIndex);
 
 		// Position buffer store data as a float, not float3
 		const float3 P0 = float3(PositionBuffer[I0], PositionBuffer[I0+1], PositionBuffer[I0+2]);
@@ -328,6 +346,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 #if SHADER_WRITE
 
 uint SourcePrimitiveType;
+uint SourceIndexStrideBytes;
 uint NumPrimitives;
 uint NumIndices;
 uint SrcFirstIndex;
@@ -337,7 +356,24 @@ uint SortType;
 Buffer<uint>  SliceOffsetsBuffer;
 Buffer<FPackedSliceAndOffset> PrimitiveSliceBuffer;
 
+#if WEBGPU_PROFILE
+ByteAddressBuffer IndexBuffer;
+uint LoadSourceIndex(uint Idx)
+{
+	if (SourceIndexStrideBytes == 2u)
+	{
+		const uint Word = IndexBuffer.Load((Idx & ~1u) * 2u);
+		return (Word >> ((Idx & 1u) * 16u)) & 0xFFFFu;
+	}
+	return IndexBuffer.Load(Idx * 4u);
+}
+#else
 Buffer<uint> IndexBuffer;
+uint LoadSourceIndex(uint Idx)
+{
+	return IndexBuffer[Idx];
+}
+#endif
 RWBuffer<uint> OutIndexBuffer;
 
 [numthreads(256, 1, 1)]
@@ -366,9 +402,9 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	if (IsValid(DstTri, NumIndices))
 	{
-		OutIndexBuffer[DstTri.I0] = IndexBuffer[SrcTri.I0];
-		OutIndexBuffer[DstTri.I1] = IndexBuffer[SrcTri.I1];
-		OutIndexBuffer[DstTri.I2] = IndexBuffer[SrcTri.I2];
+		OutIndexBuffer[DstTri.I0] = LoadSourceIndex(SrcTri.I0);
+		OutIndexBuffer[DstTri.I1] = LoadSourceIndex(SrcTri.I1);
+		OutIndexBuffer[DstTri.I2] = LoadSourceIndex(SrcTri.I2);
 	}
 }
 #endif // SHADER_WRITE

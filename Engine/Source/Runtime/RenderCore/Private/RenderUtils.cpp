@@ -1693,13 +1693,9 @@ bool DoesPlatformSupportClassicShadowMaps(EShaderPlatform Platform)
 
 bool DoesPlatformSupportVirtualShadowMaps(EShaderPlatform Platform)
 {
-	// WebGPU lacks 64-bit texture atomics for VSM physical page pools; keep WebGPU Nanite on classic/CSM shadows.
-	if (IsWebGPUShaderPlatform(Platform))
-	{
-		return false;
-	}
-
-	// VSM allowed for this project/platform
+	// VSM allowed for this project/platform.
+	// WebGPU SM5 emulates texture atomics via linear storage buffers (VSM_EMULATED_TEXTURE_ATOMICS);
+	// mobile WebGPU ES3.1 remains excluded via DoesPlatformSupportNanite(Platform).
 	static FShaderPlatformCachedIniValue<int32> CVarPlatformVSMProjectEnabled(TEXT("r.Shadow.Virtual.ProjectEnabled"));
 	bool bIsProjectEnable = CVarPlatformVSMProjectEnabled.Get(Platform) != 0;
 

@@ -11,6 +11,47 @@
 #include "/Engine/Shared/VirtualShadowMapDefinitions.h"
 #include "VirtualShadowMapHandle.ush"
 
+#ifndef VSM_EMULATED_TEXTURE_ATOMICS
+#if WEBGPU_PROFILE
+#define VSM_EMULATED_TEXTURE_ATOMICS 1
+#else
+#define VSM_EMULATED_TEXTURE_ATOMICS 0
+#endif
+#endif
+
+// Linear indexing helpers used when VSM_EMULATED_TEXTURE_ATOMICS routes texture atomics to storage buffers (WebGPU).
+uint VSMPhysicalPoolLinearIndex(uint3 PhysPos, uint2 PoolSize)
+{
+	return (PhysPos.z * PoolSize.y + PhysPos.y) * PoolSize.x + PhysPos.x;
+}
+
+uint VSMPageTableLinearIndex(uint2 Coord, uint Stride)
+{
+	return Coord.y * Stride + Coord.x;
+}
+
+uint VSMGetMipPackedValue(uint4 Packed[2], uint MipIndex)
+{
+	if (MipIndex == 0u) return Packed[0].x;
+	if (MipIndex == 1u) return Packed[0].y;
+	if (MipIndex == 2u) return Packed[0].z;
+	if (MipIndex == 3u) return Packed[0].w;
+	if (MipIndex == 4u) return Packed[1].x;
+	if (MipIndex == 5u) return Packed[1].y;
+	if (MipIndex == 6u) return Packed[1].z;
+	return Packed[1].w;
+}
+
+uint VSMGetMipPackedOffset(uint4 MipOffsets[2], uint MipIndex)
+{
+	return VSMGetMipPackedValue(MipOffsets, MipIndex);
+}
+
+uint VSMGetMipPackedStride(uint4 MipStrides[2], uint MipIndex)
+{
+	return VSMGetMipPackedValue(MipStrides, MipIndex);
+}
+
 // NOTE: These page flags are combined hierarchically using bitwise *OR*, so plan/negate them appropriately
 // Marks pages that are allocated
 #define VSM_FLAG_ALLOCATED						(1U << 0)
@@ -423,7 +464,7 @@ uint GetVirtualShadowMapHZBArrayIndex(bool bUseStaticOcclusion)
 uint4 GatherPageTable(Texture2D<uint> PageTableTexture, uint2 TexelCoord, uint HMipLevel, float2 UVScaleFactor)
 {
 	uint2 TexelCoordMip = TexelCoord >> HMipLevel;
-#if COMPILER_SUPPORTS_GATHER_LOD_RED
+#if COMPILER_SUPPORTS_GATHER_LOD_RED && !WEBGPU_PROFILE
 	// Offset to 2x2 footprint center and scale to UV space
 	float MipScale = float(1U << HMipLevel);
 	float2 UV = float2(TexelCoordMip + uint2(1U, 1U)) * MipScale * UVScaleFactor;

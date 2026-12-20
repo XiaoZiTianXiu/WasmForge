@@ -188,7 +188,7 @@
 #define MATERIAL_WORKS_WITH_DUAL_SOURCE_COLOR_BLENDING (MATERIAL_SHADINGMODEL_THIN_TRANSLUCENT || SUBSTRATE_BLENDING_TRANSLUCENT_COLOREDTRANSMITTANCE )
 #define OUTPUTS_COVERAGE (MATERIALBLENDING_MASKED_USING_COVERAGE && !EARLY_Z_PASS_ONLY_MATERIAL_MASKING)
 
-#define OIT_ENABLED (PROJECT_OIT && PERMUTATION_SUPPORTS_OIT && PLATFORM_SUPPORTS_ROV && (MATERIALBLENDING_TRANSLUCENT || MATERIALBLENDING_ADDITIVE || MATERIAL_WORKS_WITH_DUAL_SOURCE_COLOR_BLENDING))
+#define OIT_ENABLED (PROJECT_OIT && PERMUTATION_SUPPORTS_OIT && (PLATFORM_SUPPORTS_ROV || WEBGPU_PROFILE) && (MATERIALBLENDING_TRANSLUCENT || MATERIALBLENDING_ADDITIVE || MATERIAL_WORKS_WITH_DUAL_SOURCE_COLOR_BLENDING))
 
 #if OIT_ENABLED
 #define OIT_IS_BASEPASS 1
@@ -2535,6 +2535,21 @@ void FPixelShaderInOut_MainPS(
 	{
 		const float OpacityThreshold = 10e-4f;
 
+	#if WEBGPU_PROFILE
+		#if OUTPUT_PIXEL_DEPTH_OFFSET
+		const float OITFragDeviceZ = Out.Depth;
+		#else
+		const float OITFragDeviceZ = In.SvPosition.z;
+		#endif
+		const uint2 OITDepthPixelCoord = uint2(clamp(
+			int2(MaterialParameters.ViewBufferUV * View.BufferSizeAndInvSize.xy),
+			int2(0, 0),
+			max(int2(View.BufferSizeAndInvSize.xy) - 1, int2(0, 0))));
+		#define OIT_ADD_SAMPLE(PixelCoord, Color, Trans, LinearDepth) AddOITSample(PixelCoord, OITDepthPixelCoord, Color, Trans, LinearDepth, OITFragDeviceZ)
+	#else
+		#define OIT_ADD_SAMPLE(PixelCoord, Color, Trans, LinearDepth) AddOITSample(PixelCoord, Color, Trans, LinearDepth)
+	#endif
+
 		#if MATERIAL_WORKS_WITH_DUAL_SOURCE_COLOR_BLENDING
 		{
 			#if !SUBSTRATE_ENABLED
@@ -2543,18 +2558,18 @@ void FPixelShaderInOut_MainPS(
 			#endif
 
 			// Add early out threshold?
-			AddOITSample(uint2(In.SvPosition.xy), AdjustedDualBlendAdd, AdjustedDualBlendMul, MaterialParameters.ScreenPosition.w);
+			OIT_ADD_SAMPLE(uint2(In.SvPosition.xy), AdjustedDualBlendAdd, AdjustedDualBlendMul, MaterialParameters.ScreenPosition.w);
 			Out.MRT[0] = half4(0, 0, 0, 0);
 			Out.MRT[1] = half4(1, 1, 1, 1);
 		}
 		#elif SUBSTRATE_TRANSLUCENT_MATERIAL && !MATERIAL_DOMAIN_POSTPROCESS
 		{
 			#if SUBSTRATE_BLENDING_COLOREDTRANSMITTANCEONLY
-			AddOITSample(uint2(In.SvPosition.xy), float3(0, 0, 0), FoggedColor, MaterialParameters.ScreenPosition.w);
+			OIT_ADD_SAMPLE(uint2(In.SvPosition.xy), float3(0, 0, 0), FoggedColor, MaterialParameters.ScreenPosition.w);
 			Out.MRT[0] = half4(1, 1, 1, 1);
 			Out.MRT[1] = half4(0, 0, 0, 0);
 			#else
-			AddOITSample(uint2(In.SvPosition.xy), AdjustedDualBlendAdd, AdjustedDualBlendMul, MaterialParameters.ScreenPosition.w);
+			OIT_ADD_SAMPLE(uint2(In.SvPosition.xy), AdjustedDualBlendAdd, AdjustedDualBlendMul, MaterialParameters.ScreenPosition.w);
 			Out.MRT[0] = half4(0, 0, 0, 0);
 			Out.MRT[1] = half4(1, 1, 1, 1);
 			#endif
@@ -2574,11 +2589,13 @@ void FPixelShaderInOut_MainPS(
 
 			if (Opacity > OpacityThreshold)
 			{
-				AddOITSample(uint2(In.SvPosition.xy), WriteColor, 1.f - Opacity, MaterialParameters.ScreenPosition.w);
+				OIT_ADD_SAMPLE(uint2(In.SvPosition.xy), WriteColor, 1.f - Opacity, MaterialParameters.ScreenPosition.w);
 			}
 			Out.MRT[0] = half4(0, 0, 0, 0);
 		}
 		#endif
+
+	#undef OIT_ADD_SAMPLE
 	}
 #endif // OIT_ENABLED
 

@@ -122,11 +122,20 @@ Buffer<uint>	SimRootToUniqueTriangleIndexBuffer;
 #endif
 
 uint InstanceRegisteredIndex;
+#if WEBGPU_PROFILE && PERMUTATION_DYNAMIC_GEOMETRY >= 1
+// WebGPU SM5 allows at most 16 storage buffers per stage. Under dynamic geometry + simulation (+ deformer),
+// binding separate OutSim/OutRenHairPositionOffsetBuffer SRVs reaches 17-18 storage buffers.
+// FHairUpdatePositionOffsetCS populates those buffers from RootTriangleCurrPositionBuffer[0].xyz, which is
+// already bound here as SimRootDeformedPositionBuffer / RenRootDeformedPositionBuffer.
+float3 GetSimPositionOffset() { return SimRootDeformedPositionBuffer[0].xyz; }
+float3 GetRenPositionOffset() { return RenRootDeformedPositionBuffer[0].xyz; }
+#else
 StructuredBuffer<float4> OutSimHairPositionOffsetBuffer;
 StructuredBuffer<float4> OutRenHairPositionOffsetBuffer;
 
 float3 GetSimPositionOffset() { return ReadSimPositionOffset(OutSimHairPositionOffsetBuffer, InstanceRegisteredIndex); }
 float3 GetRenPositionOffset() { return ReadRenPositionOffset(OutRenHairPositionOffsetBuffer, InstanceRegisteredIndex); }
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Deformation offset

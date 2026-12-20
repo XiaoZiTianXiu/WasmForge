@@ -3,6 +3,7 @@
 
 #include "NNEHlslShadersCastCS.h"
 
+#include "DataDrivenShaderPlatformInfo.h"
 #include "NNE.h"
 #include "NNEHlslShadersTypeHelper.h"
 #include "ShaderCompilerCore.h"
@@ -27,6 +28,15 @@ namespace UE::NNEHlslShaders::Internal
 		ENNEShaderDataType InputType = PermutationVector.Get<TCastCS::FInputType>();
 		ENNEShaderDataType OutputType = PermutationVector.Get<TCastCS::FOutputType>();
 
+		const bool bUsesFloat16 = InputType == ENNEShaderDataType::FLOAT16 || OutputType == ENNEShaderDataType::FLOAT16;
+		const bool bSupportsRealTypes =
+			FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) != ERHIFeatureSupport::Unsupported
+			&& !IsWebGPUShaderPlatform(Parameters.Platform);
+		if (bUsesFloat16 && !bSupportsRealTypes)
+		{
+			return false;
+		}
+
 		return SupportedTypes.Contains(InputType) && SupportedTypes.Contains(OutputType);
 	}
 
@@ -42,7 +52,10 @@ namespace UE::NNEHlslShaders::Internal
 		OutEnvironment.SetDefine(TEXT("INPUT_TYPE"),  ShaderDataTypeToName(InputType));
 		OutEnvironment.SetDefine(TEXT("OUTPUT_TYPE"), ShaderDataTypeToName(OutputType));
 
-		OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		if (InputType == ENNEShaderDataType::FLOAT16 || OutputType == ENNEShaderDataType::FLOAT16)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		}
 	}
 
 	IMPLEMENT_GLOBAL_SHADER(TCastCS, "/NNEHlslShaders/NNEHlslShadersCast.usf", "Cast", SF_Compute);

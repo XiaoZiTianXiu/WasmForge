@@ -165,7 +165,7 @@ static bool IsHairStrandsAdaptiveVoxelAllocationEnable()
 
 bool IsHairStrandsVoxelizationEnable(EShaderPlatform ShaderPlatform)
 {
-	return RHISupportsVolumeTextureAtomics(ShaderPlatform) && GHairVoxelizationEnable > 0;
+	return (RHISupportsVolumeTextureAtomics(ShaderPlatform) || IsWebGPUShaderPlatform(ShaderPlatform)) && GHairVoxelizationEnable > 0;
 }
 
 bool IsHairStrandsForVoxelTransmittanceAndShadowEnable(EShaderPlatform ShaderPlatform)
@@ -199,13 +199,14 @@ class FVirtualVoxelInjectOpaqueCS : public FGlobalShader
 		SHADER_PARAMETER(uint32, VoxelMarkCount)
 		RDG_BUFFER_ACCESS(IndirectDispatchArgs, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D, OutPageTexture)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutPageAtomicBuffer)
 
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, ViewUniformBuffer)
 	END_SHADER_PARAMETER_STRUCT()
 
 public:
 	static FIntVector GetGroupSize() { return GHairVoxel_GroupSize_NumVoxelPerPage_1_NumAllocatedPage; }
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && RHISupportsVolumeTextureAtomics(Parameters.Platform); }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && (RHISupportsVolumeTextureAtomics(Parameters.Platform) || IsWebGPUShaderPlatform(Parameters.Platform)); }
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -223,7 +224,8 @@ static void AddVirtualVoxelInjectOpaquePass(
 	const FViewInfo& View,
 	const FHairStrandsVoxelResources& VoxelResources,
 	const uint32& MacroGroupId,
-	FRDGTextureUAVRef OutTexturePage)
+	FRDGTextureUAVRef OutTexturePage,
+	FRDGBufferUAVRef OutPageAtomicBuffer = nullptr)
 {
 	FSceneTextureParameters SceneTextures = GetSceneTextureParameters(GraphBuilder, View);
 
@@ -242,6 +244,7 @@ static void AddVirtualVoxelInjectOpaquePass(
 	Parameters->SceneTextures = SceneTextures;
 	Parameters->MacroGroupId = MacroGroupId;
 	Parameters->OutPageTexture = OutTexturePage;
+	Parameters->OutPageAtomicBuffer = OutPageAtomicBuffer;
 	Parameters->IndirectDispatchArgs = VoxelResources.IndirectArgsBuffer;
 	TShaderMapRef<FVirtualVoxelInjectOpaqueCS> ComputeShader(View.ShaderMap);
 	const FGlobalShaderMap* GlobalShaderMap = View.ShaderMap;
@@ -953,11 +956,12 @@ static FHairStrandsVoxelResources AllocateVirtualVoxelResources(
 		check(FMath::IsPowerOfTwo(Out.Parameters.Common.PageResolution));
 		const uint32 MipCount = FMath::Log2(static_cast<float>(Out.Parameters.Common.PageResolution)) + 1;
 
+		const ETextureCreateFlags AtomicFlag = IsWebGPUShaderPlatform(View.GetShaderPlatform()) ? TexCreate_None : TexCreate_AtomicCompatible;
 		FRDGTextureDesc Desc = FRDGTextureDesc::Create3D(
 			Out.Parameters.Common.PageTextureResolution,
 			PF_R32_UINT, 
 			FClearValueBinding::Black, 
-			TexCreate_UAV | TexCreate_ShaderResource | TexCreate_NoFastClear | TexCreate_3DTiling | TexCreate_AtomicCompatible,
+			TexCreate_UAV | TexCreate_ShaderResource | TexCreate_NoFastClear | TexCreate_3DTiling | AtomicFlag,
 			MipCount);
 		Out.PageTexture = GraphBuilder.CreateTexture(Desc, TEXT("Hair.VoxelPageTexture"));
 	}
@@ -1088,13 +1092,14 @@ class FVoxelRasterComputeCS : public FGlobalShader
 		SHADER_PARAMETER(uint32, FrameIdMod8)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FHairStrandsInstanceParameters, HairInstance)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D, OutPageTexture)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, OutPageAtomicBuffer)
 		SHADER_PARAMETER(uint32, VertexCount)
 		SHADER_PARAMETER(float, CoverageScale)
 	END_SHADER_PARAMETER_STRUCT()
 
 public:
 	static uint32 GetGroupSize() { return HAIR_VERTEXCOUNT_GROUP_SIZE; }
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && RHISupportsVolumeTextureAtomics(Parameters.Platform); }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && (RHISupportsVolumeTextureAtomics(Parameters.Platform) || IsWebGPUShaderPlatform(Parameters.Platform)); }
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -1117,13 +1122,16 @@ static void AddVirtualVoxelizationRasterPass(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo* ViewInfo,
 	const FHairStrandsVoxelResources& VoxelResources,
-	const TArray<FInstanceData>& InstanceDatas)
+	const TArray<FInstanceData>& InstanceDatas,
+	FRDGBufferRef PageAtomicBuffer = nullptr)
 {
 	RDG_EVENT_SCOPE_STAT(GraphBuilder, HairStrandsVoxelize, "HairStrandsVoxelize");
 
 	if (ViewInfo)
 	{
-		FRDGTextureUAVRef PageTextureUAV = GraphBuilder.CreateUAV(VoxelResources.PageTexture, ERDGUnorderedAccessViewFlags::SkipBarrier);
+		const bool bUseBufferAtomics = PageAtomicBuffer != nullptr;
+		FRDGTextureUAVRef PageTextureUAV = bUseBufferAtomics ? nullptr : GraphBuilder.CreateUAV(VoxelResources.PageTexture, ERDGUnorderedAccessViewFlags::SkipBarrier);
+		FRDGBufferUAVRef PageAtomicBufferUAV = bUseBufferAtomics ? GraphBuilder.CreateUAV(PageAtomicBuffer, ERDGUnorderedAccessViewFlags::SkipBarrier) : nullptr;
 
 		const uint32 FrameIdMode8 = ViewInfo->ViewState ? (ViewInfo->ViewState->GetFrameIndex() % 8) : 0;
 		const FVector& TranslatedWorldOffset = ViewInfo->ViewMatrices.GetPreViewTranslation();
@@ -1145,6 +1153,7 @@ static void AddVirtualVoxelizationRasterPass(
 			PassParameters->VirtualVoxelParams = VoxelResources.Parameters.Common;
 			PassParameters->MacroGroupId = InstanceData.MacroGroupId;
 			PassParameters->OutPageTexture = PageTextureUAV;
+			PassParameters->OutPageAtomicBuffer = PageAtomicBufferUAV;
 			PassParameters->FrameIdMod8 = FrameIdMode8;
 			PassParameters->VertexCount = PointCount;
 			PassParameters->CoverageScale = CoverageScale;
@@ -1164,6 +1173,55 @@ static void AddVirtualVoxelizationRasterPass(
 			}
 		}
 	}
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// WebGPU buffer-atomic resolve pass: copies linear RWStructuredBuffer<uint> voxel accumulator into Texture3D<uint> PageTexture mip 0.
+class FVoxelCopyBufferToPageTextureCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FVoxelCopyBufferToPageTextureCS);
+	SHADER_USE_PARAMETER_STRUCT(FVoxelCopyBufferToPageTextureCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntVector, PageTextureResolution)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, InPageAtomicBuffer)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint>, OutPageTexture)
+	END_SHADER_PARAMETER_STRUCT()
+
+public:
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsHairStrandsSupported(EHairStrandsShaderType::Strands, Parameters.Platform) && IsWebGPUShaderPlatform(Parameters.Platform);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("SHADER_COPY_BUFFER_TO_PAGETEXTURE"), 1);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FVoxelCopyBufferToPageTextureCS, "/Engine/Private/HairStrands/HairStrandsVoxelRasterCompute.usf", "CopyBufferToPageTextureCS", SF_Compute);
+
+static void AddVirtualVoxelCopyBufferToPageTexturePass(
+	FRDGBuilder& GraphBuilder,
+	const FViewInfo& View,
+	const FHairStrandsVoxelResources& VoxelResources,
+	FRDGBufferRef PageAtomicBuffer)
+{
+	const FIntVector PageTexRes = VoxelResources.Parameters.Common.PageTextureResolution;
+	FVoxelCopyBufferToPageTextureCS::FParameters* Parameters = GraphBuilder.AllocParameters<FVoxelCopyBufferToPageTextureCS::FParameters>();
+	Parameters->PageTextureResolution = PageTexRes;
+	Parameters->InPageAtomicBuffer = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(PageAtomicBuffer));
+	Parameters->OutPageTexture = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(VoxelResources.PageTexture, 0));
+
+	TShaderMapRef<FVoxelCopyBufferToPageTextureCS> ComputeShader(View.ShaderMap);
+	FComputeShaderUtils::AddPass(
+		GraphBuilder,
+		RDG_EVENT_NAME("HairStrands::VoxelCopyBufferToPageTexture"),
+		ComputeShader,
+		Parameters,
+		FComputeShaderUtils::GetGroupCount(PageTexRes, FIntVector(4, 4, 4)));
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1411,16 +1469,38 @@ void VoxelizeHairStrands(
 	FHairStrandsViewStateData* HairStrandsViewStateData = View.ViewState ? &View.ViewState->HairStrandsViewStateData : nullptr;
 	VirtualVoxelResources = AllocateVirtualVoxelResources(GraphBuilder, View, PreViewStereoCorrection, *TransientResources, MacroGroupDatas, MacroGroupResources, PageToPageIndexBuffer, HairStrandsViewStateData);
 
-	IndirectVoxelPageClear(GraphBuilder, View, VirtualVoxelResources);
-	AddVirtualVoxelizationRasterPass(GraphBuilder, &View, VirtualVoxelResources, InstanceDatas);
+	const bool bUseBufferAtomics = IsWebGPUShaderPlatform(View.GetShaderPlatform());
+	FRDGBufferRef PageAtomicBuffer = nullptr;
+	if (bUseBufferAtomics)
+	{
+		const FIntVector PageTexRes = VirtualVoxelResources.Parameters.Common.PageTextureResolution;
+		const uint32 NumVoxels = FMath::Max(1u, uint32(PageTexRes.X) * uint32(PageTexRes.Y) * uint32(PageTexRes.Z));
+		PageAtomicBuffer = GraphBuilder.CreateBuffer(
+			FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumVoxels),
+			TEXT("Hair.VoxelPageAtomicBuffer"));
+		// Native zero-clear (wgpuCommandEncoderClearBuffer) initializes the entire 3D voxel buffer before atomic accumulation.
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PageAtomicBuffer), 0u);
+	}
+	else
+	{
+		IndirectVoxelPageClear(GraphBuilder, View, VirtualVoxelResources);
+	}
+
+	AddVirtualVoxelizationRasterPass(GraphBuilder, &View, VirtualVoxelResources, InstanceDatas, PageAtomicBuffer);
 
 	if (GHairVoxelInjectOpaqueDepthEnable > 0)
 	{
-		FRDGTextureUAVRef PageTextureUAV = GraphBuilder.CreateUAV(VirtualVoxelResources.PageTexture, ERDGUnorderedAccessViewFlags::SkipBarrier);
+		FRDGTextureUAVRef PageTextureUAV = bUseBufferAtomics ? nullptr : GraphBuilder.CreateUAV(VirtualVoxelResources.PageTexture, ERDGUnorderedAccessViewFlags::SkipBarrier);
+		FRDGBufferUAVRef PageAtomicBufferUAV = bUseBufferAtomics ? GraphBuilder.CreateUAV(PageAtomicBuffer, ERDGUnorderedAccessViewFlags::SkipBarrier) : nullptr;
 		for (uint32 MacroGroupId : ValidMacroGroupIDs)
 		{
-			AddVirtualVoxelInjectOpaquePass(GraphBuilder, View, VirtualVoxelResources, MacroGroupId, PageTextureUAV);
+			AddVirtualVoxelInjectOpaquePass(GraphBuilder, View, VirtualVoxelResources, MacroGroupId, PageTextureUAV, PageAtomicBufferUAV);
 		}
+	}
+
+	if (bUseBufferAtomics)
+	{
+		AddVirtualVoxelCopyBufferToPageTexturePass(GraphBuilder, View, VirtualVoxelResources, PageAtomicBuffer);
 	}
 
 	AddVirtualVoxelGenerateMipPass(GraphBuilder, View, VirtualVoxelResources, PageToPageIndexBuffer);

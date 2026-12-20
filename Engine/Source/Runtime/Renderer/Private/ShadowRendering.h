@@ -320,6 +320,9 @@ BEGIN_GLOBAL_SHADER_PARAMETER_STRUCT(FShadowDepthPassUniformParameters,)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer< uint4 >, AllocatedPageRectBounds)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer< uint4 >, UncachedPageRectBounds)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2DArray< uint >, OutDepthBufferArray)
+	// WebGPU (VSM_EMULATED_TEXTURE_ATOMICS): linear buffer alias of PhysicalPagePool for non-Nanite VSM InterlockedMax.
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer, OutDepthBufferArrayLinear)
+	SHADER_PARAMETER(FIntPoint, PhysicalPoolSize)
 END_GLOBAL_SHADER_PARAMETER_STRUCT()
 
 BEGIN_GLOBAL_SHADER_PARAMETER_STRUCT(FMobileShadowDepthPassUniformParameters, RENDERER_API)

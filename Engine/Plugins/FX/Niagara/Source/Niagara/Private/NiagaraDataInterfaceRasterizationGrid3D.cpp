@@ -7,7 +7,9 @@
 #include "NiagaraSystemInstance.h"
 #include "NiagaraRenderer.h"
 #include "DataDrivenShaderPlatformInfo.h"
+#include "GlobalShader.h"
 #include "RenderGraphUtils.h"
+#include "ShaderParameterStruct.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(NiagaraDataInterfaceRasterizationGrid3D)
 
@@ -16,17 +18,24 @@
 namespace NDIRasterizationGrid3DLocal
 {
 	BEGIN_SHADER_PARAMETER_STRUCT(FShaderParameters,)
-		SHADER_PARAMETER(FIntVector,						NumCells)
-		SHADER_PARAMETER(FVector3f,							UnitToUV)
-		SHADER_PARAMETER(float,								Precision)
-		SHADER_PARAMETER(int,								NumAttributes)
-		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<int>,	IntGrid)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<int>,	OutputIntGrid)
-		SHADER_PARAMETER_SRV(Buffer<float4>,				PerAttributeData)
+		SHADER_PARAMETER(FIntVector,							NumCells)
+		SHADER_PARAMETER(FVector3f,								UnitToUV)
+		SHADER_PARAMETER(float,									Precision)
+		SHADER_PARAMETER(int,									NumAttributes)
+		SHADER_PARAMETER(FIntVector,							GridTextureSize)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture3D<int>,		IntGrid)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<int>,		OutputIntGrid)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<int>,	IntGridBuffer)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<int>,OutputIntGridBuffer)
+		SHADER_PARAMETER_SRV(Buffer<float4>,					PerAttributeData)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static const FString IntGridName(TEXT("_IntGrid"));
 	static const FString OutputIntGridName(TEXT("_OutputIntGrid"));
+	static const FString IntGridBufferName(TEXT("_IntGridBuffer"));
+	static const FString OutputIntGridBufferName(TEXT("_OutputIntGridBuffer"));
+	static const FString GridTextureSizeName(TEXT("_GridTextureSize"));
+	static const FString IsValidCoordFunctionName(TEXT("_IsValidCoord"));
 	static const FString PrecisionName(TEXT("_Precision"));
 
 	static const FName SetNumCellsFunctionName("SetNumCells");
@@ -61,6 +70,134 @@ namespace NDIRasterizationGrid3DLocal
 		TEXT("The max number of supported grid cells in Niagara. Overflowing this threshold will cause the sim to warn and fail. \n"),
 		ECVF_Default
 	);
+}
+
+class FNiagaraClearIntBuffer3DCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FNiagaraClearIntBuffer3DCS);
+	SHADER_USE_PARAMETER_STRUCT(FNiagaraClearIntBuffer3DCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntVector, GridTextureSize)
+		SHADER_PARAMETER(int32, ResetValue)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<int>, OutBuffer)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsWebGPUShaderPlatform(Parameters.Platform) && IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("NIAGARA_CLEAR_INT_BUFFER_3D"), 1);
+	}
+};
+
+class FNiagaraCopyIntBufferToTexture3DCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FNiagaraCopyIntBufferToTexture3DCS);
+	SHADER_USE_PARAMETER_STRUCT(FNiagaraCopyIntBufferToTexture3DCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntVector, GridTextureSize)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<int>, InBuffer)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<int>, OutTexture)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsWebGPUShaderPlatform(Parameters.Platform) && IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("NIAGARA_COPY_INT_BUFFER_TO_TEXTURE_3D"), 1);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FNiagaraClearIntBuffer3DCS, "/Plugin/FX/Niagara/Private/NiagaraIntAtomicResolve.usf", "ClearIntBuffer3DCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FNiagaraCopyIntBufferToTexture3DCS, "/Plugin/FX/Niagara/Private/NiagaraIntAtomicResolve.usf", "CopyIntBufferToTexture3DCS", SF_Compute);
+
+namespace NDIRasterizationGrid3DLocal
+{
+	struct FWebGPUAtomicGrid3DBuffer
+	{
+		TRefCountPtr<FRDGPooledBuffer> Buffer;
+		FIntVector TextureSize = FIntVector::ZeroValue;
+		bool bWroteThisFrame = false;
+
+		FRDGBufferRef GetOrRegisterBuffer(FRDGBuilder& GraphBuilder) const
+		{
+			check(Buffer.IsValid());
+			if (FRDGBufferRef Existing = GraphBuilder.FindExternalBuffer(Buffer))
+			{
+				return Existing;
+			}
+			return GraphBuilder.RegisterExternalBuffer(Buffer);
+		}
+
+		void Release()
+		{
+			Buffer.SafeRelease();
+			TextureSize = FIntVector::ZeroValue;
+			bWroteThisFrame = false;
+		}
+	};
+
+	using FAtomicBufferKey = TPair<const FNiagaraDataInterfaceProxyRasterizationGrid3D*, FNiagaraSystemInstanceID>;
+	static TMap<FAtomicBufferKey, FWebGPUAtomicGrid3DBuffer> GWebGPUAtomicGrid3DBuffers;
+
+	static void ClearWebGPUAtomicGrid3DBuffer(
+		FRDGBuilder& GraphBuilder,
+		EShaderPlatform ShaderPlatform,
+		FRDGBufferRef Buffer,
+		const FIntVector& TextureSize,
+		int32 ResetValue)
+	{
+		if (ResetValue == 0)
+		{
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Buffer)), 0u);
+		}
+		else
+		{
+			FNiagaraClearIntBuffer3DCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FNiagaraClearIntBuffer3DCS::FParameters>();
+			PassParameters->GridTextureSize = TextureSize;
+			PassParameters->ResetValue = ResetValue;
+			PassParameters->OutBuffer = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Buffer));
+
+			TShaderMapRef<FNiagaraClearIntBuffer3DCS> ComputeShader(GetGlobalShaderMap(ShaderPlatform));
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("NiagaraRasterizationGrid3D::ClearAtomicBuffer"),
+				ComputeShader,
+				PassParameters,
+				FComputeShaderUtils::GetGroupCount(TextureSize, FIntVector(4, 4, 4)));
+		}
+	}
+
+	static void CopyWebGPUAtomicGrid3DBufferToTexture(
+		FRDGBuilder& GraphBuilder,
+		EShaderPlatform ShaderPlatform,
+		FRDGBufferRef InBuffer,
+		FRDGTextureUAVRef OutTextureUAV,
+		const FIntVector& TextureSize)
+	{
+		FNiagaraCopyIntBufferToTexture3DCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FNiagaraCopyIntBufferToTexture3DCS::FParameters>();
+		PassParameters->GridTextureSize = TextureSize;
+		PassParameters->InBuffer = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(InBuffer));
+		PassParameters->OutTexture = OutTextureUAV;
+
+		TShaderMapRef<FNiagaraCopyIntBufferToTexture3DCS> ComputeShader(GetGlobalShaderMap(ShaderPlatform));
+		FComputeShaderUtils::AddPass(
+			GraphBuilder,
+			RDG_EVENT_NAME("NiagaraRasterizationGrid3D::ResolveAtomicBufferToTexture3D"),
+			ComputeShader,
+			PassParameters,
+			FComputeShaderUtils::GetGroupCount(TextureSize, FIntVector(4, 4, 4)));
+	}
 }
 
 /*--------------------------------------------------------------------------------------------------------------------------*/
@@ -464,7 +601,7 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::Equals(const UNiagaraDataInterfac
 bool UNiagaraDataInterfaceRasterizationGrid3D::ShouldCompile(EShaderPlatform ShaderPlatform) const
 {
 	return
-		RHISupportsVolumeTextureAtomics(ShaderPlatform) &&
+		(RHISupportsVolumeTextureAtomics(ShaderPlatform) || IsWebGPUShaderPlatform(ShaderPlatform)) &&
 		RHIVolumeTextureRenderingSupportGuaranteed(ShaderPlatform) &&
 		Super::ShouldCompile(ShaderPlatform);
 }
@@ -484,19 +621,42 @@ void UNiagaraDataInterfaceRasterizationGrid3D::GetParameterDefinitionHLSL(const 
 
 	using namespace NDIRasterizationGrid3DLocal;
 
-	static const TCHAR *FormatDeclarations = TEXT(R"(			
+	static const TCHAR *FormatDeclarations = TEXT(R"(
+	#if WEBGPU_PROFILE
+		int3 {GridTextureSizeName};
+		StructuredBuffer<int> {IntGridBufferName};
+		RWStructuredBuffer<int> {OutputIntGridBufferName};
+	#else
 		Texture3D<int> {IntGridName};		
 		RWTexture3D<int> {OutputIntGridName};
+	#endif
 		float {Precision};
 		Buffer<float4> {PerAttributeDataName};
 		int {NumAttributesName};
+
+	#if WEBGPU_PROFILE
+		bool {IsValidCoordFunction}(int3 Coord, out uint OutLinearIndex)
+		{
+			if (all(Coord >= 0) && all(Coord < {GridTextureSizeName}))
+			{
+				OutLinearIndex = uint(Coord.x) + uint(Coord.y) * uint({GridTextureSizeName}.x) + uint(Coord.z) * uint({GridTextureSizeName}.x) * uint({GridTextureSizeName}.y);
+				return true;
+			}
+			OutLinearIndex = 0u;
+			return false;
+		}
+	#endif
 	)");
 	TMap<FString, FStringFormatArg> ArgsDeclarations = {				
-		{ TEXT("IntGridName"),    ParamInfo.DataInterfaceHLSLSymbol + IntGridName },
-		{ TEXT("OutputIntGridName"),    ParamInfo.DataInterfaceHLSLSymbol + OutputIntGridName},
-		{ TEXT("Precision"), ParamInfo.DataInterfaceHLSLSymbol + PrecisionName},
-		{ TEXT("PerAttributeDataName"), ParamInfo.DataInterfaceHLSLSymbol + PerAttributeDataName},
-		{ TEXT("NumAttributesName"), ParamInfo.DataInterfaceHLSLSymbol + UNiagaraDataInterfaceRWBase::NumAttributesName},
+		{ TEXT("IntGridName"),				ParamInfo.DataInterfaceHLSLSymbol + IntGridName },
+		{ TEXT("OutputIntGridName"),		ParamInfo.DataInterfaceHLSLSymbol + OutputIntGridName },
+		{ TEXT("IntGridBufferName"),		ParamInfo.DataInterfaceHLSLSymbol + IntGridBufferName },
+		{ TEXT("OutputIntGridBufferName"),	ParamInfo.DataInterfaceHLSLSymbol + OutputIntGridBufferName },
+		{ TEXT("GridTextureSizeName"),		ParamInfo.DataInterfaceHLSLSymbol + GridTextureSizeName },
+		{ TEXT("IsValidCoordFunction"),		ParamInfo.DataInterfaceHLSLSymbol + IsValidCoordFunctionName },
+		{ TEXT("Precision"),				ParamInfo.DataInterfaceHLSLSymbol + PrecisionName },
+		{ TEXT("PerAttributeDataName"),		ParamInfo.DataInterfaceHLSLSymbol + PerAttributeDataName },
+		{ TEXT("NumAttributesName"),		ParamInfo.DataInterfaceHLSLSymbol + UNiagaraDataInterfaceRWBase::NumAttributesName },
 	};
 	OutHLSL += FString::Format(FormatDeclarations, ArgsDeclarations);
 
@@ -548,6 +708,9 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 		{ TEXT("FunctionName"), FunctionInfo.InstanceName},
 		{ TEXT("IntGrid"), ParamInfo.DataInterfaceHLSLSymbol + IntGridName},
 		{ TEXT("OutputIntGrid"), ParamInfo.DataInterfaceHLSLSymbol + OutputIntGridName},
+		{ TEXT("IntGridBuffer"), ParamInfo.DataInterfaceHLSLSymbol + IntGridBufferName},
+		{ TEXT("OutputIntGridBuffer"), ParamInfo.DataInterfaceHLSLSymbol + OutputIntGridBufferName},
+		{ TEXT("IsValidCoordFunction"), ParamInfo.DataInterfaceHLSLSymbol + IsValidCoordFunctionName},
 		{TEXT("NumAttributesName"), ParamInfo.DataInterfaceHLSLSymbol + UNiagaraDataInterfaceRWBase::NumAttributesName},
 		{ TEXT("NumCellsName"), ParamInfo.DataInterfaceHLSLSymbol + UNiagaraDataInterfaceRWBase::NumCellsName},
 		{ TEXT("UnitToUVName"), ParamInfo.DataInterfaceHLSLSymbol + UNiagaraDataInterfaceRWBase::UnitToUVName},
@@ -583,7 +746,16 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
 					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						int UnusedPrev;
+						InterlockedExchange({OutputIntGridBuffer}[LinearIndex], {FloatToIntFunctionName}(In_Value), UnusedPrev);
+					}
+				#else
 					{OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)] = {FloatToIntFunctionName}(In_Value);
+				#endif
 				}
 			}
 		)");
@@ -599,8 +771,17 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				val = 0;				
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{	
-					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;			
-					{OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)] = In_Value;				
+					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						int UnusedPrev;
+						InterlockedExchange({OutputIntGridBuffer}[LinearIndex], In_Value, UnusedPrev);
+					}
+				#else
+					{OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)] = In_Value;
+				#endif
 				}
 			}
 		)");
@@ -615,8 +796,16 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				val = 0;					
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
-					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;		
-					InterlockedAdd({OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)], {FloatToIntFunctionName}(In_Value), val);					
+					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						InterlockedAdd({OutputIntGridBuffer}[LinearIndex], {FloatToIntFunctionName}(In_Value), val);
+					}
+				#else
+					InterlockedAdd({OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)], {FloatToIntFunctionName}(In_Value), val);
+				#endif
 				}
 			}
 
@@ -625,9 +814,17 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				Original_Value = 0.0;												
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
-					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;		
-					int OriginalIntValue;
+					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+					int OriginalIntValue = 0;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						InterlockedAdd({OutputIntGridBuffer}[LinearIndex], {FloatToIntFunctionName}(In_Value), OriginalIntValue);
+					}
+				#else
 					InterlockedAdd({OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)], {FloatToIntFunctionName}(In_Value), OriginalIntValue);
+				#endif
 					Original_Value = {IntToFloatFunctionName}(OriginalIntValue);
 				}
 			}
@@ -643,8 +840,16 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				val = 0;					
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
-					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;		
+					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						InterlockedAdd({OutputIntGridBuffer}[LinearIndex], In_Value);
+					}
+				#else
 					InterlockedAdd({OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)], In_Value);
+				#endif
 				}
 			}
 		)");
@@ -659,11 +864,31 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				val = 1;					
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
-					int OriginalValue;
+					int OriginalValue = 0;
 					int IntValue = {FloatToIntFunctionName}(In_Value);
 					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;	
 
 					int3 Index = int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z);
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(Index, LinearIndex))
+					{
+						InterlockedAdd({OutputIntGridBuffer}[LinearIndex], IntValue, OriginalValue);
+
+						int StoredValue = IntValue + OriginalValue;
+
+						// make sure to store max/min float value in the grid if we've over/underflowed
+						[branch]
+						if ((IntValue > 0 && StoredValue < OriginalValue) || (IntValue < 0 && StoredValue > OriginalValue))
+						{
+							val = 0;
+
+							int NewValue = IntValue > 0 ? 2147483647 : -2147483648;
+							int UnusedPrev;
+							InterlockedExchange({OutputIntGridBuffer}[LinearIndex], NewValue, UnusedPrev);
+						}
+					}
+				#else
 					InterlockedAdd({OutputIntGrid}[Index], IntValue, OriginalValue);
 
 					int StoredValue = IntValue + OriginalValue;
@@ -677,6 +902,7 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 						int NewValue = IntValue > 0 ? 2147483647 : -2147483648;
 						{OutputIntGrid}[Index] = NewValue;
 					}
+				#endif
 				}
 			}
 		)");
@@ -692,8 +918,16 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
-					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;			
+					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						InterlockedMin({OutputIntGridBuffer}[LinearIndex], {FloatToIntFunctionName}(In_Value), val);
+					}
+				#else
 					InterlockedMin({OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)], {FloatToIntFunctionName}(In_Value), val);
+				#endif
 				}
 			}
 
@@ -704,8 +938,16 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				{
 					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;			
 
-					int OriginalIntValue;
+					int OriginalIntValue = 0;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						InterlockedMin({OutputIntGridBuffer}[LinearIndex], {FloatToIntFunctionName}(In_Value), OriginalIntValue);
+					}
+				#else
 					InterlockedMin({OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)], {FloatToIntFunctionName}(In_Value), OriginalIntValue);
+				#endif
 					Original_Value = {IntToFloatFunctionName}(OriginalIntValue);
 				}
 			}
@@ -721,8 +963,16 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				val = 0;				
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
-					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;			
+					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						InterlockedMax({OutputIntGridBuffer}[LinearIndex], {FloatToIntFunctionName}(In_Value), val);
+					}
+				#else
 					InterlockedMax({OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)], {FloatToIntFunctionName}(In_Value), val);
+				#endif
 				}
 			}
 
@@ -733,8 +983,16 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				{
 					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;			
 
-					int OriginalIntValue;
+					int OriginalIntValue = 0;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						InterlockedMax({OutputIntGridBuffer}[LinearIndex], {FloatToIntFunctionName}(In_Value), OriginalIntValue);
+					}
+				#else
 					InterlockedMax({OutputIntGrid}[int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z)], {FloatToIntFunctionName}(In_Value), OriginalIntValue);
+				#endif
 					Original_Value = {IntToFloatFunctionName}(OriginalIntValue);
 				}
 			}
@@ -750,8 +1008,16 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				Out_Val = 0;
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
-					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;		
+					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						Out_Val = {IntToFloatFunctionName}({IntGridBuffer}[LinearIndex]);
+					}
+				#else
 					Out_Val =  {IntToFloatFunctionName}({IntGrid}.Load(int4(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z, 0)));
+				#endif
 				}
 			}
 		)");
@@ -767,7 +1033,15 @@ bool UNiagaraDataInterfaceRasterizationGrid3D::GetFunctionHLSL(const FNiagaraDat
 				if ( In_AttributeIndex < {NumAttributesName} )
 				{
 					int3 TileOffset = {PerAttributeDataName}[In_AttributeIndex].xyz;
+				#if WEBGPU_PROFILE
+					uint LinearIndex;
+					if ({IsValidCoordFunction}(int3(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z), LinearIndex))
+					{
+						Out_Val = {IntGridBuffer}[LinearIndex];
+					}
+				#else
 					Out_Val = {IntGrid}.Load(int4(In_IndexX + TileOffset.x, In_IndexY + TileOffset.y, In_IndexZ + TileOffset.z, 0));				
+				#endif
 				}
 			}
 		)");
@@ -792,15 +1066,26 @@ void UNiagaraDataInterfaceRasterizationGrid3D::SetShaderParameters(const FNiagar
 
 	const bool bBindInput = Context.IsResourceBound(&ShaderParameters->IntGrid);
 	const bool bBindOutput = Context.IsResourceBound(&ShaderParameters->OutputIntGrid);
+	const bool bBindInputBuffer = Context.IsResourceBound(&ShaderParameters->IntGridBuffer);
+	const bool bBindOutputBuffer = Context.IsResourceBound(&ShaderParameters->OutputIntGridBuffer);
 	bool bInputBound = false;
 	bool bOutputBound = false;
+	bool bInputBufferBound = false;
+	bool bOutputBufferBound = false;
 	if (InstanceData && InstanceData->RasterizationTexture.IsValid())
 	{
+		const FIntVector TextureSize(InstanceData->NumCells.X * InstanceData->NumTiles.X, InstanceData->NumCells.Y * InstanceData->NumTiles.Y, InstanceData->NumCells.Z * InstanceData->NumTiles.Z);
 		ShaderParameters->NumCells = InstanceData->NumCells;
 		ShaderParameters->UnitToUV = FVector3f(1.0f) / FVector3f(InstanceData->NumCells);
 		ShaderParameters->Precision = InstanceData->Precision;
 		ShaderParameters->NumAttributes = InstanceData->TotalNumAttributes;
+		ShaderParameters->GridTextureSize = TextureSize;
 		ShaderParameters->PerAttributeData = InstanceData->PerAttributeData.SRV;
+
+		NDIRasterizationGrid3DLocal::FWebGPUAtomicGrid3DBuffer* AtomicData =
+			(bBindInputBuffer || bBindOutputBuffer)
+			? NDIRasterizationGrid3DLocal::GWebGPUAtomicGrid3DBuffers.Find(NDIRasterizationGrid3DLocal::FAtomicBufferKey(&DIProxy, Context.GetSystemInstanceID()))
+			: nullptr;
 
 		if (Context.IsOutputStage())
 		{
@@ -808,6 +1093,12 @@ void UNiagaraDataInterfaceRasterizationGrid3D::SetShaderParameters(const FNiagar
 			{
 				bOutputBound = true;
 				ShaderParameters->OutputIntGrid = InstanceData->RasterizationTexture.GetOrCreateUAV(GraphBuilder);
+			}
+			if (bBindOutputBuffer && AtomicData && AtomicData->Buffer.IsValid())
+			{
+				bOutputBufferBound = true;
+				AtomicData->bWroteThisFrame = true;
+				ShaderParameters->OutputIntGridBuffer = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(AtomicData->GetOrRegisterBuffer(GraphBuilder)));
 			}
 		}
 		else
@@ -817,6 +1108,11 @@ void UNiagaraDataInterfaceRasterizationGrid3D::SetShaderParameters(const FNiagar
 				bInputBound = true;
 				ShaderParameters->IntGrid = InstanceData->RasterizationTexture.GetOrCreateSRV(GraphBuilder);
 			}
+			if (bBindInputBuffer && AtomicData && AtomicData->Buffer.IsValid())
+			{
+				bInputBufferBound = true;
+				ShaderParameters->IntGridBuffer = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(AtomicData->GetOrRegisterBuffer(GraphBuilder)));
+			}
 		}
 	}
 	else
@@ -825,6 +1121,7 @@ void UNiagaraDataInterfaceRasterizationGrid3D::SetShaderParameters(const FNiagar
 		ShaderParameters->UnitToUV = FVector3f::ZeroVector;
 		ShaderParameters->Precision = 0;
 		ShaderParameters->NumAttributes = 0;
+		ShaderParameters->GridTextureSize = FIntVector::ZeroValue;
 		ShaderParameters->PerAttributeData = FNiagaraRenderer::GetDummyFloat4Buffer();
 	}
 
@@ -835,6 +1132,17 @@ void UNiagaraDataInterfaceRasterizationGrid3D::SetShaderParameters(const FNiagar
 	if (bBindOutput && !bOutputBound)
 	{
 		ShaderParameters->OutputIntGrid = Context.GetComputeDispatchInterface().GetEmptyTextureUAV(GraphBuilder, PF_A32B32G32R32F, ETextureDimension::Texture3D);
+	}
+	if (bBindInputBuffer && !bInputBufferBound)
+	{
+		FRDGBufferRef DummyBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(int32), 1), TEXT("NiagaraRasterizationGrid3D::DummyIntGridBufferSRV"));
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(DummyBuffer)), 0u);
+		ShaderParameters->IntGridBuffer = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(DummyBuffer));
+	}
+	if (bBindOutputBuffer && !bOutputBufferBound)
+	{
+		FRDGBufferRef DummyBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(int32), 1), TEXT("NiagaraRasterizationGrid3D::DummyIntGridBufferUAV"));
+		ShaderParameters->OutputIntGridBuffer = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(DummyBuffer));
 	}
 }
 
@@ -1065,6 +1373,7 @@ void UNiagaraDataInterfaceRasterizationGrid3D::DestroyPerInstanceData(void* PerI
 		{
 			//check(ThisProxy->SystemInstancesToProxyData.Contains(InstanceID));
 			ThisProxy->SystemInstancesToProxyData.Remove(InstanceID);
+			NDIRasterizationGrid3DLocal::GWebGPUAtomicGrid3DBuffers.Remove(NDIRasterizationGrid3DLocal::FAtomicBufferKey(ThisProxy, InstanceID));
 		}
 	);
 }
@@ -1078,6 +1387,25 @@ void FNiagaraDataInterfaceProxyRasterizationGrid3D::ResetData(const FNDIGpuCompu
 	}
 
 	FRDGBuilder& GraphBuilder = Context.GetGraphBuilder();
+	const EShaderPlatform ShaderPlatform = Context.GetComputeDispatchInterface().GetShaderPlatform();
+	if (IsWebGPUShaderPlatform(ShaderPlatform))
+	{
+		if (NDIRasterizationGrid3DLocal::FWebGPUAtomicGrid3DBuffer* AtomicData = NDIRasterizationGrid3DLocal::GWebGPUAtomicGrid3DBuffers.Find(NDIRasterizationGrid3DLocal::FAtomicBufferKey(this, Context.GetSystemInstanceID())))
+		{
+			if (AtomicData->Buffer.IsValid())
+			{
+				NDIRasterizationGrid3DLocal::ClearWebGPUAtomicGrid3DBuffer(
+					GraphBuilder,
+					ShaderPlatform,
+					AtomicData->GetOrRegisterBuffer(GraphBuilder),
+					AtomicData->TextureSize,
+					ProxyData->ResetValue);
+				AtomicData->bWroteThisFrame = true;
+			}
+		}
+		return;
+	}
+
 	const FUintVector4 ResetValue(ProxyData->ResetValue, ProxyData->ResetValue, ProxyData->ResetValue, ProxyData->ResetValue);
 	AddClearUAVPass(GraphBuilder, ProxyData->RasterizationTexture.GetOrCreateUAV(GraphBuilder), ResetValue);
 }
@@ -1090,8 +1418,12 @@ void FNiagaraDataInterfaceProxyRasterizationGrid3D::PreStage(const FNDIGpuComput
 
 	FRDGBuilder& GraphBuilder = Context.GetGraphBuilder();
 	FRHICommandListBase& RHICmdList = GraphBuilder.RHICmdList;
+	const EShaderPlatform ShaderPlatform = Context.GetComputeDispatchInterface().GetShaderPlatform();
+	const bool bUseWebGPUBufferAtomics = IsWebGPUShaderPlatform(ShaderPlatform);
 
 	const uint32 NumTotalCells = InstanceData.NumCells.X * InstanceData.NumCells.Y * InstanceData.NumCells.Z * InstanceData.TotalNumAttributes;
+	const FIntVector TextureSize(InstanceData.NumCells.X * InstanceData.NumTiles.X, InstanceData.NumCells.Y * InstanceData.NumTiles.Y, InstanceData.NumCells.Z * InstanceData.NumTiles.Z);
+	bool bJustAllocatedAtomicBuffer = false;
 
 	// Resize was requested
 	if (InstanceData.NeedsRealloc || !InstanceData.RasterizationTexture.IsValid())
@@ -1103,9 +1435,24 @@ void FNiagaraDataInterfaceProxyRasterizationGrid3D::PreStage(const FNDIGpuComput
 		{
 			InstanceData.PerAttributeData.Release();
 
-			const FIntVector TextureSize(InstanceData.NumCells.X * InstanceData.NumTiles.X, InstanceData.NumCells.Y * InstanceData.NumTiles.Y, InstanceData.NumCells.Z * InstanceData.NumTiles.Z);
 			const FRDGTextureDesc TextureDesc = FRDGTextureDesc::Create3D(TextureSize, PF_R32_SINT, FClearValueBinding::Black, ETextureCreateFlags::ShaderResource | ETextureCreateFlags::UAV);
 			InstanceData.RasterizationTexture.Initialize(Context.GetGraphBuilder(), TEXT("NiagaraRasterizationGrid3D::IntGrid"), TextureDesc);
+		}
+	}
+
+	if (bUseWebGPUBufferAtomics && NumTotalCells <= (uint32)GMaxNiagaraRasterizationGridCells && NumTotalCells > 0 && TextureSize.X > 0 && TextureSize.Y > 0 && TextureSize.Z > 0)
+	{
+		FWebGPUAtomicGrid3DBuffer& AtomicData = GWebGPUAtomicGrid3DBuffers.FindOrAdd(FAtomicBufferKey(this, Context.GetSystemInstanceID()));
+		if (!AtomicData.Buffer.IsValid() || AtomicData.TextureSize != TextureSize)
+		{
+			const uint64 NumElements = uint64(TextureSize.X) * uint64(TextureSize.Y) * uint64(TextureSize.Z);
+			FRDGBufferRef NewBuffer = GraphBuilder.CreateBuffer(
+				FRDGBufferDesc::CreateStructuredDesc(sizeof(int32), uint32(FMath::Max<uint64>(1ull, NumElements))),
+				TEXT("NiagaraRasterizationGrid3D::AtomicIntGridBuffer"));
+			AtomicData.Buffer = GraphBuilder.ConvertToExternalBuffer(NewBuffer);
+			AtomicData.TextureSize = TextureSize;
+			AtomicData.bWroteThisFrame = false;
+			bJustAllocatedAtomicBuffer = true;
 		}
 	}
 
@@ -1134,7 +1481,25 @@ void FNiagaraDataInterfaceProxyRasterizationGrid3D::PreStage(const FNDIGpuComput
 		InstanceData.PerAttributeData.Initialize(RHICmdList, TEXT("Grid3D::PerAttributeData"), sizeof(FVector4f), PerAttributeData.Num(), EPixelFormat::PF_A32B32G32R32F, BUF_Static, &PerAttributeData);
 	}
 
-	if (Context.IsOutputStage() && NumTotalCells > 0 && InstanceData.ClearBeforeNonIterationStage)
+	if (bUseWebGPUBufferAtomics)
+	{
+		if ((bJustAllocatedAtomicBuffer || (Context.IsOutputStage() && InstanceData.ClearBeforeNonIterationStage)) && NumTotalCells > 0)
+		{
+			if (FWebGPUAtomicGrid3DBuffer* AtomicData = GWebGPUAtomicGrid3DBuffers.Find(FAtomicBufferKey(this, Context.GetSystemInstanceID())))
+			{
+				if (AtomicData->Buffer.IsValid())
+				{
+					ClearWebGPUAtomicGrid3DBuffer(
+						GraphBuilder,
+						ShaderPlatform,
+						AtomicData->GetOrRegisterBuffer(GraphBuilder),
+						AtomicData->TextureSize,
+						InstanceData.ResetValue);
+				}
+			}
+		}
+	}
+	else if (Context.IsOutputStage() && NumTotalCells > 0 && InstanceData.ClearBeforeNonIterationStage)
 	{
 		const FUintVector4 ResetValue(InstanceData.ResetValue, InstanceData.ResetValue, InstanceData.ResetValue, InstanceData.ResetValue);
 		AddClearUAVPass(GraphBuilder, InstanceData.RasterizationTexture.GetOrCreateUAV(GraphBuilder), ResetValue);
@@ -1143,6 +1508,28 @@ void FNiagaraDataInterfaceProxyRasterizationGrid3D::PreStage(const FNDIGpuComput
 
 void FNiagaraDataInterfaceProxyRasterizationGrid3D::PostSimulate(const FNDIGpuComputePostSimulateContext& Context)
 {
+	const EShaderPlatform ShaderPlatform = Context.GetComputeDispatchInterface().GetShaderPlatform();
+	if (IsWebGPUShaderPlatform(ShaderPlatform))
+	{
+		if (RasterizationGrid3DRWInstanceData* InstanceData = SystemInstancesToProxyData.Find(Context.GetSystemInstanceID()))
+		{
+			if (NDIRasterizationGrid3DLocal::FWebGPUAtomicGrid3DBuffer* AtomicData = NDIRasterizationGrid3DLocal::GWebGPUAtomicGrid3DBuffers.Find(NDIRasterizationGrid3DLocal::FAtomicBufferKey(this, Context.GetSystemInstanceID())))
+			{
+				if (AtomicData->bWroteThisFrame && AtomicData->Buffer.IsValid() && InstanceData->RasterizationTexture.IsValid())
+				{
+					FRDGBuilder& GraphBuilder = Context.GetGraphBuilder();
+					NDIRasterizationGrid3DLocal::CopyWebGPUAtomicGrid3DBufferToTexture(
+						GraphBuilder,
+						ShaderPlatform,
+						AtomicData->GetOrRegisterBuffer(GraphBuilder),
+						InstanceData->RasterizationTexture.GetOrCreateUAV(GraphBuilder),
+						AtomicData->TextureSize);
+					AtomicData->bWroteThisFrame = false;
+				}
+			}
+		}
+	}
+
 	if (Context.IsFinalPostSimulate())
 	{
 		for ( auto it=SystemInstancesToProxyData.CreateIterator(); it; ++it )

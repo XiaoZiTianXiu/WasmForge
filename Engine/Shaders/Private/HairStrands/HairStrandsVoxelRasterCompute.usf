@@ -670,7 +670,11 @@ uint3			VirtualVoxelParams_PageTextureResolution;
 Buffer<uint>	VirtualVoxelParams_PageIndexBuffer;
 StructuredBuffer<FPackedVirtualVoxelNodeDesc> VirtualVoxelParams_NodeDescBuffer;
 
+#if WEBGPU_PROFILE
+RWStructuredBuffer<uint> OutPageAtomicBuffer;
+#else
 RWTexture3D<uint> OutPageTexture;
+#endif
 
 float CoverageScale;
 
@@ -817,6 +821,21 @@ void MainCS(uint2 DispatchThreadID : SV_DispatchThreadID)
 				
 				const float HairCoverage = lerp(HairCoverage0, HairCoverage1, U);
 				uint RawData = HairCoverage * VoxelFixPointScale * HairStrandsVF_Density * CoverageScale;
+#if WEBGPU_PROFILE
+				const uint LinearVoxel =
+					uint(VoxelPageCoord.x) +
+					uint(VoxelPageCoord.y) * VirtualVoxelParams_PageTextureResolution.x +
+					uint(VoxelPageCoord.z) * VirtualVoxelParams_PageTextureResolution.x * VirtualVoxelParams_PageTextureResolution.y;
+				InterlockedAdd(OutPageAtomicBuffer[LinearVoxel], RawData);
+
+				// Groom having raytraced geometry will cast-shadow on opaque geomtry with their RT-geometry, not with their 
+				// voxelization. To avoid for doubling/incorrect shadowing, we mark voxel with no-shadow casting flag. 
+				// This adds a significant cost when used.
+				if (HasHairFlags(HairStrandsVF_Flags, HAIR_FLAGS_RAYTRACING_GEOMETRY))
+				{
+					InterlockedOr(OutPageAtomicBuffer[LinearVoxel], VOXEL_CAST_NO_SHADOW_MASK);
+				}
+#else
 				InterlockedAdd(OutPageTexture[VoxelPageCoord], RawData);
 
 				// Groom having raytraced geometry will cast-shadow on opaque geomtry with their RT-geometry, not with their 
@@ -826,6 +845,7 @@ void MainCS(uint2 DispatchThreadID : SV_DispatchThreadID)
 				{
 					InterlockedOr(OutPageTexture[VoxelPageCoord], VOXEL_CAST_NO_SHADOW_MASK);
 				}
+#endif
 			}
 			PreviousCoord = VoxelPageCoord;
 		}
@@ -841,12 +861,17 @@ uint MacroGroupId;
 float2 SceneDepthResolution;
 uint VoxelBiasCount;
 uint VoxelMarkCount;
+#if WEBGPU_PROFILE
+RWStructuredBuffer<uint> OutPageAtomicBuffer;
+#else
 RWTexture3D<uint> OutPageTexture;
+#endif
 
 uint		 VirtualVoxelParams_PageCount;
 uint		 VirtualVoxelParams_PageIndexCount;
 uint		 VirtualVoxelParams_PageResolution;
 uint3		 VirtualVoxelParams_PageCountResolution;
+uint3		 VirtualVoxelParams_PageTextureResolution;
 Buffer<uint> VirtualVoxelParams_PageIndexBuffer;
 Buffer<uint> VirtualVoxelParams_AllocatedPageCountBuffer;
 Buffer<uint4>VirtualVoxelParams_PageIndexCoordBuffer;
@@ -919,7 +944,15 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				const int3 VoxelPageBase = PageCoord * VirtualVoxelParams_PageResolution;
 				const int3 VoxelPageCoord = VoxelPageOffset + VoxelPageBase;
 
+#if WEBGPU_PROFILE
+				const uint LinearVoxel =
+					uint(VoxelPageCoord.x) +
+					uint(VoxelPageCoord.y) * VirtualVoxelParams_PageTextureResolution.x +
+					uint(VoxelPageCoord.z) * VirtualVoxelParams_PageTextureResolution.x * VirtualVoxelParams_PageTextureResolution.y;
+				InterlockedOr(OutPageAtomicBuffer[LinearVoxel], VOXEL_OPAQUE_ADD);
+#else
 				InterlockedOr(OutPageTexture[VoxelPageCoord], VOXEL_OPAQUE_ADD);
+#endif
 			}
 		}
 	}
@@ -1329,6 +1362,29 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	const uint DispatchX = DivideAndRoundUp(TotalVoxelCount, DispatchGroupSize.x);
 
 	WriteDispatchIndirectArgs(OutIndirectArgs, 0, DispatchX, InIndirectArgs[1], InIndirectArgs[2]);
+}
+
+#endif
+
+///////////////////////////////////////////////////////////////////////////
+
+#if SHADER_COPY_BUFFER_TO_PAGETEXTURE
+
+uint3 PageTextureResolution;
+StructuredBuffer<uint> InPageAtomicBuffer;
+RWTexture3D<uint> OutPageTexture;
+
+[numthreads(4, 4, 4)]
+void CopyBufferToPageTextureCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (all(DispatchThreadId < PageTextureResolution))
+	{
+		const uint LinearVoxel =
+			DispatchThreadId.x +
+			DispatchThreadId.y * PageTextureResolution.x +
+			DispatchThreadId.z * PageTextureResolution.x * PageTextureResolution.y;
+		OutPageTexture[DispatchThreadId] = InPageAtomicBuffer[LinearVoxel];
+	}
 }
 
 #endif

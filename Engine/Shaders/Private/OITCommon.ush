@@ -21,6 +21,9 @@
 #define OIT_FORMAT_COMPACT 3
 #define OIT_FORMAT OIT_FORMAT_10BITS
 
+// 1-based linked-list sentinel for WebGPU buffer-atomic PPLL so HeadPointerBuffer clears natively to 0u.
+#define OIT_PPLL_NULL 0u
+
 //////////////////////////////////////////////////////////////////////////////////////////
 
 struct FOITSample
@@ -196,6 +199,52 @@ FOITSample OITLoadSample(Texture2DArray<uint> InTexture, uint2 InPixelCoord)
 
 #if OIT_IS_BASEPASS
 
+#if WEBGPU_PROFILE
+
+//////////////////////////////////////////////////////////////////////////////////////////
+// WebGPU 32-bit Buffer-Atomic Per-Pixel Linked List (PPLL) insertion (no ROV / no texture atomics)
+
+void AddOITSample_PPLL(uint2 InPixelCoord, uint2 InDepthPixelCoord, float3 InColor, float3 InTrans, float InDepth, float InFragDeviceZ)
+{
+	const uint2 BufferExtent = uint2(TranslucentBasePass.OIT.OITBufferExtent);
+	if (any(InPixelCoord >= BufferExtent))
+	{
+		return;
+	}
+
+#if !SCENE_TEXTURES_DISABLED && !(defined(MATERIAL_TRANSLUCENT_PASS_AFTERMOTIONBLUR) && MATERIAL_TRANSLUCENT_PASS_AFTERMOTIONBLUR)
+	// WGSL has no [earlydepthstencil]: reject fragments occluded by opaque scene depth BEFORE atomic node allocation.
+	// Reversed-Z: smaller DeviceZ is farther from camera.
+	const float OpaqueDeviceZ = TranslucentBasePass.SceneTextures.SceneDepthTexture.Load(int3(InDepthPixelCoord, 0)).r;
+	if (InFragDeviceZ < OpaqueDeviceZ)
+	{
+		return;
+	}
+#endif
+
+	uint NodeIdx = 0u;
+	InterlockedAdd(TranslucentBasePass.OIT.OutOITNodeCounter[0], 1u, NodeIdx);
+	if (NodeIdx < TranslucentBasePass.OIT.OITMaxNodes)
+	{
+		const uint LinearPix = InPixelCoord.y * BufferExtent.x + InPixelCoord.x;
+		const uint EncodedNodePtr = NodeIdx + 1u; // 1-based so 0u == OIT_PPLL_NULL
+		uint PrevHead = OIT_PPLL_NULL;
+		InterlockedExchange(TranslucentBasePass.OIT.OutOITHeadPointer[LinearPix], EncodedNodePtr, PrevHead);
+		TranslucentBasePass.OIT.OutOITNodeBuffer[NodeIdx] = uint4(
+			asuint(InDepth),
+			OITPackR11G11B10F(InColor),
+			OITPackR11G11B10F(saturate(InTrans)),
+			PrevHead);
+	}
+}
+
+void AddOITSample(uint2 InPixelCoord, uint2 InDepthPixelCoord, float3 InColor, float3 InTrans, float InDepth, float InFragDeviceZ)
+{
+	AddOITSample_PPLL(InPixelCoord, InDepthPixelCoord, InColor, InTrans, InDepth, InFragDeviceZ);
+}
+
+#else // !WEBGPU_PROFILE
+
 //////////////////////////////////////////////////////////////////////////////////////////
 // Special Add/Load/Store sample function for base-pass
 
@@ -343,6 +392,8 @@ void AddOITSample(uint2 InPixelCoord, float3 InColor, float3 InTrans, float InDe
 {
 	AddOITSample_MLAB(InPixelCoord, InColor, InTrans, InDepth);
 }
+
+#endif // WEBGPU_PROFILE
 
 //////////////////////////////////////////////////////////////////////////////////////////
 

@@ -11,38 +11,86 @@
 #include "VirtualShadowMapPageCacheCommon.ush"
 
 Texture2D<uint> HZBPageTable;
+#if VSM_EMULATED_TEXTURE_ATOMICS
+Texture2D<uint4> HZBPageRectBoundsTex;
+#else
 StructuredBuffer<uint4> HZBPageRectBounds;
+#endif
 Texture2D<uint> HZBPageFlags;
+
+uint4 VirtualShadowMapLoadPageRectBoundTex(uint Index, Texture2D<uint4> PageRectBoundsTex)
+{
+	return PageRectBoundsTex.Load(int3(
+		Index & VirtualShadowMap.PageRectBoundsTexRowMask,
+		Index >> VirtualShadowMap.PageRectBoundsTexRowShift,
+		0));
+}
 
 uint4 VirtualShadowMapGetPageRect(FScreenRect Rect)
 {
 	return uint4(Rect.Pixels) >> VSM_LOG2_PAGE_SIZE;
 }
 
+#if VSM_EMULATED_TEXTURE_ATOMICS
+uint4 VirtualShadowMapClipPageRectTex(uint4 RectPages, FVirtualShadowMapHandle VirtualShadowMapHandle, uint MipLevel, Texture2D<uint4> PageRectBoundsTex)
+{
+	uint4 Bounds = VirtualShadowMapLoadPageRectBoundTex(VirtualShadowMapHandle.GetDataIndex() * VSM_MAX_MIP_LEVELS + MipLevel, PageRectBoundsTex);
+	return uint4(max(RectPages.xy, Bounds.xy), min(RectPages.zw, Bounds.zw));
+}
+#else
 uint4 VirtualShadowMapClipPageRect(uint4 RectPages, FVirtualShadowMapHandle VirtualShadowMapHandle, uint MipLevel, StructuredBuffer<uint4> PageRectBoundsBuffer)
 {
 	uint4 Bounds = PageRectBoundsBuffer[VirtualShadowMapHandle.GetDataIndex() * VSM_MAX_MIP_LEVELS + MipLevel];
 	return uint4(max(RectPages.xy, Bounds.xy), min(RectPages.zw, Bounds.zw));
 }
+#endif
 
 uint4 VirtualShadowMapGetAllocatedPageRect(FScreenRect Rect, FVirtualShadowMapHandle VirtualShadowMapHandle, uint MipLevel)
 {
+#if VSM_EMULATED_TEXTURE_ATOMICS
+	return VirtualShadowMapClipPageRectTex(
+		VirtualShadowMapGetPageRect(Rect),
+		VirtualShadowMapHandle,
+		MipLevel,
+		VirtualShadowMap.AllocatedPageRectBoundsTex);
+#else
 	return VirtualShadowMapClipPageRect(
 		VirtualShadowMapGetPageRect(Rect),
 		VirtualShadowMapHandle,
 		MipLevel,
 		VirtualShadowMap.AllocatedPageRectBounds);
+#endif
 }
 
 uint4 VirtualShadowMapGetUncachedPageRect(FScreenRect Rect, FVirtualShadowMapHandle VirtualShadowMapHandle, uint MipLevel)
 {
+#if VSM_EMULATED_TEXTURE_ATOMICS
+	return VirtualShadowMapClipPageRectTex(
+		VirtualShadowMapGetPageRect(Rect),
+		VirtualShadowMapHandle,
+		MipLevel,
+		VirtualShadowMap.UncachedPageRectBoundsTex);
+#else
 	return VirtualShadowMapClipPageRect(
 		VirtualShadowMapGetPageRect(Rect),
 		VirtualShadowMapHandle,
 		MipLevel,
 		VirtualShadowMap.UncachedPageRectBounds);
+#endif
 }
 
+#if VSM_EMULATED_TEXTURE_ATOMICS
+FScreenRect VirtualShadowMapClipScreenRectTex(FScreenRect ScreenRect, FVirtualShadowMapHandle VirtualShadowMapHandle, uint MipLevel, Texture2D<uint4> PageRectBoundsTex)
+{
+	// Inclusive bounds for pages, e.g. (1,1,1,1) means one page at offset 1
+	uint4 BoundsPages = VirtualShadowMapLoadPageRectBoundTex(VirtualShadowMapHandle.GetDataIndex() * VSM_MAX_MIP_LEVELS + MipLevel, PageRectBoundsTex);
+	// scale the bounds to texels (still inclusive)
+	int4 Bounds = uint4(BoundsPages.xy << VSM_LOG2_PAGE_SIZE, (BoundsPages.zw << VSM_LOG2_PAGE_SIZE) + VSM_PAGE_SIZE - 1u);
+	FScreenRect Result = ScreenRect;
+	Result.Pixels = int4(max(ScreenRect.Pixels.xy, Bounds.xy), min(ScreenRect.Pixels.zw, Bounds.zw));
+	return Result;
+}
+#else
 FScreenRect VirtualShadowMapClipScreenRect(FScreenRect ScreenRect, FVirtualShadowMapHandle VirtualShadowMapHandle, uint MipLevel, StructuredBuffer<uint4> PageRectBoundsBuffer)
 {
 	// Inclusive bounds for pages, e.g. (1,1,1,1) means one page at offset 1
@@ -53,13 +101,18 @@ FScreenRect VirtualShadowMapClipScreenRect(FScreenRect ScreenRect, FVirtualShado
 	Result.Pixels = int4(max(ScreenRect.Pixels.xy, Bounds.xy), min(ScreenRect.Pixels.zw, Bounds.zw));
 	return Result;
 }
+#endif
 
 /**
  * Same but returns the clamped pixel rect rather than the page rect.
  */
 FScreenRect VirtualShadowMapGetUncachedScreenRect(FScreenRect ScreenRect, FVirtualShadowMapHandle VirtualShadowMapHandle, uint MipLevel)
 {
+#if VSM_EMULATED_TEXTURE_ATOMICS
+	return VirtualShadowMapClipScreenRectTex(ScreenRect, VirtualShadowMapHandle, MipLevel, VirtualShadowMap.UncachedPageRectBoundsTex);
+#else
 	return VirtualShadowMapClipScreenRect(ScreenRect, VirtualShadowMapHandle, MipLevel, VirtualShadowMap.UncachedPageRectBounds);
+#endif
 }
 
 uint4 GatherPageFlags(uint2 TexelCoord, uint HMipLevel)
@@ -238,7 +291,11 @@ FPageTestScreenRect SetupPageHZBRect(FScreenRect ScreenRect, FVirtualShadowMapHa
 	uint4 UnClippedRectPages = VirtualShadowMapGetPageRect(ScreenRect);
 	// If the clipped page rect is smaller than the unclipped rect, there are unmapped pages in the footprint and we return 
 	// that it is visible.
+#if VSM_EMULATED_TEXTURE_ATOMICS
+	Result.RectPages = VirtualShadowMapClipPageRectTex(UnClippedRectPages, VirtualShadowMapHandle, MipLevel, HZBPageRectBoundsTex);
+#else
 	Result.RectPages = VirtualShadowMapClipPageRect(UnClippedRectPages, VirtualShadowMapHandle, MipLevel, HZBPageRectBounds);
+#endif
 	Result.bWasPageRectClipped = any(Result.RectPages.xy > UnClippedRectPages.xy) || any(Result.RectPages.zw < UnClippedRectPages.zw);
 
 	return Result;

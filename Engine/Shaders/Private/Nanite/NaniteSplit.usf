@@ -4,6 +4,10 @@
 #define SPLIT_WORK_QUEUE 1 							// TODO: Remove once shader rewriter has been fixed (UE-202409)
 #define OCCLUDED_PATCHES_QUEUE (CULLING_PASS == 1)	// TODO: Remove once shader rewriter has been fixed (UE-202409)
 
+#if WEBGPU_PROFILE && PATCHSPLIT_PASS
+#define PATCH_SPLIT_PACKED_CONTROL 1
+#endif
+
 #include "../Common.ush"
 #include "../SceneData.ush"
 #include "NaniteAttributeDecode.ush"
@@ -41,8 +45,12 @@ void DisplaceBounds( float3 ConeCenter, float ConeCos, float DisplacementMin, fl
 uint RegularMaterialRasterSlotCount;
 StructuredBuffer<FNaniteRasterBinMeta> RasterBinMeta;
 
+#if WEBGPU_PROFILE
+RWBuffer<uint>	PatchSplitIndirectArgs;
+#else
 Buffer<uint>	CurrentIndirectArgs;
 RWBuffer<uint>	NextIndirectArgs;
+#endif
 
 uint Level;
 uint IsLastLevel;
@@ -268,8 +276,20 @@ uint FSplitTask::Run()
 
 		if( !bNeedsSplitting )
 		{
+#if PATCH_SPLIT_PACKED_CONTROL
+			uint WriteOffset = 0u;
+			{
+				const uint WaveNumVisible = WaveActiveCountBits( true );
+				if( WaveIsFirstLane() )
+				{
+					PatchSplitControlBuffer.InterlockedAdd( 44u, WaveNumVisible, WriteOffset );
+				}
+				WriteOffset = WaveReadLaneFirst( WriteOffset ) + WavePrefixCountBits( true );
+			}
+#else
 			uint WriteOffset;
 			WaveInterlockedAddScalar_( RWVisiblePatchesArgs[3], 1, WriteOffset );
+#endif
 			if( WriteOffset < VisiblePatchesSize )
 			{
 			#if NANITE_TESSELLATION_PATCH_REFS
@@ -335,10 +355,17 @@ void FSplitTask::RunChild( inout FSplitTask ParentTask, bool bActive, uint Local
 	if( WaveIsFirstLane() )
 	{
 		uint TotalPatches;
+#if WEBGPU_PROFILE
+		InterlockedAdd( PatchSplitIndirectArgs[ ( Level + 1 ) * NANITE_PATCH_SPLIT_ARG_COUNT + 3 ], WaveNumPatches, TotalPatches );
+		TotalPatches += WaveNumPatches;
+		const uint NumGroups = ( TotalPatches + THREADGROUP_SIZE - 1 ) / THREADGROUP_SIZE;
+		InterlockedMax( PatchSplitIndirectArgs[ ( Level + 1 ) * NANITE_PATCH_SPLIT_ARG_COUNT + 0 ], NumGroups );
+#else
 		InterlockedAdd( NextIndirectArgs[ ( Level + 1 ) * NANITE_PATCH_SPLIT_ARG_COUNT + 3 ], WaveNumPatches, TotalPatches );
 		TotalPatches += WaveNumPatches;
 		const uint NumGroups = ( TotalPatches + THREADGROUP_SIZE - 1 ) / THREADGROUP_SIZE;
 		InterlockedMax( NextIndirectArgs[ ( Level + 1 ) * NANITE_PATCH_SPLIT_ARG_COUNT + 0 ], NumGroups );
+#endif
 	}
 
 	if( WriteOffset < SplitWorkQueue.Size )
@@ -350,8 +377,13 @@ void FSplitTask::RunChild( inout FSplitTask ParentTask, bool bActive, uint Local
 [numthreads(THREADGROUP_SIZE, 1, 1)]
 void PatchSplit( uint GroupID : SV_GroupID, uint GroupIndex : SV_GroupIndex )
 {
+#if WEBGPU_PROFILE
+	const uint NumPatches 			= PatchSplitIndirectArgs[ Level * NANITE_PATCH_SPLIT_ARG_COUNT + 3 ];
+	const uint LevelStartIndex		= PatchSplitIndirectArgs[ Level * NANITE_PATCH_SPLIT_ARG_COUNT + 4 ];
+#else
 	const uint NumPatches 			= CurrentIndirectArgs[ Level * NANITE_PATCH_SPLIT_ARG_COUNT + 3 ];
 	const uint LevelStartIndex		= CurrentIndirectArgs[ Level * NANITE_PATCH_SPLIT_ARG_COUNT + 4 ];
+#endif
 	const uint LevelEndIndex 		= min( LevelStartIndex + NumPatches, SplitWorkQueue.Size );
 
 	const uint StartIndex			= LevelStartIndex + GroupID * THREADGROUP_SIZE;
@@ -361,7 +393,11 @@ void PatchSplit( uint GroupID : SV_GroupID, uint GroupIndex : SV_GroupIndex )
 	BRANCH
 	if( GroupID == 0 && GroupIndex == 0 )
 	{
+#if WEBGPU_PROFILE
+		PatchSplitIndirectArgs[ ( Level + 1 ) * NANITE_PATCH_SPLIT_ARG_COUNT + 4 ] = LevelEndIndex;
+#else
 		NextIndirectArgs[ ( Level + 1 ) * NANITE_PATCH_SPLIT_ARG_COUNT + 4 ] = LevelEndIndex;
+#endif
 	}
 
 	const uint BatchSize = ClampedEndIndex - ClampedStartIndex;
@@ -406,12 +442,30 @@ void ClearQueue(uint DispatchThreadID : SV_DispatchThreadID)
 }
 
 RWBuffer< uint > OutPatchSplitArgs0;
+#if !WEBGPU_PROFILE
 RWBuffer< uint > OutPatchSplitArgs1;
+#endif
 
 [numthreads(NANITE_TESSELLATION_MAX_PATCH_SPLIT_LEVELS, 1, 1)]
 void InitPatchSplitArgs(uint GroupID : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
 	const uint Offset = GroupIndex * NANITE_PATCH_SPLIT_ARG_COUNT;
+#if WEBGPU_PROFILE
+	uint NumGroups = 0;
+	uint NumPatches = 0;
+
+	if( GroupIndex == 0 )
+	{
+		NumPatches = min( SplitWorkQueue.GetState(0).WriteOffset, SplitWorkQueue.Size );
+		NumGroups = ( NumPatches + THREADGROUP_SIZE - 1 ) / THREADGROUP_SIZE;
+	}
+
+	OutPatchSplitArgs0[Offset + 0] = NumGroups;		// ThreadGroupCountX
+	OutPatchSplitArgs0[Offset + 1] = 1;				// ThreadGroupCountY
+	OutPatchSplitArgs0[Offset + 2] = 1;				// ThreadGroupCountZ
+	OutPatchSplitArgs0[Offset + 3] = NumPatches;	// NumPatches
+	OutPatchSplitArgs0[Offset + 4] = 0;				// LevelStartIndex
+#else
 	if( GroupID == 0 )
 	{
 		uint NumGroups = 0;
@@ -437,6 +491,7 @@ void InitPatchSplitArgs(uint GroupID : SV_GroupID, uint GroupIndex : SV_GroupInd
 		OutPatchSplitArgs1[Offset + 3] = 0;				// NumPatches
 		OutPatchSplitArgs1[Offset + 4] = 0;				// LevelStartIndex
 	}
+#endif
 }
 
 

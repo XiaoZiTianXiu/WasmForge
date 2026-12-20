@@ -8,7 +8,12 @@
 
 #if NANITE_TESSELLATION
 
+#if WEBGPU_PROFILE
+// CacheToLDS() is called inside subgroup-dependent WaveActiveAnyTrue(bCanDice); WGSL forbids workgroupBarrier() in non-uniform control flow.
+#define NANITE_TESSELLATION_DICE_USE_LDS 0
+#else
 #define NANITE_TESSELLATION_DICE_USE_LDS 1
+#endif
 
 void RasterizeDicedTri(
 	FRasterTri		Tri,

@@ -217,9 +217,13 @@ struct FVirtualShadowMapArrayFrameData
 
 	TRefCountPtr<FRDGPooledBuffer>				UncachedPageRectBounds;
 	TRefCountPtr<FRDGPooledBuffer>				AllocatedPageRectBounds;
+	TRefCountPtr<IPooledRenderTarget>			UncachedPageRectBoundsTex;
+	TRefCountPtr<IPooledRenderTarget>			AllocatedPageRectBoundsTex;
 	TRefCountPtr<FRDGPooledBuffer>				ProjectionData;
 	TRefCountPtr<FRDGPooledBuffer>				PhysicalPageLists;
 	TRefCountPtr<IPooledRenderTarget>			PageRequestFlags;
+	TRefCountPtr<FRDGPooledBuffer>				PageRequestFlagsLinear;
+	FIntPoint									PageRequestFlagsLinearSize = FIntPoint::ZeroValue;
 	TRefCountPtr<FRDGPooledBuffer>				NanitePerformanceFeedback;
 	TRefCountPtr<FRDGPooledBuffer>				ThrottleBuffer;
 	TRefCountPtr<IPooledRenderTarget>			PrevPrefilteredDistantPhysicalPagePoolSeparate;

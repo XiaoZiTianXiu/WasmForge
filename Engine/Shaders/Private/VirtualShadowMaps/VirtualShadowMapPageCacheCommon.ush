@@ -9,6 +9,14 @@ VirtualShadowMapPageCacheCommon.ush:
 #include "../Nanite/NaniteDataDecode.ush"
 #include "VirtualShadowMapProjectionStructs.ush"
 
+#ifndef VSM_EMULATED_TEXTURE_ATOMICS
+#if WEBGPU_PROFILE
+#define VSM_EMULATED_TEXTURE_ATOMICS 1
+#else
+#define VSM_EMULATED_TEXTURE_ATOMICS 0
+#endif
+#endif
+
 bool ShouldMaterialInvalidateShadowCache(FPrimitiveSceneData PrimitiveData, bool bEnableWPO)
 {
 	// Determine if this instance will cause page invalidations.
@@ -59,7 +67,14 @@ bool GetCachePrimitiveAsDynamic(uint PersistentPrimitiveIndex)
 
 	uint PrimitiveIdWordOffset = PersistentPrimitiveIndex / 32U;
 	uint PrimitiveIdWordMask = 1U << (PersistentPrimitiveIndex % 32U);
+#if VSM_EMULATED_TEXTURE_ATOMICS
+	return (VirtualShadowMap.CachePrimitiveAsDynamicTex.Load(int3(
+		PrimitiveIdWordOffset & VirtualShadowMap.CachePrimitiveAsDynamicTexRowMask,
+		PrimitiveIdWordOffset >> VirtualShadowMap.CachePrimitiveAsDynamicTexRowShift,
+		0)) & PrimitiveIdWordMask) != 0;
+#else
 	return (VirtualShadowMap.CachePrimitiveAsDynamic[PrimitiveIdWordOffset] & PrimitiveIdWordMask) != 0;
+#endif
 }
 
 bool GetCacheInstanceAsDynamic(uint InstanceId, int SceneRendererPrimaryViewId)

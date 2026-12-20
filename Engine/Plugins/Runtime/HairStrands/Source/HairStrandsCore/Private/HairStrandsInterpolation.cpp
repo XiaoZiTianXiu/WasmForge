@@ -623,7 +623,10 @@ public:
 		ShaderPrint::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		OutEnvironment.SetDefine(TEXT("SHADER_HAIRINTERPOLATION"), 1);
 		OutEnvironment.SetDefine(TEXT("GROUP_SIZE"), GetGroupSize());
-		OutEnvironment.CompilerFlags.Add(CFLAG_Wave32);
+		if (!IsWebGPUShaderPlatform(Parameters.Platform))
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_Wave32);
+		}
 	}
 };
 

@@ -100,6 +100,40 @@ void MainVisibility(
 	const float2 NDC = SvPosition.xy / SvPosition.w;
 	const float2 ScreenUV = NDC * ResolvedView.ScreenPositionScaleBias.xy + ResolvedView.ScreenPositionScaleBias.wz;
 
+#if WEBGPU_PROFILE
+	if (any(PixelCoord >= HairVisibilityPass.PPLLResolution))
+	{
+		return;
+	}
+
+	// WGSL has no [earlydepthstencil]: reject hair fragments occluded behind opaque geometry
+	// BEFORE allocating a PPLL node so occluded strands consume 0 nodes and never leak through walls.
+	// Reversed-Z: smaller DeviceZ is farther from camera.
+	if (SvPosition.z < HairVisibilityPass.SceneDepthTexture.Load(int3(PixelCoord, 0)).r)
+	{
+		return;
+	}
+
+	// Allocate space for a new node
+	uint NodeIndex;
+	InterlockedAdd(HairVisibilityPass.PPLLCounterBuffer[0], 1u, NodeIndex);
+
+	if (NodeIndex < HairVisibilityPass.MaxPPLLNodeCount)
+	{
+		// Store 1-based node pointers (0u == null) so PPLLNodeIndexBuffer clears via native zero-clear.
+		const uint LinearPixel = PixelCoord.y * HairVisibilityPass.PPLLResolution.x + PixelCoord.x;
+		const uint EncodedNodePtr = NodeIndex + 1u;
+		uint PrevNodePtr;
+		InterlockedExchange(HairVisibilityPass.PPLLNodeIndexBuffer[LinearPixel], EncodedNodePtr, PrevNodePtr);
+		const FPackedHairVisPPLL Node = PackHairVisPPLL(
+			SvPosition.z,
+			Coverage,
+			HairControlPointId,
+			HairVisibilityPass_HairMaterialId,
+			PrevNodePtr);
+		HairVisibilityPass.PPLLNodeData[NodeIndex] = Node;
+	}
+#else
 	// Allocate space for a new node
 	uint NodeIndex;
 	InterlockedAdd(HairVisibilityPass.PPLLCounter[uint2(0, 0)], 1, NodeIndex);
@@ -117,6 +151,7 @@ void MainVisibility(
 			NextNodeIndex);
 		HairVisibilityPass.PPLLNodeData[NodeIndex] = Node;
 	}
+#endif
 #endif
 
 #if HAIR_RENDER_MODE == RENDER_MODE_MSAA_VISIBILITY

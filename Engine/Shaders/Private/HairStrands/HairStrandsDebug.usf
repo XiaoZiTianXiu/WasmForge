@@ -766,9 +766,15 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 float PPLLMeanListElementCountPerPixel;
 float PPLLMaxTotalListElementCount;
+int2 PPLLResolution;
 
+#if WEBGPU_PROFILE
+StructuredBuffer<uint> PPLLCounterBuffer;
+StructuredBuffer<uint> PPLLNodeIndexBuffer;
+#else
 Texture2D<uint> PPLLCounter;
 Texture2D<uint> PPLLNodeIndex;
+#endif
 StructuredBuffer<FPackedHairVisPPLL> PPLLNodeData;
 
 RWTexture2D<float4> SceneColorTextureUAV;
@@ -783,6 +789,25 @@ FFontColor GetOccupancyColor(float In)
 void VisibilityDebugPPLLCS(uint GroupIndex : SV_GroupIndex, uint3 DispatchThreadId : SV_DispatchThreadID)
 {
 	int2 PixelPos = DispatchThreadId.xy;
+#if WEBGPU_PROFILE
+	float PPLLListElementcount = PPLLCounterBuffer[0];
+
+	uint NextNodePtr = all(PixelPos < PPLLResolution) ? PPLLNodeIndexBuffer[uint(PixelPos.y) * uint(PPLLResolution.x) + uint(PixelPos.x)] : 0u;
+	if (NextNodePtr != 0u)
+	{
+		uint StrandCount = 0;
+		do
+		{
+			StrandCount++;
+			FPackedHairVisPPLL Node = PPLLNodeData[NextNodePtr - 1u];
+			NextNodePtr = Node.NextNodeIndex;
+		} while (NextNodePtr != 0u);
+
+		float l = saturate(StrandCount / PPLLMeanListElementCountPerPixel);
+
+		SceneColorTextureUAV[PixelPos] = float4(l, 1.0f - l, 0.0f, 0.0f);
+	}
+#else
 	float PPLLListElementcount = PPLLCounter[uint2(0, 0)];
 
 	uint NextNodeIndex = PPLLNodeIndex[PixelPos];
@@ -800,6 +825,7 @@ void VisibilityDebugPPLLCS(uint GroupIndex : SV_GroupIndex, uint3 DispatchThread
 
 		SceneColorTextureUAV[PixelPos] = float4(l, 1.0f - l, 0.0f, 0.0f);
 	}
+#endif
 
 	const float2 BarOrigin = 100.0f;
 	const float2 BarSize = float2(200.0f, 20.0f);

@@ -247,7 +247,25 @@ void DistributeWork( FTask Task, uint GroupIndex, uint NumWorkItems )
 		if( WaveActiveAnyTrue( NumWorkItems == 0 ) )	// Might know this is impossible
 		{
 			// Compact LaneIndex
-		#if 0//COMPILER_SUPPORTS_WAVE_PERMUTE
+		#if WEBGPU_PROFILE
+			// Subgroup-only compaction via 64-lane ballot + 5-step bit-rank select (zero groupshared, zero barriers, WGSL uniformity-safe).
+			const uint2 ActiveMask = WaveActiveBallot( bHasWork ).xy;
+			const uint ActiveCountLo = countbits( ActiveMask.x );
+			const bool bInHi = ( LaneIndex >= ActiveCountLo );
+			uint Word = bInHi ? ActiveMask.y : ActiveMask.x;
+			uint Rank = bInHi ? ( LaneIndex - ActiveCountLo ) : LaneIndex;
+			uint Pos = bInHi ? 32u : 0u;
+			uint C16 = countbits( Word & 0x0000FFFFu );
+			if( Rank >= C16 ) { Rank -= C16; Pos += 16u; Word >>= 16u; }
+			uint C8 = countbits( Word & 0x000000FFu );
+			if( Rank >= C8 )  { Rank -= C8;  Pos += 8u;  Word >>= 8u; }
+			uint C4 = countbits( Word & 0x0000000Fu );
+			if( Rank >= C4 )  { Rank -= C4;  Pos += 4u;  Word >>= 4u; }
+			uint C2 = countbits( Word & 0x00000003u );
+			if( Rank >= C2 )  { Rank -= C2;  Pos += 2u;  Word >>= 2u; }
+			if( Rank >= ( Word & 1u ) ) { Pos += 1u; }
+			WorkSource = min( Pos, LaneCount - 1u );
+		#elif 0//COMPILER_SUPPORTS_WAVE_PERMUTE
 			QueueIndex = bHasWork ? QueueIndex : LaneCount - 1;
 			WorkSource = WaveWriteLaneAt( QueueIndex, LaneIndex );
 		#else
@@ -270,6 +288,26 @@ void DistributeWork( FTask Task, uint GroupIndex, uint NumWorkItems )
 	// Pull work from queue
 	while( WorkHead < WorkTail )
 	{
+	#if WEBGPU_PROFILE
+		// Subgroup-only 64-lane boundary bitmask (zero groupshared, zero barriers, WGSL uniformity-safe).
+		uint LastItemIndex = WorkAccum - WorkHead - 1;
+		uint2 BoundaryBits = uint2( 0u, 0u );
+		if( LastItemIndex < LaneCount )
+		{
+			if( LastItemIndex < 32u )
+			{
+				BoundaryBits.x = ( 1u << LastItemIndex );
+			}
+			else
+			{
+				BoundaryBits.y = ( 1u << ( LastItemIndex - 32u ) );
+			}
+		}
+		const uint2 WaveBoundaryMask = uint2( WaveActiveBitOr( BoundaryBits.x ), WaveActiveBitOr( BoundaryBits.y ) );
+		bool bIsBoundary = ( LaneIndex < 32u )
+			? ( ( WaveBoundaryMask.x & ( 1u << LaneIndex ) ) != 0u )
+			: ( ( WaveBoundaryMask.y & ( 1u << ( LaneIndex - 32u ) ) ) != 0u );
+	#else
 		// TODO read and write bytes instead (ds_write_b8, ds_read_u8_d16)
 		WorkBoundary[ GroupIndex ] = 0;
 		GroupMemoryBarrier();
@@ -282,6 +320,7 @@ void DistributeWork( FTask Task, uint GroupIndex, uint NumWorkItems )
 		GroupMemoryBarrier();
 
 		bool bIsBoundary = WorkBoundary[ GroupIndex ];
+	#endif
 
 		bool bActive = (WorkHead + LaneIndex < WorkTail);
 		uint QueueIndex = select( bActive, SourceHead + WavePrefixCountBits( bIsBoundary ), 0 );	// Make sure inactive threads still point to a valid parent tasks
@@ -368,6 +407,7 @@ struct FInputQueue
 	}
 };
 
+#if !WEBGPU_PROFILE
 struct FGlobalWorkQueue
 {
 #if COMPILER_NEEDS_GLOBALLYCOHERENT_LOCALS
@@ -575,5 +615,6 @@ void GlobalTaskLoopVariable( FGlobalWorkQueue GlobalWorkQueue, uint GroupIndex )
 		}
 	}
 }
+#endif // !WEBGPU_PROFILE
 
 #endif

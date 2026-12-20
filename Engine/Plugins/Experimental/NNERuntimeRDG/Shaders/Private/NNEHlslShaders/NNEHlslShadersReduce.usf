@@ -191,7 +191,11 @@ void Reduce(in const uint3 DispatchThreadID : SV_DispatchThreadID, in const uint
 			WORK_TYPE Reduced = InitValue(FirstCurrReduced);
 		#endif
 
+		#if WEBGPU_PROFILE
+			LOOP
+		#else
 			UNROLL
+		#endif
 			for (int Idx = 0; Idx < THREADGROUP_SIZE; Idx++)
 			{
 				#if REDUCE_OPERATOR_TYPE == TYPE_AVERAGEINVSTDDEV

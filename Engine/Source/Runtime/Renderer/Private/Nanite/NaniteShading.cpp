@@ -60,6 +60,7 @@
 #include "RendererInterface.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
+#include "RHIGPUReadback.h"
 #include "Rendering/NaniteInterface.h"
 #include "Rendering/NaniteResources.h"
 #include "Rendering/NaniteStreamingManager.h"
@@ -220,6 +221,105 @@ static FAutoConsoleVariableRef CVarNaniteShadeBinningMode(
 		// We need to recreate scene proxies so that BuildShadingCommands can be re-evaluated.
 		FGlobalComponentRecreateRenderStateContext Context;
 	}),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUDirectShading = 2;
+static FAutoConsoleVariableRef CVarNaniteWebGPUDirectShading(
+	TEXT("r.Nanite.WebGPU.DirectShading"),
+	GNaniteWebGPUDirectShading,
+	TEXT("WebGPU Nanite shading dispatch mode:\n")
+	TEXT("0: Always dispatch shading bins indirectly.\n")
+	TEXT("1: Always dispatch each visible shading bin directly with full-view max thread groups.\n")
+	TEXT("2: Auto (default) - direct only when dispatched bins <= r.Nanite.WebGPU.DirectShadingMaxBins, otherwise indirect."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUDirectShadingMaxBins = 8;
+static FAutoConsoleVariableRef CVarNaniteWebGPUDirectShadingMaxBins(
+	TEXT("r.Nanite.WebGPU.DirectShadingMaxBins"),
+	GNaniteWebGPUDirectShadingMaxBins,
+	TEXT("WebGPU: max dispatched shading bins allowed to use full-view direct shading when r.Nanite.WebGPU.DirectShading=2."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUActiveBinCulling = 1;
+static FAutoConsoleVariableRef CVarNaniteWebGPUActiveBinCulling(
+	TEXT("r.Nanite.WebGPU.ActiveBinCulling"),
+	GNaniteWebGPUActiveBinCulling,
+	TEXT("WebGPU: use zero-stall async ShadingDispatchArgs GPU readback to skip empty shading bins on non-bindless WebGPU."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUActiveBinGraceFrames = 24;
+static FAutoConsoleVariableRef CVarNaniteWebGPUActiveBinGraceFrames(
+	TEXT("r.Nanite.WebGPU.ActiveBinGraceFrames"),
+	GNaniteWebGPUActiveBinGraceFrames,
+	TEXT("WebGPU: frames a shading bin stays active after its last non-zero GPU dispatch readback."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUActiveBinSweepCount = 1;
+static FAutoConsoleVariableRef CVarNaniteWebGPUActiveBinSweepCount(
+	TEXT("r.Nanite.WebGPU.ActiveBinSweepCount"),
+	GNaniteWebGPUActiveBinSweepCount,
+	TEXT("WebGPU: number of inactive shading bins probed round-robin per frame via indirect dispatch when camera is static."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUActiveBinMoveSweepCount = 4;
+static FAutoConsoleVariableRef CVarNaniteWebGPUActiveBinMoveSweepCount(
+	TEXT("r.Nanite.WebGPU.ActiveBinMoveSweepCount"),
+	GNaniteWebGPUActiveBinMoveSweepCount,
+	TEXT("WebGPU: number of inactive shading bins probed round-robin per frame during smooth camera motion."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUMaxIndirectProbeBinsPerFrame = 16;
+static FAutoConsoleVariableRef CVarNaniteWebGPUMaxIndirectProbeBinsPerFrame(
+	TEXT("r.Nanite.WebGPU.MaxIndirectProbeBinsPerFrame"),
+	GNaniteWebGPUMaxIndirectProbeBinsPerFrame,
+	TEXT("WebGPU: maximum unbatched DispatchIndirect probe bins per frame; overflow newly-entering bins use sorted direct dispatch."),
+	ECVF_RenderThreadSafe
+);
+
+static float GNaniteWebGPUActiveBinJumpDistance = 150000.0f;
+static FAutoConsoleVariableRef CVarNaniteWebGPUActiveBinJumpDistance(
+	TEXT("r.Nanite.WebGPU.ActiveBinJumpDistance"),
+	GNaniteWebGPUActiveBinJumpDistance,
+	TEXT("WebGPU: single-frame camera translation (cm) considered a teleport that wakes all shading bins. Large-world camera orbits rely on FrustumBits instead of waking all bins."),
+	ECVF_RenderThreadSafe
+);
+
+static float GNaniteWebGPUActiveBinJumpDot = 0.50f;
+static FAutoConsoleVariableRef CVarNaniteWebGPUActiveBinJumpDot(
+	TEXT("r.Nanite.WebGPU.ActiveBinJumpDot"),
+	GNaniteWebGPUActiveBinJumpDot,
+	TEXT("WebGPU: single-frame view direction dot product below which the camera is treated as a cut/teleport (default 0.50 = 60 deg)."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUAdaptiveDirectDispatch = 1;
+static FAutoConsoleVariableRef CVarNaniteWebGPUAdaptiveDirectDispatch(
+	TEXT("r.Nanite.WebGPU.AdaptiveDirectDispatch"),
+	GNaniteWebGPUAdaptiveDirectDispatch,
+	TEXT("WebGPU: dispatch stabilized active shading bins directly using readback group counts + headroom instead of DispatchIndirect, avoiding per-indirect-dispatch validation overhead."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUAdaptiveDirectDuringMotion = 1;
+static FAutoConsoleVariableRef CVarNaniteWebGPUAdaptiveDirectDuringMotion(
+	TEXT("r.Nanite.WebGPU.AdaptiveDirectDuringMotion"),
+	GNaniteWebGPUAdaptiveDirectDuringMotion,
+	TEXT("WebGPU: keep adaptive per-bin direct dispatch active during smooth camera motion with 2x+32 group headroom (newly entering and overflowed bins still use DispatchIndirect)."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GNaniteWebGPUAdaptiveDirectHeadroomPercent = 35;
+static FAutoConsoleVariableRef CVarNaniteWebGPUAdaptiveDirectHeadroomPercent(
+	TEXT("r.Nanite.WebGPU.AdaptiveDirectHeadroomPercent"),
+	GNaniteWebGPUAdaptiveDirectHeadroomPercent,
+	TEXT("WebGPU: percentage headroom added above readback group counts for steady-state adaptive direct shading dispatches."),
 	ECVF_RenderThreadSafe
 );
 
@@ -1456,7 +1556,8 @@ inline void RecordShadingCommand(
 	const uint32 IndirectArgStride,
 	const FShadingConfig& ShadingConfig,
 	FRHIBatchedShaderParameters& ShadingParameters,
-	FNaniteShadingCommand& ShadingCommand
+	FNaniteShadingCommand& ShadingCommand,
+	const uint32 DirectGroupCount = 0u
 )
 {
 #if WANTS_DRAW_MESH_EVENTS
@@ -1464,8 +1565,6 @@ inline void RecordShadingCommand(
 	SCOPED_CONDITIONAL_DRAW_EVENTF(RHICmdList, SWShading, !!ShadingConfig.bShowDrawEvents &&  ShadingCommand.Pipeline->bVoxel && !ShadingCommand.Pipeline->bCurve, TEXT("%s (Voxels)"),	GetShadingMaterialName(ShadingCommand.Pipeline->MaterialProxy));
 	SCOPED_CONDITIONAL_DRAW_EVENTF(RHICmdList, SWShading, !!ShadingConfig.bShowDrawEvents && !ShadingCommand.Pipeline->bVoxel &&  ShadingCommand.Pipeline->bCurve, TEXT("%s (Curves)"),	GetShadingMaterialName(ShadingCommand.Pipeline->MaterialProxy));
 #endif
-
-	const uint32 IndirectOffset = (ShadingCommand.ArgsIndex * IndirectArgStride);
 
 	FRHIComputeShader* ComputeShaderRHI = ShadingCommand.Pipeline->ComputeShader;
 	SetComputePipelineState(RHICmdList, ComputeShaderRHI);
@@ -1476,7 +1575,15 @@ inline void RecordShadingCommand(
 	}
 
 	RHICmdList.SetBatchedShaderParameters(ComputeShaderRHI, ShadingParameters);
-	RHICmdList.DispatchIndirectComputeShader(IndirectArgsBuffer, IndirectOffset);
+	if (DirectGroupCount > 0u)
+	{
+		RHICmdList.DispatchComputeShader(DirectGroupCount, 1, 1);
+	}
+	else
+	{
+		const uint32 IndirectOffset = (ShadingCommand.ArgsIndex * IndirectArgStride);
+		RHICmdList.DispatchIndirectComputeShader(IndirectArgsBuffer, IndirectOffset);
+	}
 }
 
 inline bool PrepareShadingCommand(FNaniteShadingCommand& ShadingCommand, int32 PSOCollectorIndex)
@@ -1526,24 +1633,562 @@ inline bool PrepareShadingCommand(FNaniteShadingCommand& ShadingCommand, int32 P
 	return !bSkipped;
 }
 
+DEFINE_LOG_CATEGORY_STATIC(LogNaniteWebGPU, Log, All);
+
+class FNaniteWebGPUActiveBinTracker : public FRenderResource
+{
+public:
+	static constexpr uint32 NumReadbackSlots = 3;
+
+	struct FReadbackSlot
+	{
+		TUniquePtr<FRHIGPUBufferReadback> Readback;
+		uint32 NumBins = 0;
+		uint32 CopyBytes = 0;
+		uint32 SubmittedFrame = 0;
+		bool bPending = false;
+	};
+
+	struct FViewTracker
+	{
+		TStaticArray<FReadbackSlot, NumReadbackSlots> Slots;
+		uint32 NextSlot = 0;
+		TArray<uint32> BinLastActiveFrame;
+		TArray<uint32> BinLastWakeFrame;
+		TArray<uint32> BinEstimatedGroups;
+		TArray<uint32> BinDispatchedDirectLimit;
+		TArray<uint8> BinStableCount;
+		TArray<uint8> BinIsProbeOnly;
+		TBitArray<> PrevFrustumVisibility;
+		uint32 SweepCursor = 0;
+		uint32 LastUsedFrame = 0;
+		uint32 LastLogFrame = 0;
+		uint32 WakeAllUntilFrame = 0;
+		uint32 LastReadbackActiveCount = 0;
+		uint32 OverflowFallbacks = 0;
+		bool bHasReadback = false;
+		bool bHasPrevCamera = false;
+		bool bLastFrameMoving = true;
+		FVector PrevOrigin = FVector::ZeroVector;
+		FVector PrevDir = FVector::ForwardVector;
+	};
+
+	virtual void ReleaseRHI() override
+	{
+		Views.Reset();
+	}
+
+	void PrepareFrame(
+		const FViewInfo& View,
+		uint32 ViewIndex,
+		uint32 NumBins,
+		uint32 TotalCommands,
+		uint32 MaxFullViewGroups,
+		uint32 MaxDispatchGroupsX,
+		const FNaniteVisibilityQuery* VisibilityQuery,
+		TSharedPtr<TBitArray<>>& OutActiveMask,
+		TSharedPtr<TArray<uint32>>& OutBinDirectGroups,
+		uint32& OutEffectiveBinCount)
+	{
+		OutActiveMask.Reset();
+		OutBinDirectGroups.Reset();
+		OutEffectiveBinCount = TotalCommands;
+
+		if (GNaniteWebGPUActiveBinCulling == 0 || View.ViewState == nullptr || NumBins <= 32u || TotalCommands <= 32u)
+		{
+			return;
+		}
+
+		if (!IsInitialized())
+		{
+			InitResource(FRHICommandListImmediate::Get());
+		}
+
+		const uint32 FrameStamp = GFrameNumberRenderThread + 1u;
+		FViewTracker& Tracker = FindOrAddTracker(View.ViewState, ViewIndex, FrameStamp);
+		Tracker.LastUsedFrame = FrameStamp;
+
+		if (uint32(Tracker.BinLastActiveFrame.Num()) < NumBins)
+		{
+			const uint32 OldNumBins = uint32(Tracker.BinLastActiveFrame.Num());
+			Tracker.BinLastActiveFrame.SetNumZeroed(NumBins);
+			Tracker.BinLastWakeFrame.SetNumZeroed(NumBins);
+			Tracker.BinEstimatedGroups.SetNumZeroed(NumBins);
+			Tracker.BinDispatchedDirectLimit.SetNumZeroed(NumBins);
+			Tracker.BinStableCount.SetNumZeroed(NumBins);
+			Tracker.BinIsProbeOnly.SetNumZeroed(NumBins);
+			if (OldNumBins == 0u || !Tracker.bHasReadback)
+			{
+				Tracker.WakeAllUntilFrame = FMath::Max(Tracker.WakeAllUntilFrame, FrameStamp + 3u);
+			}
+			else
+			{
+				// World Partition streamed in new shading bins: only wake the newly added bins so
+				// already-stabilized bins remain on adaptive direct dispatch without an indirect spike.
+				for (uint32 NewBinIdx = OldNumBins; NewBinIdx < NumBins; ++NewBinIdx)
+				{
+					Tracker.BinLastActiveFrame[NewBinIdx] = FrameStamp;
+					Tracker.BinLastWakeFrame[NewBinIdx] = FrameStamp;
+					Tracker.BinIsProbeOnly[NewBinIdx] = 1u;
+				}
+			}
+		}
+
+		// 1. Poll any completed async readbacks (zero GPU stall).
+		for (uint32 SlotIdx = 0; SlotIdx < NumReadbackSlots; ++SlotIdx)
+		{
+			FReadbackSlot& Slot = Tracker.Slots[SlotIdx];
+			if (Slot.bPending && Slot.Readback && Slot.Readback->IsReady())
+			{
+				if (const FUint32Vector4* Args = static_cast<const FUint32Vector4*>(Slot.Readback->Lock(Slot.CopyBytes)))
+				{
+					uint32 ActiveCount = 0;
+					const uint32 Count = FMath::Min<uint32>(Slot.NumBins, uint32(Tracker.BinLastActiveFrame.Num()));
+					for (uint32 BinIdx = 0; BinIdx < Count; ++BinIdx)
+					{
+						const uint32 Groups = Args[BinIdx].X;
+						if (Groups > 0u)
+						{
+							Tracker.BinLastActiveFrame[BinIdx] = FrameStamp;
+							Tracker.BinIsProbeOnly[BinIdx] = 0u;
+							const uint32 PrevLimit = Tracker.BinDispatchedDirectLimit[BinIdx];
+							if (PrevLimit > 0u && Groups > PrevLimit)
+							{
+								// Observed GPU workgroups exceeded our direct dispatch headroom: re-stabilize with observed count.
+								Tracker.BinStableCount[BinIdx] = 0u;
+								Tracker.BinEstimatedGroups[BinIdx] = Groups;
+								++Tracker.OverflowFallbacks;
+							}
+							else
+							{
+								Tracker.BinStableCount[BinIdx] = FMath::Min<uint8>(Tracker.BinStableCount[BinIdx] + 1u, 16u);
+								Tracker.BinEstimatedGroups[BinIdx] = (Tracker.BinStableCount[BinIdx] >= 4u)
+									? Groups
+									: FMath::Max(Tracker.BinEstimatedGroups[BinIdx], Groups);
+							}
+							++ActiveCount;
+						}
+						else
+						{
+							Tracker.BinEstimatedGroups[BinIdx] = 0u;
+							Tracker.BinStableCount[BinIdx] = 0u;
+							// If this bin was woken speculatively (frustum entry / newly streamed) and a GPU readback
+							// from that frame or later confirms 0 workgroups, retire it immediately instead of keeping
+							// occluded bins alive for the entire grace window.
+							if (Tracker.BinIsProbeOnly[BinIdx] != 0u && Slot.SubmittedFrame >= Tracker.BinLastWakeFrame[BinIdx])
+							{
+								Tracker.BinLastActiveFrame[BinIdx] = 0u;
+								Tracker.BinIsProbeOnly[BinIdx] = 0u;
+							}
+						}
+					}
+					Slot.Readback->Unlock();
+					Tracker.LastReadbackActiveCount = ActiveCount;
+					Tracker.bHasReadback = true;
+				}
+				Slot.bPending = false;
+			}
+		}
+
+		// 2. Detect camera motion (smooth orbit vs teleport/large jump).
+		const FVector Origin = View.ViewMatrices.GetViewOrigin();
+		const FVector Dir = View.GetViewDirection().GetSafeNormal();
+		bool bCameraMoving = false;
+		bool bCameraJumped = false;
+		if (!Tracker.bHasPrevCamera)
+		{
+			bCameraJumped = true;
+		}
+		else
+		{
+			const double DistSq = FVector::DistSquared(Origin, Tracker.PrevOrigin);
+			const double Dot = FVector::DotProduct(Dir, Tracker.PrevDir);
+			const double JumpDist = FMath::Max(1000.0, double(GNaniteWebGPUActiveBinJumpDistance));
+			const double JumpDot = FMath::Clamp(double(GNaniteWebGPUActiveBinJumpDot), -1.0, 0.99);
+			if (DistSq > (JumpDist * JumpDist) || Dot < JumpDot)
+			{
+				bCameraJumped = true;
+			}
+			else if (DistSq > 25.0 || Dot < 0.99995)
+			{
+				bCameraMoving = true;
+			}
+		}
+		Tracker.PrevOrigin = Origin;
+		Tracker.PrevDir = Dir;
+		Tracker.bHasPrevCamera = true;
+		Tracker.bLastFrameMoving = (bCameraMoving || bCameraJumped);
+
+		if (bCameraJumped)
+		{
+			if (!Tracker.bHasReadback)
+			{
+				Tracker.WakeAllUntilFrame = FMath::Max(Tracker.WakeAllUntilFrame, FrameStamp + 1u);
+			}
+			else
+			{
+				// After initial readback, wake all bins as speculative probes so newly visible bins
+				// batch cleanly through sorted direct dispatch instead of triggering an indirect storm on camera cut.
+				for (uint32 BinIdx = 0; BinIdx < NumBins; ++BinIdx)
+				{
+					Tracker.BinLastActiveFrame[BinIdx] = FrameStamp;
+					Tracker.BinLastWakeFrame[BinIdx] = FrameStamp;
+					if (Tracker.BinEstimatedGroups[BinIdx] == 0u)
+					{
+						Tracker.BinIsProbeOnly[BinIdx] = 1u;
+					}
+				}
+			}
+		}
+
+		// Pull frustum bin visibility (if r.Nanite.MaterialVisibility=1) to wake newly entering bins on Frame 0.
+		const FNaniteVisibilityResults* VisResults = Nanite::GetVisibilityResults(VisibilityQuery);
+		const TBitArray<>* FrustumBits =
+			(VisResults && VisResults->IsShadingTestValid()) ? &VisResults->GetShadingBinVisibility() : nullptr;
+
+		uint32 FrustumVisibleCount = TotalCommands;
+		uint32 NewlyEnteringCount = 0;
+		if (FrustumBits && !FrustumBits->IsEmpty())
+		{
+			FrustumVisibleCount = 0;
+			const uint32 VisNum = FMath::Min<uint32>(NumBins, uint32(FrustumBits->Num()));
+			const uint32 OldVisNum = uint32(Tracker.PrevFrustumVisibility.Num());
+			if (OldVisNum < VisNum)
+			{
+				// Append false ONLY for newly allocated bin indices; avoid Init(false, VisNum) which would wipe
+				// existing visibility bits and cause an indirect dispatch storm.
+				Tracker.PrevFrustumVisibility.Add(false, int32(VisNum - OldVisNum));
+			}
+			for (uint32 BinIdx = 0; BinIdx < VisNum; ++BinIdx)
+			{
+				const bool bNowVis = (*FrustumBits)[BinIdx];
+				if (bNowVis)
+				{
+					++FrustumVisibleCount;
+					if (!Tracker.PrevFrustumVisibility[BinIdx])
+					{
+						const bool bAlreadyStabilized = (Tracker.BinEstimatedGroups[BinIdx] > 0u && Tracker.BinStableCount[BinIdx] >= 1u);
+						Tracker.BinLastActiveFrame[BinIdx] = FrameStamp;
+						if (!bAlreadyStabilized)
+						{
+							Tracker.BinLastWakeFrame[BinIdx] = FrameStamp;
+							Tracker.BinIsProbeOnly[BinIdx] = 1u;
+							Tracker.BinStableCount[BinIdx] = 0u;
+							++NewlyEnteringCount;
+						}
+					}
+				}
+				Tracker.PrevFrustumVisibility[BinIdx] = bNowVis;
+			}
+		}
+
+		// 3. Build active bin mask & optional per-bin adaptive direct dispatch counts.
+		const bool bWakeAll = (!Tracker.bHasReadback || FrameStamp <= Tracker.WakeAllUntilFrame);
+		uint32 ActiveKept = 0;
+		uint32 Swept = 0;
+		uint32 DirectBinCount = 0;
+		uint32 IndirectBinCount = 0;
+		uint32 TotalDirectGroups = 0;
+		if (bWakeAll)
+		{
+			FMemory::Memzero(Tracker.BinDispatchedDirectLimit.GetData(), Tracker.BinDispatchedDirectLimit.Num() * sizeof(uint32));
+			OutEffectiveBinCount = FrustumVisibleCount;
+			IndirectBinCount = FrustumVisibleCount;
+		}
+		else
+		{
+			TSharedPtr<TBitArray<>> Mask = MakeShared<TBitArray<>>();
+			Mask->Init(false, NumBins);
+
+			const bool bUseAdaptiveDirect = GNaniteWebGPUAdaptiveDirectDispatch != 0
+				&& (!bCameraMoving || GNaniteWebGPUAdaptiveDirectDuringMotion != 0);
+			TSharedPtr<TArray<uint32>> DirectGroups;
+			if (bUseAdaptiveDirect)
+			{
+				DirectGroups = MakeShared<TArray<uint32>>();
+				DirectGroups->SetNumZeroed(NumBins);
+			}
+			else
+			{
+				FMemory::Memzero(Tracker.BinDispatchedDirectLimit.GetData(), Tracker.BinDispatchedDirectLimit.Num() * sizeof(uint32));
+			}
+
+			const uint32 Grace = uint32(FMath::Max(16, GNaniteWebGPUActiveBinGraceFrames));
+			const uint32 EffectiveGrace = Grace;
+			const uint32 HeadroomPct = uint32(FMath::Clamp(GNaniteWebGPUAdaptiveDirectHeadroomPercent, 0, 400));
+			const uint32 ClampedMaxGroups = FMath::Max(1u, MaxFullViewGroups);
+			const uint32 MaxIndirectProbes = uint32(FMath::Max(0, GNaniteWebGPUMaxIndirectProbeBinsPerFrame));
+			uint32 ProbeIndirectUsed = 0u;
+			for (uint32 BinIdx = 0; BinIdx < NumBins; ++BinIdx)
+			{
+				if (FrustumBits && BinIdx < uint32(FrustumBits->Num()) && !(*FrustumBits)[BinIdx])
+				{
+					Tracker.BinDispatchedDirectLimit[BinIdx] = 0u;
+					continue;
+				}
+				const uint32 LastActive = Tracker.BinLastActiveFrame[BinIdx];
+				if (LastActive > 0u && (FrameStamp - LastActive) <= EffectiveGrace)
+				{
+					(*Mask)[BinIdx] = true;
+					++ActiveKept;
+
+					if (bUseAdaptiveDirect && Tracker.BinStableCount[BinIdx] >= 1u && Tracker.BinEstimatedGroups[BinIdx] > 0u)
+					{
+						const uint32 Est = Tracker.BinEstimatedGroups[BinIdx];
+						const uint32 StaticMargin = FMath::Max(4u, (Est * HeadroomPct + 99u) / 100u);
+						const uint32 Margin = bCameraMoving ? FMath::Max(32u, Est * 2u) : StaticMargin;
+						const uint32 SafeGroups = FMath::Clamp(Est + Margin, 1u, ClampedMaxGroups);
+						if (SafeGroups <= MaxDispatchGroupsX)
+						{
+							(*DirectGroups)[BinIdx] = SafeGroups;
+							Tracker.BinDispatchedDirectLimit[BinIdx] = SafeGroups;
+							++DirectBinCount;
+							TotalDirectGroups += SafeGroups;
+						}
+						else
+						{
+							Tracker.BinDispatchedDirectLimit[BinIdx] = 0u;
+							++IndirectBinCount;
+						}
+					}
+					else if (bUseAdaptiveDirect && ProbeIndirectUsed >= MaxIndirectProbes)
+					{
+						// Dispatch overflow newly-entering / probe bins directly with conservative headroom when they
+						// fit within a single WebGPU dispatch; excess workgroups early-out in shader, while GPU readback
+						// immediately retires 0-pixel bins or promotes non-zero bins to exact counts.
+						const uint32 BaseEst = Tracker.BinEstimatedGroups[BinIdx];
+						const uint32 SafeGroups = (BaseEst > 0u)
+							? FMath::Clamp(FMath::Max(64u, BaseEst * 2u), 1u, ClampedMaxGroups)
+							: ClampedMaxGroups;
+						if (SafeGroups <= MaxDispatchGroupsX)
+						{
+							(*DirectGroups)[BinIdx] = SafeGroups;
+							Tracker.BinDispatchedDirectLimit[BinIdx] = SafeGroups;
+							++DirectBinCount;
+							TotalDirectGroups += SafeGroups;
+						}
+						else
+						{
+							Tracker.BinDispatchedDirectLimit[BinIdx] = 0u;
+							++IndirectBinCount;
+						}
+					}
+					else
+					{
+						Tracker.BinDispatchedDirectLimit[BinIdx] = 0u;
+						++IndirectBinCount;
+						++ProbeIndirectUsed;
+					}
+				}
+				else
+				{
+					Tracker.BinDispatchedDirectLimit[BinIdx] = 0u;
+				}
+			}
+
+			// Probe a bounded number of inactive in-frustum bins round-robin via indirect dispatch.
+			const uint32 SweepBudget = uint32(FMath::Max(0, bCameraMoving ? GNaniteWebGPUActiveBinMoveSweepCount : GNaniteWebGPUActiveBinSweepCount));
+			if (SweepBudget > 0u && NumBins > 0u)
+			{
+				uint32 Checked = 0;
+				while (Swept < SweepBudget && Checked < NumBins)
+				{
+					const uint32 BinIdx = Tracker.SweepCursor % NumBins;
+					Tracker.SweepCursor = (Tracker.SweepCursor + 1u) % NumBins;
+					++Checked;
+
+					if ((*Mask)[BinIdx])
+					{
+						continue;
+					}
+					if (FrustumBits && BinIdx < uint32(FrustumBits->Num()) && !(*FrustumBits)[BinIdx])
+					{
+						continue;
+					}
+					(*Mask)[BinIdx] = true;
+					Tracker.BinDispatchedDirectLimit[BinIdx] = 0u;
+					++Swept;
+					++IndirectBinCount;
+				}
+			}
+
+			OutActiveMask = MoveTemp(Mask);
+			if (DirectBinCount > 0u)
+			{
+				OutBinDirectGroups = MoveTemp(DirectGroups);
+			}
+			OutEffectiveBinCount = ActiveKept + Swept;
+		}
+
+		if (Tracker.LastLogFrame == 0u || (FrameStamp - Tracker.LastLogFrame) >= 120u)
+		{
+			Tracker.LastLogFrame = FrameStamp;
+			UE_LOG(LogNaniteWebGPU, Display,
+				TEXT("Nanite WebGPU ActiveBinCulling: dispatched=%u (direct=%u [%u groups], indirect=%u, active=%u, sweep=%u, newlyEntering=%u, gpuNonZero=%u, overflows=%u) / frustum=%u / totalBins=%u (wakeAll=%d, moving=%d)"),
+				OutEffectiveBinCount, DirectBinCount, TotalDirectGroups, IndirectBinCount, ActiveKept, Swept, NewlyEnteringCount, Tracker.LastReadbackActiveCount, Tracker.OverflowFallbacks, FrustumVisibleCount, NumBins, bWakeAll ? 1 : 0, bCameraMoving ? 1 : 0);
+		}
+	}
+
+	void EnqueueReadback(
+		FRDGBuilder& GraphBuilder,
+		const FViewInfo& View,
+		uint32 ViewIndex,
+		uint32 NumBins,
+		FRDGBufferRef ShadingDispatchArgs)
+	{
+		if (GNaniteWebGPUActiveBinCulling == 0 || View.ViewState == nullptr || NumBins <= 32u || ShadingDispatchArgs == nullptr)
+		{
+			return;
+		}
+		if (!IsInitialized())
+		{
+			return;
+		}
+
+		const uint64 Key = MakeKey(View.ViewState, ViewIndex);
+		TUniquePtr<FViewTracker>* Found = Views.Find(Key);
+		if (!Found || !Found->IsValid())
+		{
+			return;
+		}
+
+		FViewTracker& Tracker = **Found;
+		const uint32 FrameStamp = GFrameNumberRenderThread + 1u;
+		// When the camera is static and readback has already converged, throttle staging copies + mapAsync to every 4th frame
+		// (well within ActiveBinGraceFrames) to avoid breaking the compute pass encoder on every frame.
+		if (!Tracker.bLastFrameMoving && Tracker.bHasReadback && FrameStamp > Tracker.WakeAllUntilFrame && (FrameStamp & 3u) != 0u)
+		{
+			return;
+		}
+		const uint32 MaxBytes = uint32(ShadingDispatchArgs->Desc.GetSize());
+		const uint32 CopyBytes = FMath::Min<uint32>(NumBins * sizeof(FUint32Vector4), MaxBytes);
+		if (CopyBytes == 0u)
+		{
+			return;
+		}
+
+		for (uint32 Try = 0; Try < NumReadbackSlots; ++Try)
+		{
+			const uint32 SlotIdx = (Tracker.NextSlot + Try) % NumReadbackSlots;
+			FReadbackSlot& Slot = Tracker.Slots[SlotIdx];
+			if (!Slot.bPending)
+			{
+				if (!Slot.Readback)
+				{
+					Slot.Readback = MakeUnique<FRHIGPUBufferReadback>(TEXT("Nanite.WebGPU.ShadingDispatchArgsReadback"));
+				}
+				Slot.NumBins = NumBins;
+				Slot.CopyBytes = CopyBytes;
+				Slot.SubmittedFrame = GFrameNumberRenderThread + 1u;
+				Slot.bPending = true;
+				AddEnqueueCopyPass(GraphBuilder, Slot.Readback.Get(), ShadingDispatchArgs, CopyBytes);
+				Tracker.NextSlot = (SlotIdx + 1u) % NumReadbackSlots;
+				return;
+			}
+		}
+	}
+
+private:
+	static uint64 MakeKey(const void* ViewState, uint32 ViewIndex)
+	{
+		return static_cast<uint64>(reinterpret_cast<UPTRINT>(ViewState)) ^ (uint64(ViewIndex) * 0x9E3779B97F4A7C15ULL);
+	}
+
+	FViewTracker& FindOrAddTracker(const void* ViewState, uint32 ViewIndex, uint32 FrameStamp)
+	{
+		const uint64 Key = MakeKey(ViewState, ViewIndex);
+		if (TUniquePtr<FViewTracker>* Existing = Views.Find(Key))
+		{
+			return **Existing;
+		}
+
+		if (Views.Num() >= 8)
+		{
+			uint64 OldestKey = 0;
+			uint32 OldestFrame = MAX_uint32;
+			for (const TPair<uint64, TUniquePtr<FViewTracker>>& Pair : Views)
+			{
+				if (Pair.Value && Pair.Value->LastUsedFrame < OldestFrame)
+				{
+					OldestFrame = Pair.Value->LastUsedFrame;
+					OldestKey = Pair.Key;
+				}
+			}
+			if (OldestFrame != MAX_uint32)
+			{
+				Views.Remove(OldestKey);
+			}
+		}
+
+		TUniquePtr<FViewTracker>& Added = Views.Add(Key, MakeUnique<FViewTracker>());
+		Added->LastUsedFrame = FrameStamp;
+		return *Added;
+	}
+
+	TMap<uint64, TUniquePtr<FViewTracker>> Views;
+};
+
+static TGlobalResource<FNaniteWebGPUActiveBinTracker> GNaniteWebGPUActiveBinTracker;
+
 struct FNaniteShadingPassIntermediates
 {
 	TUniformBufferRef<FComputeShadingOutputs> ShadingOutputs;
 	TBitArray<SceneRenderingBitArrayAllocator> VisibilityData;
+	TSharedPtr<TBitArray<>> WebGPUActiveBinMask;
+	TSharedPtr<TArray<uint32>> WebGPUBinDirectGroups;
 	FRHIBuffer* IndirectArgsBuffer = nullptr;
 	FUint32Vector4 ViewRect;
+	uint32 DirectGroupCount = 0u;
+	uint32 MaxDispatchGroupsX = 65535u;
 };
+
+inline void RecordShadingCommandDispatch(
+	FRHIComputeCommandList& RHICmdList,
+	const FNaniteShadingPassIntermediates& Intermediates,
+	const uint32 IndirectArgStride,
+	const FShadingConfig& ShadingConfig,
+	const uint32 NumShadingBins,
+	const uint32 NumShadingGroups,
+	FNaniteShadingCommand& ShadingCommand
+)
+{
+	uint32 BinDirectGroupCount = Intermediates.DirectGroupCount;
+	if (BinDirectGroupCount == 0u && Intermediates.WebGPUBinDirectGroups.IsValid() && !ShadingCommand.IsBindless())
+	{
+		const uint32 ShadingBin = ShadingCommand.ArgsIndex;
+		if (Intermediates.WebGPUBinDirectGroups->IsValidIndex(ShadingBin))
+		{
+			BinDirectGroupCount = (*Intermediates.WebGPUBinDirectGroups)[ShadingBin];
+		}
+	}
+	if (BinDirectGroupCount > Intermediates.MaxDispatchGroupsX)
+	{
+		BinDirectGroupCount = 0u;
+	}
+
+	FRHIBatchedShaderParameters& ShadingParameters = RHICmdList.GetScratchShaderParameters();
+	RecordShadingParameters(ShadingParameters, ShadingCommand, ShadingConfig, NumShadingBins, NumShadingGroups, Intermediates.ViewRect, Intermediates.ShadingOutputs);
+	RecordShadingCommand(RHICmdList, Intermediates.IndirectArgsBuffer, IndirectArgStride, ShadingConfig, ShadingParameters, ShadingCommand, BinDirectGroupCount);
+}
 
 static TSharedPtr<FNaniteShadingPassIntermediates> CreateNaniteShadingPassIntermediates(
 	const FNaniteShadingPassParameters* ShadingPassParameters,
 	const FNaniteShadingCommands& ShadingCommands,
 	const FNaniteVisibilityQuery* VisibilityQuery,
-	FIntRect ViewRect)
+	FIntRect ViewRect,
+	uint32 DirectGroupCount = 0u,
+	uint32 MaxDispatchGroupsX = 65535u,
+	TSharedPtr<TBitArray<>> WebGPUActiveBinMask = nullptr,
+	TSharedPtr<TArray<uint32>> WebGPUBinDirectGroups = nullptr)
 {
 	// This is processed within the RDG pass lambda, so the setup task should be complete by now.
 	check(ShadingCommands.BuildCommandsTask.IsCompleted());
 
 	TSharedPtr<FNaniteShadingPassIntermediates> Intermediates = MakeShared<FNaniteShadingPassIntermediates>();
+	Intermediates->WebGPUActiveBinMask = MoveTemp(WebGPUActiveBinMask);
+	Intermediates->WebGPUBinDirectGroups = MoveTemp(WebGPUBinDirectGroups);
+	Intermediates->DirectGroupCount = DirectGroupCount;
+	Intermediates->MaxDispatchGroupsX = MaxDispatchGroupsX;
 
 	ShadingPassParameters->ShadingDispatchArgs->MarkResourceAsUsed();
 	Intermediates->IndirectArgsBuffer = ShadingPassParameters->ShadingDispatchArgs->GetIndirectRHICallBuffer();
@@ -1582,6 +2227,15 @@ static TSharedPtr<FNaniteShadingPassIntermediates> CreateNaniteShadingPassInterm
 
 inline bool IsCommandVisible(FNaniteShadingCommand& ShadingCommand, const FNaniteShadingPassIntermediates& Intermediates)
 {
+	if (Intermediates.WebGPUActiveBinMask.IsValid() && !Intermediates.WebGPUActiveBinMask->IsEmpty() && !ShadingCommand.IsBindless())
+	{
+		const uint32 ShadingBin = ShadingCommand.ArgsIndex;
+		if (!Intermediates.WebGPUActiveBinMask->IsValidIndex(ShadingBin) || !(*Intermediates.WebGPUActiveBinMask)[ShadingBin])
+		{
+			return false;
+		}
+	}
+
 	if (Intermediates.VisibilityData.IsEmpty())
 	{
 		return true;
@@ -2041,7 +2695,43 @@ void DispatchBasePass(
 		
 	static int32 PSOCollectorIndex = FPSOCollectorCreateManager::GetIndex(EShadingPath::Deferred, TEXT("NaniteShading"));
 
-	const bool bParallelDispatch = GRHICommandList.UseParallelAlgorithms() && CVarParallelBasePassBuild.GetValueOnRenderThread() != 0 &&
+	const bool bIsWebGPU = IsWebGPUShaderPlatform(ShaderPlatform);
+	const uint32 MaxDispatchGroupsX = uint32(FMath::Max(1, GRHIMaxDispatchThreadGroupsPerDimension.X));
+	const uint32 MaxFullViewDirectGroups = FMath::DivideAndRoundUp(uint32(ViewRect.Width() + 1) * uint32(ViewRect.Height() + 1), 64u);
+	TSharedPtr<TBitArray<>> WebGPUActiveBinMask;
+	TSharedPtr<TArray<uint32>> WebGPUBinDirectGroups;
+	uint32 WebGPUEffectiveBinCount = uint32(ShadingCommands.Commands.Num());
+	if (bIsWebGPU && !ShadingConfig.bBundleShading && !ShadingCommands.bBindless)
+	{
+		ShadingCommands.BuildCommandsTask.Wait();
+		WebGPUEffectiveBinCount = uint32(ShadingCommands.Commands.Num());
+		GNaniteWebGPUActiveBinTracker.PrepareFrame(
+			View,
+			ViewIndex,
+			ShadingCommands.MaxShadingBin + 1u,
+			uint32(ShadingCommands.Commands.Num()),
+			MaxFullViewDirectGroups,
+			MaxDispatchGroupsX,
+			VisibilityQuery,
+			WebGPUActiveBinMask,
+			WebGPUBinDirectGroups,
+			WebGPUEffectiveBinCount);
+	}
+
+	// WebGPU direct shading: only use full-view direct dispatches when the number of dispatched bins is tiny
+	// (r.Nanite.WebGPU.DirectShading=2 auto mode) and fits within a single compute dispatch, otherwise use
+	// per-bin adaptive direct or indirect dispatch.
+	const bool bDirectShading = bIsWebGPU && !ShadingConfig.bBundleShading &&
+		MaxFullViewDirectGroups <= MaxDispatchGroupsX &&
+		(GNaniteWebGPUDirectShading == 1 ||
+		 (GNaniteWebGPUDirectShading >= 2 && WebGPUEffectiveBinCount <= uint32(FMath::Max(0, GNaniteWebGPUDirectShadingMaxBins))));
+	const uint32 DirectShadingGroups = bDirectShading ? MaxFullViewDirectGroups : 0u;
+
+	// On WebGPU non-bundle shading, keep ShadeGBufferCS in a single command list so DirectIndices.Sort() groups all active
+	// bins across the entire view by compute shader and runs all IndirectIndices once at the tail, instead of splitting
+	// across parallel sub-lists that interleave pipeline switches and indirect dispatches.
+	const bool bWebGPUGlobalBinSort = bIsWebGPU && !ShadingConfig.bBundleShading && !ShadingCommands.bBindless;
+	const bool bParallelDispatch = !bWebGPUGlobalBinSort && GRHICommandList.UseParallelAlgorithms() && CVarParallelBasePassBuild.GetValueOnRenderThread() != 0 &&
 								   FParallelMeshDrawCommandPass::IsOnDemandShaderCreationEnabled();
 	if (bParallelDispatch)
 	{
@@ -2049,10 +2739,10 @@ void DispatchBasePass(
 			RDG_EVENT_NAME("ShadeGBufferCS"),
 			ShadingPassParameters,
 			ERDGPassFlags::Compute,
-			[ShadingPassParameters, &ShadingCommands, ShadingConfig, ShaderBundle, IndirectArgsStride, VisibilityQuery, &View, ViewRect]
+			[ShadingPassParameters, &ShadingCommands, ShadingConfig, ShaderBundle, IndirectArgsStride, VisibilityQuery, &View, ViewRect, DirectShadingGroups, MaxDispatchGroupsX, WebGPUActiveBinMask, WebGPUBinDirectGroups]
 			(FRDGDispatchPassBuilder& DispatchPassBuilder)
 		{
-			TSharedPtr<FNaniteShadingPassIntermediates> Intermediates = CreateNaniteShadingPassIntermediates(ShadingPassParameters, ShadingCommands, VisibilityQuery, ViewRect);
+			TSharedPtr<FNaniteShadingPassIntermediates> Intermediates = CreateNaniteShadingPassIntermediates(ShadingPassParameters, ShadingCommands, VisibilityQuery, ViewRect, DirectShadingGroups, MaxDispatchGroupsX, WebGPUActiveBinMask, WebGPUBinDirectGroups);
 
 			if (ShadingConfig.bBundleShading)
 			{
@@ -2087,33 +2777,69 @@ void DispatchBasePass(
 						FTaskTagScope Scope(ETaskTag::EParallelRenderingThread);
 						TRACE_CPUPROFILER_EVENT_SCOPE(RecordShadingCommandsTask);
 
-						for (int32 CommandIndex = 0; CommandIndex < NumCommands; ++CommandIndex)
+						if (Intermediates->WebGPUBinDirectGroups.IsValid() && !ShadingCommands.bBindless)
 						{
-							FNaniteShadingCommand& ShadingCommand = ShadingCommands.Commands[StartIndex + CommandIndex];
-							ShadingCommand.bVisible = IsCommandVisible(ShadingCommand, *Intermediates);
-
-							if (ShadingCommand.bVisible && PrepareShadingCommand(ShadingCommand, PSOCollectorIndex))
+							TArray<int32, TInlineAllocator<512>> DirectIndices;
+							TArray<int32, TInlineAllocator<128>> IndirectIndices;
+							const TArray<uint32>& DirectGroupsArr = *Intermediates->WebGPUBinDirectGroups;
+							for (int32 CommandIndex = 0; CommandIndex < NumCommands; ++CommandIndex)
 							{
-								FRHIBatchedShaderParameters& ShadingParameters = RHICmdListTask->GetScratchShaderParameters();
+								const int32 AbsIdx = StartIndex + CommandIndex;
+								FNaniteShadingCommand& ShadingCommand = ShadingCommands.Commands[AbsIdx];
+								ShadingCommand.bVisible = IsCommandVisible(ShadingCommand, *Intermediates);
+								if (ShadingCommand.bVisible && PrepareShadingCommand(ShadingCommand, PSOCollectorIndex))
+								{
+									const uint32 Bin = ShadingCommand.ArgsIndex;
+									const bool bDirect = (Intermediates->DirectGroupCount > 0u && Intermediates->DirectGroupCount <= Intermediates->MaxDispatchGroupsX)
+										|| (DirectGroupsArr.IsValidIndex(Bin) && DirectGroupsArr[Bin] > 0u && DirectGroupsArr[Bin] <= Intermediates->MaxDispatchGroupsX);
+									if (bDirect)
+									{
+										DirectIndices.Add(AbsIdx);
+									}
+									else
+									{
+										IndirectIndices.Add(AbsIdx);
+									}
+								}
+							}
+							DirectIndices.Sort([&ShadingCommands](int32 A, int32 B)
+							{
+								const FNaniteShadingCommand& CmdA = ShadingCommands.Commands[A];
+								const FNaniteShadingCommand& CmdB = ShadingCommands.Commands[B];
+								if (CmdA.Pipeline->ComputeShader != CmdB.Pipeline->ComputeShader)
+								{
+									return CmdA.Pipeline->ComputeShader < CmdB.Pipeline->ComputeShader;
+								}
+								return CmdA.ArgsIndex < CmdB.ArgsIndex;
+							});
+							for (int32 AbsIdx : DirectIndices)
+							{
+								RecordShadingCommandDispatch(*RHICmdListTask, *Intermediates, IndirectArgsStride, ShadingConfig, ShadingCommands.MaxShadingBin + 1, ShadingCommands.MaxShadingGroup + 1, ShadingCommands.Commands[AbsIdx]);
+							}
+							for (int32 AbsIdx : IndirectIndices)
+							{
+								RecordShadingCommandDispatch(*RHICmdListTask, *Intermediates, IndirectArgsStride, ShadingConfig, ShadingCommands.MaxShadingBin + 1, ShadingCommands.MaxShadingGroup + 1, ShadingCommands.Commands[AbsIdx]);
+							}
+						}
+						else
+						{
+							for (int32 CommandIndex = 0; CommandIndex < NumCommands; ++CommandIndex)
+							{
+								FNaniteShadingCommand& ShadingCommand = ShadingCommands.Commands[StartIndex + CommandIndex];
+								ShadingCommand.bVisible = IsCommandVisible(ShadingCommand, *Intermediates);
 
-								RecordShadingParameters(
-									ShadingParameters,
-									ShadingCommand,
-									ShadingConfig,
-									ShadingCommands.MaxShadingBin + 1,
-									ShadingCommands.MaxShadingGroup + 1,
-									Intermediates->ViewRect,
-									Intermediates->ShadingOutputs
-								);
-
-								RecordShadingCommand(
-									*RHICmdListTask,
-									Intermediates->IndirectArgsBuffer,
-									IndirectArgsStride,
-									ShadingConfig,
-									ShadingParameters,
-									ShadingCommand
-								);
+								if (ShadingCommand.bVisible && PrepareShadingCommand(ShadingCommand, PSOCollectorIndex))
+								{
+									RecordShadingCommandDispatch(
+										*RHICmdListTask,
+										*Intermediates,
+										IndirectArgsStride,
+										ShadingConfig,
+										ShadingCommands.MaxShadingBin + 1,
+										ShadingCommands.MaxShadingGroup + 1,
+										ShadingCommand
+									);
+								}
 							}
 						}
 
@@ -2129,10 +2855,10 @@ void DispatchBasePass(
 			RDG_EVENT_NAME("ShadeGBufferCS"),
 			ShadingPassParameters,
 			ERDGPassFlags::Compute,
-			[ShadingPassParameters, &ShadingCommands, ShadingConfig, ShaderBundle, IndirectArgsStride, VisibilityQuery, &View, ViewRect]
+			[ShadingPassParameters, &ShadingCommands, ShadingConfig, ShaderBundle, IndirectArgsStride, VisibilityQuery, &View, ViewRect, DirectShadingGroups, MaxDispatchGroupsX, WebGPUActiveBinMask, WebGPUBinDirectGroups]
 			(FRDGAsyncTask, FRHIComputeCommandList& RHICmdList)
 		{
-			TSharedPtr<FNaniteShadingPassIntermediates> Intermediates = CreateNaniteShadingPassIntermediates(ShadingPassParameters, ShadingCommands, VisibilityQuery, ViewRect);
+			TSharedPtr<FNaniteShadingPassIntermediates> Intermediates = CreateNaniteShadingPassIntermediates(ShadingPassParameters, ShadingCommands, VisibilityQuery, ViewRect, DirectShadingGroups, MaxDispatchGroupsX, WebGPUActiveBinMask, WebGPUBinDirectGroups);
 
 			if (ShadingConfig.bBundleShading)
 			{
@@ -2142,18 +2868,72 @@ void DispatchBasePass(
 			else
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE(RecordShadingCommands);
-				for (FNaniteShadingCommand& ShadingCommand : ShadingCommands.Commands)
+				if (Intermediates->WebGPUBinDirectGroups.IsValid() && !ShadingCommands.bBindless)
 				{
-					ShadingCommand.bVisible = IsCommandVisible(ShadingCommand, *Intermediates);
-					if (ShadingCommand.bVisible && PrepareShadingCommand(ShadingCommand, PSOCollectorIndex))
+					TArray<int32, TInlineAllocator<1024>> DirectIndices;
+					TArray<int32, TInlineAllocator<256>> IndirectIndices;
+					const TArray<uint32>& DirectGroupsArr = *Intermediates->WebGPUBinDirectGroups;
+					for (int32 Idx = 0; Idx < ShadingCommands.Commands.Num(); ++Idx)
 					{
-						FRHIBatchedShaderParameters& ShadingParameters = RHICmdList.GetScratchShaderParameters();
-						RecordShadingParameters(ShadingParameters, ShadingCommand, ShadingConfig, ShadingCommands.MaxShadingBin + 1, ShadingCommands.MaxShadingGroup + 1, Intermediates->ViewRect, Intermediates->ShadingOutputs);
-						RecordShadingCommand(RHICmdList, Intermediates->IndirectArgsBuffer, IndirectArgsStride, ShadingConfig, ShadingParameters, ShadingCommand);
+						FNaniteShadingCommand& ShadingCommand = ShadingCommands.Commands[Idx];
+						ShadingCommand.bVisible = IsCommandVisible(ShadingCommand, *Intermediates);
+						if (ShadingCommand.bVisible && PrepareShadingCommand(ShadingCommand, PSOCollectorIndex))
+						{
+							const uint32 Bin = ShadingCommand.ArgsIndex;
+							const bool bDirect = (Intermediates->DirectGroupCount > 0u && Intermediates->DirectGroupCount <= Intermediates->MaxDispatchGroupsX)
+								|| (DirectGroupsArr.IsValidIndex(Bin) && DirectGroupsArr[Bin] > 0u && DirectGroupsArr[Bin] <= Intermediates->MaxDispatchGroupsX);
+							if (bDirect)
+							{
+								DirectIndices.Add(Idx);
+							}
+							else
+							{
+								IndirectIndices.Add(Idx);
+							}
+						}
+					}
+					DirectIndices.Sort([&ShadingCommands](int32 A, int32 B)
+					{
+						const FNaniteShadingCommand& CmdA = ShadingCommands.Commands[A];
+						const FNaniteShadingCommand& CmdB = ShadingCommands.Commands[B];
+						if (CmdA.Pipeline->ComputeShader != CmdB.Pipeline->ComputeShader)
+						{
+							return CmdA.Pipeline->ComputeShader < CmdB.Pipeline->ComputeShader;
+						}
+						return CmdA.ArgsIndex < CmdB.ArgsIndex;
+					});
+					for (int32 Idx : DirectIndices)
+					{
+						RecordShadingCommandDispatch(RHICmdList, *Intermediates, IndirectArgsStride, ShadingConfig, ShadingCommands.MaxShadingBin + 1, ShadingCommands.MaxShadingGroup + 1, ShadingCommands.Commands[Idx]);
+					}
+					for (int32 Idx : IndirectIndices)
+					{
+						RecordShadingCommandDispatch(RHICmdList, *Intermediates, IndirectArgsStride, ShadingConfig, ShadingCommands.MaxShadingBin + 1, ShadingCommands.MaxShadingGroup + 1, ShadingCommands.Commands[Idx]);
+					}
+				}
+				else
+				{
+					for (FNaniteShadingCommand& ShadingCommand : ShadingCommands.Commands)
+					{
+						ShadingCommand.bVisible = IsCommandVisible(ShadingCommand, *Intermediates);
+						if (ShadingCommand.bVisible && PrepareShadingCommand(ShadingCommand, PSOCollectorIndex))
+						{
+							RecordShadingCommandDispatch(RHICmdList, *Intermediates, IndirectArgsStride, ShadingConfig, ShadingCommands.MaxShadingBin + 1, ShadingCommands.MaxShadingGroup + 1, ShadingCommand);
+						}
 					}
 				}
 			}
 		});
+	}
+
+	if (bIsWebGPU && !ShadingConfig.bBundleShading && !ShadingCommands.bBindless)
+	{
+		GNaniteWebGPUActiveBinTracker.EnqueueReadback(
+			GraphBuilder,
+			View,
+			ViewIndex,
+			ShadingCommands.MaxShadingBin + 1u,
+			Binning.ShadingDispatchArgs);
 	}
 
 	ExtractShadingDebug(GraphBuilder, View, Binning, ShadingCommands.MaxShadingBin + 1, ShadingCommands.MaxShadingGroup + 1);

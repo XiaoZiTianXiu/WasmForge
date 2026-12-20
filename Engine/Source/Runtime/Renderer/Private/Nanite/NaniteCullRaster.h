@@ -20,6 +20,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FRasterParameters,)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<UlongType>,	OutDbgBuffer64)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>,			OutDbgBuffer32)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>,	OutEmulatedVisBuffer)
+	SHADER_PARAMETER_RDG_BUFFER_UAV(RWByteAddressBuffer,		OutEmulatedVSMDepth)
 	SHADER_PARAMETER(FIntPoint,									EmulatedVisBufferSize)
 END_SHADER_PARAMETER_STRUCT()
 

@@ -75,3 +75,38 @@ static bool SetStatsArgsAndPermutation(bool bGenerateStats, FRDGBufferUAVRef Sta
 	OutPermutationVector.template Set<typename ShaderType::FGenerateStatsDim>(bGenerateStats);
 	return bGenerateStats;
 }
+
+// Emulated texture-atomic resolve & lookup-texture packing helpers (WebGPU, VSM_EMULATED_TEXTURE_ATOMICS).
+static constexpr uint32 VSMTexLookupRowWidth = 256u;
+static constexpr uint32 VSMTexLookupRowShift = 8u;
+static constexpr uint32 VSMTexLookupRowMask = VSMTexLookupRowWidth - 1u;
+
+void VSMAddResolveLinearToTex2DMipPass(
+	FRDGBuilder& GraphBuilder,
+	FGlobalShaderMap* ShaderMap,
+	FRDGBufferRef SrcLinearBuffer,
+	FRDGTextureRef DstTexture,
+	uint32 MipLevel,
+	uint32 SrcOffset,
+	uint32 SrcStride,
+	const TCHAR* DebugName);
+
+void VSMAddCopyUint4BufferToTex2DPass(
+	FRDGBuilder& GraphBuilder,
+	FGlobalShaderMap* ShaderMap,
+	FRDGBufferRef SrcBuffer,
+	uint32 NumElements,
+	FRDGTextureRef DstTexture,
+	uint32 RowShift,
+	uint32 RowMask,
+	const TCHAR* DebugName);
+
+void VSMAddCopyUintBufferToTex2DPass(
+	FRDGBuilder& GraphBuilder,
+	FGlobalShaderMap* ShaderMap,
+	FRDGBufferRef SrcBuffer,
+	uint32 NumElements,
+	FRDGTextureRef DstTexture,
+	uint32 RowShift,
+	uint32 RowMask,
+	const TCHAR* DebugName);

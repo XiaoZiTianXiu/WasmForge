@@ -49,7 +49,8 @@ FHairStrandsTilePassVS::FParameters GetHairStrandsTileParameters(const FViewInfo
 static ERHIFeatureSupport HairSupportsWaveOps(EShaderPlatform Platform)
 {
 	// D3D11 / SM5 or preview do not support, or work well with, wave-ops by default (or SM5 preview has issues with wave intrinsics too), that fixes classification and black/wrong tiling.
-	if (Platform == SP_PCD3D_SM5 || FDataDrivenShaderPlatformInfo::GetIsPreviewPlatform(Platform))
+	// WebGPU has no @subgroup_size(64) attribute, so a 32-lane adapter running WAVESIZE(64) wave ops would silently drop half of each 8x8 tile; use the subgroup-agnostic LDS reduction instead.
+	if (Platform == SP_PCD3D_SM5 || FDataDrivenShaderPlatformInfo::GetIsPreviewPlatform(Platform) || IsWebGPUShaderPlatform(Platform))
 	{
 		return ERHIFeatureSupport::Unsupported;
 	}
@@ -127,18 +128,20 @@ class FHairStrandsTileGenerationPassCS : public FGlobalShader
 	DECLARE_GLOBAL_SHADER(FHairStrandsTileGenerationPassCS);
 	SHADER_USE_PARAMETER_STRUCT(FHairStrandsTileGenerationPassCS, FGlobalShader);
 
-	class FInputType : SHADER_PERMUTATION_INT("PERMUTATION_INPUT_TYPE", 2);
+	class FInputType : SHADER_PERMUTATION_INT("PERMUTATION_INPUT_TYPE", 3);
 	class FWaveOps : SHADER_PERMUTATION_BOOL("PERMUTATION_WAVEOPS");
 	using FPermutationDomain = TShaderPermutationDomain<FInputType, FWaveOps>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, ViewUniformBuffer)
 		SHADER_PARAMETER(FIntPoint, BufferResolution)
+		SHADER_PARAMETER(FUintVector2, InputBufferResolution)
 		SHADER_PARAMETER(uint32, bForceOutputAllTiles)
 		SHADER_PARAMETER(float, TransmittanceThreshold)
 		SHADER_PARAMETER(uint32, IntCoverageThreshold)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, InputFloatTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>,  InputUintTexture)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, InputUintBuffer)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer, TileHairAllBuffer)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer, TileHairFullBuffer)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer, TileHairPartialBuffer)
@@ -151,6 +154,10 @@ class FHairStrandsTileGenerationPassCS : public FGlobalShader
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 		if (PermutationVector.Get<FWaveOps>() && HairSupportsWaveOps(Parameters.Platform) == ERHIFeatureSupport::Unsupported)
+		{
+			return false;
+		}
+		if (PermutationVector.Get<FInputType>() == 2 && !IsWebGPUShaderPlatform(Parameters.Platform))
 		{
 			return false;
 		}
@@ -178,10 +185,12 @@ static FHairStrandsTiles AddHairStrandsGenerateTilesPass_Internal(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo& View,
 	const FIntPoint& InputResolution,
-	const FRDGTextureRef& InputTexture)
+	const FRDGTextureRef& InputTexture,
+	FRDGBufferRef InputUintBuffer = nullptr)
 {
-	const bool bHasValidInput = InputTexture != nullptr;
-	const bool bUintTexture   = InputTexture && InputTexture->Desc.Format == PF_R32_UINT;
+	const bool bHasValidInput = InputTexture != nullptr || InputUintBuffer != nullptr;
+	const bool bUintBuffer    = InputUintBuffer != nullptr;
+	const bool bUintTexture   = !bUintBuffer && InputTexture && InputTexture->Desc.Format == PF_R32_UINT;
 	const bool bWaveOps       = GRHISupportsWaveOperations&& GRHIMaximumWaveSize >= 64 && HairSupportsWaveOps(View.GetShaderPlatform()) != ERHIFeatureSupport::Unsupported;
 
 	FHairStrandsTiles Out;
@@ -206,23 +215,25 @@ static FHairStrandsTiles AddHairStrandsGenerateTilesPass_Internal(
 	AddClearUAVPass(GraphBuilder, TileCountUAV, 0u);
 
 	FHairStrandsTileGenerationPassCS::FPermutationDomain PermutationVector;
-	PermutationVector.Set<FHairStrandsTileGenerationPassCS::FInputType>(bUintTexture ? 1u : 0u);
+	PermutationVector.Set<FHairStrandsTileGenerationPassCS::FInputType>(bUintBuffer ? 2u : (bUintTexture ? 1u : 0u));
 	PermutationVector.Set<FHairStrandsTileGenerationPassCS::FWaveOps>(bWaveOps);
 
 	TShaderMapRef<FHairStrandsTileGenerationPassCS> ComputeShader(View.ShaderMap, PermutationVector);
 	FHairStrandsTileGenerationPassCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FHairStrandsTileGenerationPassCS::FParameters>();
 	PassParameters->ViewUniformBuffer		= View.ViewUniformBuffer;
 	PassParameters->BufferResolution		= View.ViewRect.Size();
+	PassParameters->InputBufferResolution	= FUintVector2(uint32(InputResolution.X), uint32(InputResolution.Y));
 	PassParameters->bForceOutputAllTiles	= bHasValidInput ? 0 : 1;
 	PassParameters->TransmittanceThreshold	= 1.f - GetHairStrandsFullCoverageThreshold();	
 	PassParameters->IntCoverageThreshold 	= GetHairStrandsIntCoverageThreshold();
 	PassParameters->InputFloatTexture		= GSystemTextures.GetBlackDummy(GraphBuilder);
 	PassParameters->InputUintTexture		= GSystemTextures.GetZeroUIntDummy(GraphBuilder);
+	PassParameters->InputUintBuffer			= GraphBuilder.CreateSRV(bUintBuffer ? InputUintBuffer : GSystemTextures.GetDefaultStructuredBuffer(GraphBuilder, sizeof(uint32), 0u));
 	if (bHasValidInput && bUintTexture)
 	{
 		PassParameters->InputUintTexture	= InputTexture;
 	}
-	else if (bHasValidInput && !bUintTexture)
+	else if (bHasValidInput && !bUintTexture && !bUintBuffer)
 	{
 		PassParameters->InputFloatTexture	= InputTexture;
 	}
@@ -257,6 +268,11 @@ static FHairStrandsTiles AddHairStrandsGenerateTilesPass_Internal(
 FHairStrandsTiles AddHairStrandsGenerateTilesPass(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FRDGTextureRef& InputTexture)
 {
 	return AddHairStrandsGenerateTilesPass_Internal(GraphBuilder, View, InputTexture->Desc.Extent, InputTexture);
+}
+
+FHairStrandsTiles AddHairStrandsGenerateTilesPass(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FIntPoint& Resolution, FRDGBufferRef InputUintBuffer)
+{
+	return AddHairStrandsGenerateTilesPass_Internal(GraphBuilder, View, Resolution, nullptr, InputUintBuffer);
 }
 
 FHairStrandsTiles AddHairStrandsGenerateTilesPass(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FIntPoint& Resolution)

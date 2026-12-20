@@ -59,6 +59,14 @@ struct FOITData
 
 	FRDGTextureRef SampleDataTexture = nullptr;
 	FRDGTextureRef SampleCountTexture = nullptr;
+
+	// WebGPU 32-bit buffer-atomic Per-Pixel Linked List (PPLL)
+	bool bUseBufferPPLL = false;
+	FIntPoint BufferExtent = FIntPoint::ZeroValue;
+	uint32 MaxNodes = 0;
+	FRDGBufferRef HeadPointerBuffer = nullptr;
+	FRDGBufferRef NodeCounterBuffer = nullptr;
+	FRDGBufferRef NodeBuffer = nullptr;
 };
 
 // Order Independent Translucency scene data

@@ -18,6 +18,7 @@
 #include "ShaderPrintParameters.h"
 #include "ShaderPrint.h"
 #include "ScreenPass.h"
+#include "PixelShaderUtils.h"
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Variables: sorted triangles
@@ -109,11 +110,23 @@ static TAutoConsoleVariable<float> CVarOIT_SortedPixels_TransmittanceThreshold(
 	TEXT("Remove translucent rendering surfaces when the accumulated thransmittance is below this threshold"),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarOIT_PPLL_MaxAvgSamples(
+	TEXT("r.OIT.PPLL.MaxAvgSamples"),
+	4,
+	TEXT("Average number of OIT Per-Pixel Linked List (PPLL) nodes allocated per pixel on WebGPU."),
+	ECVF_RenderThreadSafe);
+
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+
+static bool IsOITUsingBufferPPLL(EShaderPlatform InShaderPlatform)
+{
+	return IsWebGPUShaderPlatform(InShaderPlatform);
+}
 
 static bool IsOITSortedPixelsSupported(EShaderPlatform InShaderPlatform)
 {
-	return FDataDrivenShaderPlatformInfo::GetSupportsROV(InShaderPlatform) && FDataDrivenShaderPlatformInfo::GetSupportsOIT(InShaderPlatform);
+	return FDataDrivenShaderPlatformInfo::GetSupportsOIT(InShaderPlatform)
+		&& (FDataDrivenShaderPlatformInfo::GetSupportsROV(InShaderPlatform) || IsOITUsingBufferPPLL(InShaderPlatform));
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -126,6 +139,8 @@ class FOITPixelDebugCS : public FGlobalShader
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(FIntPoint, CursorCoord)
 		SHADER_PARAMETER(FIntPoint, Resolution)
+		SHADER_PARAMETER(FIntPoint, OITBufferExtent)
+		SHADER_PARAMETER(uint32, OITMaxNodes)
 		SHADER_PARAMETER(uint32, MaxSideSampleCount)
 		SHADER_PARAMETER(uint32, MaxSampleCount)
 		SHADER_PARAMETER(uint32, Method)
@@ -133,6 +148,9 @@ class FOITPixelDebugCS : public FGlobalShader
 		SHADER_PARAMETER(uint32, SupportedPass)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2DArray<uint>, SampleDataTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, SampleCountTexture)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, OITHeadPointer)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, OITNodeCounter)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, OITNodeBuffer)
 		SHADER_PARAMETER_STRUCT_INCLUDE(ShaderPrint::FShaderParameters, ShaderPrintUniformBuffer)
 		END_SHADER_PARAMETER_STRUCT()
 public:
@@ -151,9 +169,10 @@ static void AddOITPixelDebugPass(
 	const FViewInfo& View,
 	FOITData& OITData)
 {
-	if (!OITData.SampleDataTexture ||
-		!OITData.SampleCountTexture || 
-		!ShaderPrint::IsSupported(View.GetShaderPlatform()))
+	const bool bValidResources = OITData.bUseBufferPPLL
+		? (OITData.HeadPointerBuffer != nullptr && OITData.NodeCounterBuffer != nullptr && OITData.NodeBuffer != nullptr && HasBeenProduced(OITData.NodeBuffer))
+		: (OITData.SampleDataTexture != nullptr && OITData.SampleCountTexture != nullptr);
+	if (!bValidResources || !ShaderPrint::IsSupported(View.GetShaderPlatform()))
 		return;
 
 	// Force ShaderPrint on.
@@ -174,11 +193,19 @@ static void AddOITPixelDebugPass(
 			(CursorInViewport.X * View.ViewRect.Width()) / UnscaledSize.X,
 			(CursorInViewport.Y * View.ViewRect.Height()) / UnscaledSize.Y)
 		: FIntPoint(-1, -1);
+	Parameters->OITBufferExtent = OITData.BufferExtent;
+	Parameters->OITMaxNodes = OITData.MaxNodes;
 	Parameters->MaxSampleCount = OITData.MaxSamplePerPixel;
 	Parameters->Method = OITData.Method;
 	Parameters->MaxSideSampleCount = OITData.MaxSideSamplePerPixel;
 	Parameters->SampleDataTexture  = OITData.SampleDataTexture;
 	Parameters->SampleCountTexture = OITData.SampleCountTexture;
+	if (OITData.bUseBufferPPLL)
+	{
+		Parameters->OITHeadPointer = GraphBuilder.CreateSRV(OITData.HeadPointerBuffer);
+		Parameters->OITNodeCounter = GraphBuilder.CreateSRV(OITData.NodeCounterBuffer);
+		Parameters->OITNodeBuffer  = GraphBuilder.CreateSRV(OITData.NodeBuffer);
+	}
 	ShaderPrint::SetParameters(GraphBuilder, View.ShaderPrintData, Parameters->ShaderPrintUniformBuffer);
 
 	FOITPixelDebugCS::FPermutationDomain PermutationVector;
@@ -193,7 +220,7 @@ static void AddOITPixelDebugPass(
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-// Combine OIT samples
+// Combine OIT samples (ROV Compute path)
 class FOITPixelCombineCS : public FGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FOITPixelCombineCS);
@@ -216,7 +243,11 @@ class FOITPixelCombineCS : public FGlobalShader
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, ViewUniformBuffer)
 	END_SHADER_PARAMETER_STRUCT()
 public:
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsOITSortedPixelsSupported(Parameters.Platform); }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return FDataDrivenShaderPlatformInfo::GetSupportsOIT(Parameters.Platform)
+			&& FDataDrivenShaderPlatformInfo::GetSupportsROV(Parameters.Platform);
+	}
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -226,6 +257,41 @@ public:
 };
 
 IMPLEMENT_GLOBAL_SHADER(FOITPixelCombineCS, "/Engine/Private/OITCombine.usf", "MainCS", SF_Compute);
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Combine OIT samples (WebGPU buffer-atomic PPLL Fullscreen Pixel Shader with Dual-Source Blending)
+class FOITPixelCombinePS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FOITPixelCombinePS);
+	SHADER_USE_PARAMETER_STRUCT(FOITPixelCombinePS, FGlobalShader);
+
+	class FModulate : SHADER_PERMUTATION_BOOL("PERMUTATION_MODULATE");
+	using FPermutationDomain = TShaderPermutationDomain<FModulate>;
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntPoint, Resolution)
+		SHADER_PARAMETER(FIntPoint, OITBufferExtent)
+		SHADER_PARAMETER(uint32, OITMaxNodes)
+		SHADER_PARAMETER(uint32, MaxSampleCount)
+		SHADER_PARAMETER(uint32, PassType)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, OITHeadPointer)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, OITNodeBuffer)
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+public:
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return FDataDrivenShaderPlatformInfo::GetSupportsOIT(Parameters.Platform)
+			&& IsOITUsingBufferPPLL(Parameters.Platform);
+	}
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("SHADER_OIT_COMBINE_PPLL"), 1);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FOITPixelCombinePS, "/Engine/Private/OITCombine.usf", "MainPS", SF_Pixel);
 
 static void AddInternalOITComposePass(
 	FRDGBuilder& GraphBuilder,
@@ -240,9 +306,91 @@ static void AddInternalOITComposePass(
 	const bool bValidSceneColor = OutColorTexture && OutColorTexture->Desc.NumSamples == 1;
 	const bool bModulate = OutLightingTexture && OutLightingTexture->Desc.NumSamples == 1 && OutTransmittanceTexture && OutTransmittanceTexture->Desc.NumSamples == 1;
 
-	if (!(bValidSceneColor || bModulate) ||
-		!OITData.SampleDataTexture ||
-		!OITData.SampleCountTexture)
+	if (!(bValidSceneColor || bModulate))
+	{
+		return;
+	}
+
+	if (OITData.bUseBufferPPLL)
+	{
+		if (!OITData.HeadPointerBuffer || !OITData.NodeBuffer || OITData.BufferExtent.X <= 0 || OITData.BufferExtent.Y <= 0)
+		{
+			return;
+		}
+
+		// If nothing rendered into the translucent pass (NodeBuffer was never produced), skip the resolve pass cleanly
+		// while ensuring ModulateTexture is still cleared to identity transmittance (White).
+		if (!HasBeenProduced(OITData.NodeBuffer))
+		{
+			if (bModulate)
+			{
+				AddClearRenderTargetPass(GraphBuilder, OutTransmittanceTexture, FLinearColor::White);
+			}
+			return;
+		}
+
+		const FIntPoint InResolution = OITData.BufferExtent;
+		const FIntPoint OutResolution = bModulate ? OutLightingTexture->Desc.Extent : OutColorTexture->Desc.Extent; //-V522
+		const FIntPoint Resolution = FIntPoint(FMath::Min(InResolution.X, OutResolution.X), FMath::Min(InResolution.Y, OutResolution.Y));
+
+		FOITPixelCombinePS::FParameters* Parameters = GraphBuilder.AllocParameters<FOITPixelCombinePS::FParameters>();
+		Parameters->Resolution = Resolution;
+		Parameters->OITBufferExtent = OITData.BufferExtent;
+		Parameters->OITMaxNodes = OITData.MaxNodes;
+		Parameters->MaxSampleCount = OITData.MaxSamplePerPixel;
+		Parameters->PassType = OITData.PassType;
+		Parameters->OITHeadPointer = GraphBuilder.CreateSRV(OITData.HeadPointerBuffer);
+		Parameters->OITNodeBuffer = GraphBuilder.CreateSRV(OITData.NodeBuffer);
+
+		FRHIBlendState* BlendState = nullptr;
+		if (bModulate)
+		{
+			Parameters->RenderTargets[0] = FRenderTargetBinding(OutLightingTexture, ERenderTargetLoadAction::ELoad);
+			ERenderTargetLoadAction TransmittanceLoadAction = ERenderTargetLoadAction::EClear;
+			if (!(OutTransmittanceTexture->Desc.ClearValue == FClearValueBinding::White))
+			{
+				AddClearRenderTargetPass(GraphBuilder, OutTransmittanceTexture, FLinearColor::White);
+				TransmittanceLoadAction = ERenderTargetLoadAction::ELoad;
+			}
+			Parameters->RenderTargets[1] = FRenderTargetBinding(OutTransmittanceTexture, TransmittanceLoadAction);
+			BlendState = TStaticBlendState<>::GetRHI();
+		}
+		else
+		{
+			Parameters->RenderTargets[0] = FRenderTargetBinding(OutColorTexture, ERenderTargetLoadAction::ELoad);
+			// Hardware Dual-Source Blending:
+			//   Dst.rgb = Src0.rgb * 1 + Dst.rgb * Src1.rgb (FinalColor + Dst.rgb * Transmittance)
+			//   Dst.a   = Src0.a   * 1 + Dst.a   * Src1.a   (Separate ? AdjustedAlpha : Dst.a)
+			BlendState = TStaticBlendState<
+				CW_RGBA,
+				BO_Add, BF_One, BF_Source1Color,
+				BO_Add, BF_One, BF_Source1Alpha>::GetRHI();
+		}
+
+		FOITPixelCombinePS::FPermutationDomain PermutationVector;
+		PermutationVector.Set<FOITPixelCombinePS::FModulate>(bModulate);
+		TShaderMapRef<FOITPixelCombinePS> PixelShader(View.ShaderMap, PermutationVector);
+
+		FPixelShaderUtils::AddFullscreenPass<FOITPixelCombinePS>(
+			GraphBuilder,
+			View.ShaderMap,
+			RDG_EVENT_NAME("Translucency::OITCombinePPLL(%s)", !!(OITData.PassType & OITPass_SeparateTranslucency) ? TEXT("SeparateTranslucency") : TEXT("Regular")),
+			PixelShader,
+			Parameters,
+			FIntRect(0, 0, Resolution.X, Resolution.Y),
+			BlendState,
+			TStaticRasterizerState<FM_Solid, CM_None>::GetRHI(),
+			TStaticDepthStencilState<false, CF_Always>::GetRHI());
+
+		const uint32 ActiveDebugPass = CVarOIT_SortedPixels_Debug.GetValueOnRenderThread();
+		if (ActiveDebugPass == OITData.PassType)
+		{
+			AddOITPixelDebugPass(GraphBuilder, View, OITData);
+		}
+		return;
+	}
+
+	if (!OITData.SampleDataTexture || !OITData.SampleCountTexture)
 		return;
 
 	FIntPoint InResolution = OITData.SampleDataTexture->Desc.Extent;
@@ -306,7 +454,17 @@ public:
 
 	bool CanBeInitialized() const
 	{
-		return SourceIndexBuffer && SourceIndexBuffer->IndexBufferRHI && SourceIndexBuffer->IndexBufferRHI->GetStride() > 0;
+		if (!SourceIndexBuffer || !SourceIndexBuffer->IndexBufferRHI || SourceIndexBuffer->IndexBufferRHI->GetStride() == 0)
+		{
+			return false;
+		}
+		if (IsWebGPUShaderPlatform(GMaxRHIShaderPlatform))
+		{
+			// WebGPU requires storage usage to bind the source index buffer as a ByteAddressBuffer SRV.
+			const EBufferUsageFlags Usage = SourceIndexBuffer->IndexBufferRHI->GetUsage();
+			return EnumHasAnyFlags(Usage, EBufferUsageFlags::ShaderResource | EBufferUsageFlags::UnorderedAccess | EBufferUsageFlags::StructuredBuffer | EBufferUsageFlags::ByteAddressBuffer);
+		}
+		return true;
 	}
 
 	virtual void InitRHI(FRHICommandListBase& RHICmdList) override
@@ -314,24 +472,51 @@ public:
 		check(SourceIndexBuffer && SourceIndexBuffer->IndexBufferRHI);
 		const uint32 BytesPerElement = SourceIndexBuffer->IndexBufferRHI->GetStride();
 		check(BytesPerElement == 2 || BytesPerElement == 4);
-		const EPixelFormat Format = BytesPerElement == 2 ? PF_R16_UINT : PF_R32_UINT;
+		SourceIndexStrideBytes = BytesPerElement;
 
-		const FRHIBufferCreateDesc CreateDesc =
-			FRHIBufferCreateDesc::CreateIndex(DebugName, NumIndices * BytesPerElement, BytesPerElement)
-			.AddUsage(EBufferUsageFlags::UnorderedAccess | EBufferUsageFlags::ShaderResource)
-			.SetInitialState(ERHIAccess::VertexOrIndexBuffer);
+		const bool bWebGPU = IsWebGPUShaderPlatform(GMaxRHIShaderPlatform);
+		if (bWebGPU)
+		{
+			// WebGPU lacks 16-bit typed storage buffers (PF_R16_UINT). Always allocate the sorted index buffer
+			// with 4-byte PF_R32_UINT stride and read 16-bit/32-bit source indices through a raw ByteAddressBuffer SRV.
+			const uint32 SortedBytesPerElement = 4u;
+			const FRHIBufferCreateDesc CreateDesc =
+				FRHIBufferCreateDesc::CreateIndex(DebugName, NumIndices * SortedBytesPerElement, SortedBytesPerElement)
+				.AddUsage(EBufferUsageFlags::UnorderedAccess | EBufferUsageFlags::ShaderResource)
+				.SetInitialState(ERHIAccess::VertexOrIndexBuffer);
 
-		IndexBufferRHI = RHICmdList.CreateBuffer(CreateDesc);
-		SortedIndexUAV = RHICmdList.CreateUnorderedAccessView(
-			IndexBufferRHI,
-			FRHIViewDesc::CreateBufferUAV()
-				.SetType(FRHIViewDesc::EBufferType::Typed)
-				.SetFormat(Format));
-		SourceIndexSRV = RHICmdList.CreateShaderResourceView(
-			SourceIndexBuffer->IndexBufferRHI, 
-			FRHIViewDesc::CreateBufferSRV()
-				.SetType(FRHIViewDesc::EBufferType::Typed)
-				.SetFormat(Format));
+			IndexBufferRHI = RHICmdList.CreateBuffer(CreateDesc);
+			SortedIndexUAV = RHICmdList.CreateUnorderedAccessView(
+				IndexBufferRHI,
+				FRHIViewDesc::CreateBufferUAV()
+					.SetType(FRHIViewDesc::EBufferType::Typed)
+					.SetFormat(PF_R32_UINT));
+			SourceIndexSRV = RHICmdList.CreateShaderResourceView(
+				SourceIndexBuffer->IndexBufferRHI,
+				FRHIViewDesc::CreateBufferSRV()
+					.SetType(FRHIViewDesc::EBufferType::Raw));
+		}
+		else
+		{
+			const EPixelFormat Format = BytesPerElement == 2 ? PF_R16_UINT : PF_R32_UINT;
+
+			const FRHIBufferCreateDesc CreateDesc =
+				FRHIBufferCreateDesc::CreateIndex(DebugName, NumIndices * BytesPerElement, BytesPerElement)
+				.AddUsage(EBufferUsageFlags::UnorderedAccess | EBufferUsageFlags::ShaderResource)
+				.SetInitialState(ERHIAccess::VertexOrIndexBuffer);
+
+			IndexBufferRHI = RHICmdList.CreateBuffer(CreateDesc);
+			SortedIndexUAV = RHICmdList.CreateUnorderedAccessView(
+				IndexBufferRHI,
+				FRHIViewDesc::CreateBufferUAV()
+					.SetType(FRHIViewDesc::EBufferType::Typed)
+					.SetFormat(Format));
+			SourceIndexSRV = RHICmdList.CreateShaderResourceView(
+				SourceIndexBuffer->IndexBufferRHI, 
+				FRHIViewDesc::CreateBufferSRV()
+					.SetType(FRHIViewDesc::EBufferType::Typed)
+					.SetFormat(Format));
+		}
 	}
 
 	virtual void ReleaseRHI() override
@@ -345,6 +530,7 @@ public:
 
 	const FIndexBuffer* SourceIndexBuffer = nullptr;
 	uint32 NumIndices = 0;
+	uint32 SourceIndexStrideBytes = 4;
 	uint32 Id = FSortedIndexBuffer::InvalidId;
 	uint32 LastUsedFrameId = 0;
 	const TCHAR* DebugName = nullptr;
@@ -497,6 +683,7 @@ class FOITSortTriangleIndex_ScanCS : public FGlobalShader
 	SHADER_PARAMETER(FMatrix44f, LocalToView)
 
 	SHADER_PARAMETER(uint32, SourcePrimitiveType)
+	SHADER_PARAMETER(uint32, SourceIndexStrideBytes)
 	SHADER_PARAMETER(uint32, SourceFirstIndex)
 	SHADER_PARAMETER(uint32, SourceBaseVertexIndex)
 	SHADER_PARAMETER(uint32, SourceMinVertexIndex)
@@ -591,6 +778,7 @@ class FOITSortTriangleIndex_WriteOutCS : public FGlobalShader
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER(uint32, SourcePrimitiveType)
+		SHADER_PARAMETER(uint32, SourceIndexStrideBytes)
 		SHADER_PARAMETER(uint32, NumPrimitives)
 		SHADER_PARAMETER(uint32, NumIndices)
 		SHADER_PARAMETER(uint32, SrcFirstIndex)
@@ -749,6 +937,7 @@ static void AddOITSortTriangleIndexPass(
 		Parameters->LocalToView				= FMatrix44f(MeshBatch.Proxy->GetLocalToWorld() * View.ViewMatrices.GetWorldToView());
 		Parameters->LocalToWorld 			= FMatrix44f(MeshBatch.Proxy->GetLocalToWorld());
 		Parameters->SourcePrimitiveType		= Allocation.SourcePrimitiveType == PT_TriangleStrip ? 1u : 0u;
+		Parameters->SourceIndexStrideBytes	= Allocation.SortedIndexBuffer->SourceIndexStrideBytes;
 		Parameters->NumPrimitives			= Allocation.NumPrimitives;
 		Parameters->NumIndices				= Allocation.NumIndices;
 		Parameters->ViewBoundMinZ			= ViewBoundMinZ;
@@ -820,6 +1009,7 @@ static void AddOITSortTriangleIndexPass(
 	{
 		FOITSortTriangleIndex_WriteOutCS::FParameters* Parameters = GraphBuilder.AllocParameters<FOITSortTriangleIndex_WriteOutCS::FParameters>();
 		Parameters->SourcePrimitiveType		= Allocation.SourcePrimitiveType == PT_TriangleStrip ? 1u : 0u;
+		Parameters->SourceIndexStrideBytes	= Allocation.SortedIndexBuffer->SourceIndexStrideBytes;
 		Parameters->NumPrimitives			= Allocation.NumPrimitives;
 		Parameters->NumIndices				= Allocation.NumIndices;
 		Parameters->SrcFirstIndex			= Allocation.SourceFirstIndex;
@@ -896,7 +1086,10 @@ namespace OIT
 {
 	bool IsSortedTrianglesEnabled(EShaderPlatform InPlatform)
 	{
-		return CVarOIT_SortedTriangles_Enable_Project.GetValueOnAnyThread() > 0 && !IsOpenGLPlatform(InPlatform);
+		return CVarOIT_SortedTriangles_Enable_Project.GetValueOnAnyThread() > 0
+			&& !IsOpenGLPlatform(InPlatform)
+			&& (!IsWebGPUShaderPlatform(InPlatform)
+				|| (!IsMobilePlatform(InPlatform) && FDataDrivenShaderPlatformInfo::GetSupportsIndexBufferUAVs(InPlatform)));
 	}
 
 	EOITMethod GetMethod()
@@ -908,13 +1101,14 @@ namespace OIT
 	bool IsSortedPixelsEnabledForProject(EShaderPlatform InPlatform)
 	{
 		//const bool bMSAAEnabled = GetDefaultAntiAliasingMethod(GetMaxSupportedFeatureLevel(InPlatform)) != EAntiAliasingMethod::AAM_MSAA;
-		const bool bPixelOIT = CVarOIT_SortedPixels_Enable_Project.GetValueOnAnyThread() > 0 && FDataDrivenShaderPlatformInfo::GetSupportsOIT(EShaderPlatform(InPlatform));
+		const bool bPixelOIT = CVarOIT_SortedPixels_Enable_Project.GetValueOnAnyThread() > 0 && IsOITSortedPixelsSupported(InPlatform);
 		return bPixelOIT;
 	}
 
 	bool InternalIsSortedPixelsEnabled(EShaderPlatform InPlatform, bool bMSAA)
 	{
-		return IsSortedPixelsEnabledForProject(InPlatform) && GRHISupportsRasterOrderViews && GetMethod() == EOITMethod::SortedPixels && !bMSAA;
+		const bool bHardwareSupported = IsOITUsingBufferPPLL(InPlatform) ? GSupportsDualSrcBlending : GRHISupportsRasterOrderViews;
+		return IsSortedPixelsEnabledForProject(InPlatform) && bHardwareSupported && GetMethod() == EOITMethod::SortedPixels && !bMSAA;
 	}
 	bool IsSortedPixelsEnabled(const FViewInfo& InView) 	{ return InternalIsSortedPixelsEnabled(InView.GetShaderPlatform(), InView.AntiAliasingMethod == EAntiAliasingMethod::AAM_MSAA); }
 	bool IsSortedPixelsEnabled(EShaderPlatform InPlatform)	{ return InternalIsSortedPixelsEnabled(InPlatform, false /*bMSAA*/); }
@@ -993,21 +1187,38 @@ namespace OIT
 
 	FOITData CreateOITData(FRDGBuilder& GraphBuilder, const FViewInfo& View, EOITPassType PassType)
 	{
+		const EShaderPlatform ShaderPlatform = View.GetShaderPlatform();
+		const bool bUseBufferPPLL = IsOITUsingBufferPPLL(ShaderPlatform);
 		const bool bOIT = IsSortedPixelsEnabled(View);
 		const uint32 PassTypeBits = FMath::Clamp(CVarOIT_SortedPixels_PassType.GetValueOnRenderThread(), 0, 3);
 		const bool bPassValid = !!(PassTypeBits & PassType);
 		const uint32 LayerCount = 3u; /*Depth/Color/Trans*/
 
+		auto CreateDummyROVTextures = [&](FOITData& Target)
+		{
+			Target.SampleDataTexture  = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2DArray(FIntPoint(1, 1), PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV, LayerCount), TEXT("OIT.SampleData"));
+			Target.SampleCountTexture = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(FIntPoint(1, 1), PF_R32_UINT, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV), TEXT("OIT.SampleCount"));
+		};
+		auto CreateDummyPPLLBuffers = [&](FOITData& Target)
+		{
+			Target.HeadPointerBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1u), TEXT("OIT.PPLL.DummyHeadPointer"));
+			Target.NodeCounterBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1u), TEXT("OIT.PPLL.DummyNodeCounter"));
+			Target.NodeBuffer        = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), 1u), TEXT("OIT.PPLL.DummyNodeBuffer"));
+		};
+
 		FOITData Out;
+		Out.bUseBufferPPLL = bUseBufferPPLL;
 		if (!bOIT || !bPassValid)
 		{
 			Out.MaxSideSamplePerPixel = 0;
 			Out.MaxSamplePerPixel = 0;
 			Out.Method = 0;
 			Out.TransmittanceThreshold = 0;
+			Out.BufferExtent = FIntPoint(1, 1);
+			Out.MaxNodes = 0;
 
-			Out.SampleDataTexture  = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2DArray(FIntPoint(1, 1), PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV, LayerCount), TEXT("OIT.SampleData"));
-			Out.SampleCountTexture = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(FIntPoint(1, 1), PF_R32_UINT, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV), TEXT("OIT.SampleCount"));
+			CreateDummyROVTextures(Out);
+			CreateDummyPPLLBuffers(Out);
 			return Out;
 		}
 
@@ -1023,23 +1234,62 @@ namespace OIT
 
 		if (Out.PassType != OITPass_None)
 		{
-			// Round sample to be square to store them into square tile
-			uint32 MaxSamplePerPixel = FMath::Clamp(CVarOIT_SortedPixels_SampleCount.GetValueOnRenderThread(), 1, 16);
-			uint32 MaxSideSamplePerPixel = FMath::FloorToInt(FMath::Sqrt(float(MaxSamplePerPixel)));
-			MaxSamplePerPixel = MaxSideSamplePerPixel * MaxSideSamplePerPixel;
+			if (bUseBufferPPLL)
+			{
+				const uint32 MaxSamplePerPixel = FMath::Clamp(CVarOIT_SortedPixels_SampleCount.GetValueOnRenderThread(), 1, 8);
+				const uint32 MaxAvgSamples = FMath::Clamp(CVarOIT_PPLL_MaxAvgSamples.GetValueOnRenderThread(), 1, 16);
+				const uint64 PixelCount = uint64(EffectiveBufferSize.X) * uint64(EffectiveBufferSize.Y);
+				// Cap node buffer at 16M nodes (256 MB) so high resolutions stay within browser VRAM budgets.
+				const uint32 MaxNodes = uint32(FMath::Clamp<uint64>(PixelCount * uint64(MaxAvgSamples), 1ull, 16ull * 1024ull * 1024ull));
 
-			Out.MaxSideSamplePerPixel = MaxSideSamplePerPixel;
-			Out.MaxSamplePerPixel = MaxSamplePerPixel;
-			Out.Method = FMath::Clamp(CVarOIT_SortedPixels_Method.GetValueOnRenderThread(), 0, 1);
-			Out.TransmittanceThreshold = FMath::Clamp(CVarOIT_SortedPixels_TransmittanceThreshold.GetValueOnRenderThread(), 0.f, 1.f);
+				Out.MaxSideSamplePerPixel = 1;
+				Out.MaxSamplePerPixel = MaxSamplePerPixel;
+				Out.Method = 2; // Buffer-atomic PPLL
+				Out.TransmittanceThreshold = FMath::Clamp(CVarOIT_SortedPixels_TransmittanceThreshold.GetValueOnRenderThread(), 0.f, 1.f);
+				Out.BufferExtent = EffectiveBufferSize;
+				Out.MaxNodes = MaxNodes;
 
-			Out.SampleDataTexture = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2DArray(EffectiveBufferSize * MaxSideSamplePerPixel, PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV, LayerCount), TEXT("OIT.SampleData"));
-			Out.SampleCountTexture = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(EffectiveBufferSize, PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV), TEXT("OIT.SampleCount"));
+				Out.HeadPointerBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(PixelCount)), TEXT("OIT.PPLL.HeadPointer"));
+				Out.NodeCounterBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1u), TEXT("OIT.PPLL.NodeCounter"));
+				Out.NodeBuffer        = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), MaxNodes), TEXT("OIT.PPLL.Nodes"));
+
+				// HeadPointer uses 1-based node pointers (0u == OIT_PPLL_NULL) so both buffers clear via native zero-clear.
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.HeadPointerBuffer), 0u);
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.NodeCounterBuffer), 0u);
+
+				CreateDummyROVTextures(Out);
+			}
+			else
+			{
+				// Round sample to be square to store them into square tile
+				uint32 MaxSamplePerPixel = FMath::Clamp(CVarOIT_SortedPixels_SampleCount.GetValueOnRenderThread(), 1, 16);
+				uint32 MaxSideSamplePerPixel = FMath::FloorToInt(FMath::Sqrt(float(MaxSamplePerPixel)));
+				MaxSamplePerPixel = MaxSideSamplePerPixel * MaxSideSamplePerPixel;
+
+				Out.MaxSideSamplePerPixel = MaxSideSamplePerPixel;
+				Out.MaxSamplePerPixel = MaxSamplePerPixel;
+				Out.Method = FMath::Clamp(CVarOIT_SortedPixels_Method.GetValueOnRenderThread(), 0, 1);
+				Out.TransmittanceThreshold = FMath::Clamp(CVarOIT_SortedPixels_TransmittanceThreshold.GetValueOnRenderThread(), 0.f, 1.f);
+				Out.BufferExtent = EffectiveBufferSize;
+				Out.MaxNodes = 0;
+
+				Out.SampleDataTexture = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2DArray(EffectiveBufferSize * MaxSideSamplePerPixel, PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV, LayerCount), TEXT("OIT.SampleData"));
+				Out.SampleCountTexture = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(EffectiveBufferSize, PF_R32_UINT, FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV), TEXT("OIT.SampleCount"));
+
+				// TODO: Add tile clear based on the coarse translucent raster AABB buffer
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.SampleDataTexture), 0u);
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.SampleCountTexture), 0u);
+
+				CreateDummyPPLLBuffers(Out);
+			}
 		}
-
-		// TODO: Add tile clear based on the coarse translucent raster AABB buffer
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.SampleDataTexture), 0u);
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.SampleCountTexture), 0u);
+		else
+		{
+			Out.BufferExtent = FIntPoint(1, 1);
+			Out.MaxNodes = 0;
+			CreateDummyROVTextures(Out);
+			CreateDummyPPLLBuffers(Out);
+		}
 
 		return Out;
 	}
@@ -1052,8 +1302,13 @@ namespace OIT
 		OutOIT.MaxSideSamplePerPixel = InOITData.MaxSideSamplePerPixel;
 		OutOIT.MaxSamplePerPixel = InOITData.MaxSamplePerPixel;
 		OutOIT.TransmittanceThreshold = InOITData.TransmittanceThreshold;
+		OutOIT.OITBufferExtent = InOITData.BufferExtent;
+		OutOIT.OITMaxNodes = InOITData.MaxNodes;
 		OutOIT.OutOITSampleData  = GraphBuilder.CreateUAV(InOITData.SampleDataTexture);
 		OutOIT.OutOITSampleCount = GraphBuilder.CreateUAV(InOITData.SampleCountTexture);
+		OutOIT.OutOITHeadPointer = GraphBuilder.CreateUAV(InOITData.HeadPointerBuffer);
+		OutOIT.OutOITNodeCounter = GraphBuilder.CreateUAV(InOITData.NodeCounterBuffer);
+		OutOIT.OutOITNodeBuffer  = GraphBuilder.CreateUAV(InOITData.NodeBuffer);
 	}
 
 	void AddOITComposePass(FRDGBuilder& GraphBuilder, const FViewInfo& View, FOITData& OITData, FRDGTextureRef SceneColorTexture)

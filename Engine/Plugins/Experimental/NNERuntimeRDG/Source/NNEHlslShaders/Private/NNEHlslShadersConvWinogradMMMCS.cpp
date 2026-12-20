@@ -4,6 +4,7 @@
 #include "NNEHlslShadersConvWinogradMMMCS.h"
 
 #include <limits>
+#include "DataDrivenShaderPlatformInfo.h"
 #include "NNEHlslShadersTypeHelper.h"
 #include "NNE.h"
 #include "ShaderCompilerCore.h"
@@ -21,7 +22,12 @@ namespace UE::NNEHlslShaders::Internal
 		}
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 		ENNEShaderDataType DataType = PermutationVector.Get<FConvWinogradMMMCS::FDataType>();
-		return DataType == ENNEShaderDataType::FLOAT16 || DataType == ENNEShaderDataType::FLOAT32;
+		if (DataType == ENNEShaderDataType::FLOAT16)
+		{
+			return FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) != ERHIFeatureSupport::Unsupported
+				&& !IsWebGPUShaderPlatform(Parameters.Platform);
+		}
+		return DataType == ENNEShaderDataType::FLOAT32;
 #endif // PLATFORM_MAC
 	}
 
@@ -47,7 +53,10 @@ namespace UE::NNEHlslShaders::Internal
 		}
 
 		FGlobalShader::ModifyCompilationEnvironment(InParameters, OutEnvironment);
-		OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		if (DataType == ENNEShaderDataType::FLOAT16)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		}
 	}
 
 	// Simple Heuristic that tries to find the optimal block size

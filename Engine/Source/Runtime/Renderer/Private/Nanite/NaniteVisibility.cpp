@@ -7,7 +7,7 @@
 #include "ScenePrivate.h"
 #include "InstanceDataSceneProxy.h"
 
-static int32 GNaniteMaterialVisibility = 0;
+static int32 GNaniteMaterialVisibility = PLATFORM_WASM ? 1 : 0;
 static FAutoConsoleVariableRef CVarNaniteMaterialVisibility(
 	TEXT("r.Nanite.MaterialVisibility"),
 	GNaniteMaterialVisibility,
@@ -49,6 +49,14 @@ static FAutoConsoleVariableRef CVarNaniteMaterialVisibilityShadingBins(
 	TEXT("r.Nanite.MaterialVisibility.ShadingBins"),
 	GNaniteMaterialVisibilityShadingBins,
 	TEXT("")
+);
+
+static int32 GNaniteMaterialVisibilityDistanceCulling = 1;
+static FAutoConsoleVariableRef CVarNaniteMaterialVisibilityDistanceCulling(
+	TEXT("r.Nanite.MaterialVisibility.DistanceCulling"),
+	GNaniteMaterialVisibilityDistanceCulling,
+	TEXT("When non-zero, Nanite material visibility also applies primitive MaxDrawDistance/MinDrawDistance, instance draw distance, foliage.CullAll, and screen-size culling so distance-culled Nanite bins are skipped."),
+	ECVF_RenderThreadSafe
 );
 
 struct FNaniteVisibilityQuery
@@ -117,6 +125,7 @@ struct FNaniteVisibilityQuery
 
 		// The query is complete; release working memory.
 		Views.Empty();
+		ViewDistanceInfos.Empty();
 		RasterBinVisibility.Empty();
 		ShadingBinVisibility.Empty();
 		VisibleCustomDepthPrimitives.Empty();
@@ -124,6 +133,7 @@ struct FNaniteVisibilityQuery
 
 	UE::Tasks::FTask		CompletedEvent;
 	TArray<FConvexVolume, SceneRenderingAllocator> Views;
+	TArray<FNaniteVisibilityViewDistanceInfo, SceneRenderingAllocator> ViewDistanceInfos;
 	TArray<TAtomic<bool>, SceneRenderingAllocator> RasterBinVisibility;
 	TArray<TAtomic<bool>, SceneRenderingAllocator> ShadingBinVisibility;
 	TSet<uint32, DefaultKeyFuncs<uint32>, SceneRenderingSetAllocator> VisibleCustomDepthPrimitives;
@@ -210,6 +220,73 @@ static FORCEINLINE bool IsVisibilityTestNeeded(
 	return bShouldTest;
 }
 
+static FORCEINLINE bool IsNanitePrimitiveDistanceOrScreenCulled(
+	const FNaniteVisibilityViewDistanceInfo& DistInfo,
+	const FPrimitiveBounds& PrimBounds,
+	const FPrimitiveSceneProxy* SceneProxy)
+{
+	const bool bIsDetailMesh = SceneProxy->IsDetailMesh();
+	if (DistInfo.bCullAllFoliage && bIsDetailMesh)
+	{
+		return true;
+	}
+
+	const FBoxSphereBounds& Bounds = PrimBounds.BoxSphereBounds;
+	const double Dist = (Bounds.Origin - DistInfo.CullingOrigin).Length();
+	const double ClosestDist = FMath::Max(0.0, Dist - double(Bounds.SphereRadius));
+	const double FurthestDist = Dist + double(Bounds.SphereRadius);
+
+	// 1. Sub-pixel / screen-size culling (matches SceneVisibility.cpp IsScreenSizeCulled)
+	if (DistInfo.MinScreenBoundsRadiusSq > 0.0f
+		&& Bounds.SphereRadius >= DistInfo.MinScreenBoundsSphereRadiusCutoff
+		&& (DistInfo.MinScreenBoundsIgnoreDistance <= 0.0f || ClosestDist >= double(DistInfo.MinScreenBoundsIgnoreDistance)))
+	{
+		const double DistSq = FMath::Max(1.0, Dist * Dist);
+		const double ScreenRadiusSq = (double(Bounds.SphereRadius) * double(Bounds.SphereRadius) * double(DistInfo.MaxProjScaleSq)) / DistSq;
+		if (ScreenRadiusSq < double(DistInfo.MinScreenBoundsRadiusSq))
+		{
+			return true;
+		}
+	}
+
+	// 2. Primitive & instance draw distance culling (matches SceneVisibility.cpp + NaniteCullingCommon.ush)
+	if (DistInfo.bAllowDistanceCulling || bIsDetailMesh)
+	{
+		const bool bHasMaxDrawDistance = PrimBounds.MaxCullDistance > 0.0f && PrimBounds.MaxCullDistance < FLT_MAX;
+		const bool bHasMinDrawDistance = PrimBounds.MinDrawDistance > 0.0f;
+		if (bHasMaxDrawDistance || bHasMinDrawDistance)
+		{
+			const double MaxDrawDist = double(PrimBounds.MaxCullDistance) * double(DistInfo.MaxDrawDistanceScale);
+			const double MinDrawDist = double(PrimBounds.MinDrawDistance) * double(DistInfo.MaxDrawDistanceScale);
+			const double FarTestDist = DistInfo.bDistanceCullToSphereEdge ? ClosestDist : Dist;
+			const double NearTestDist = DistInfo.bDistanceCullToSphereEdge ? FurthestDist : Dist;
+			if ((bHasMaxDrawDistance && FarTestDist > MaxDrawDist) || (bHasMinDrawDistance && NearTestDist < MinDrawDist))
+			{
+				return true;
+			}
+		}
+
+		// Per-instance draw distance (Nanite ISM/Foliage with EndCullDistance > 0): matches PrimitiveUniformShaderParameters.cpp & NaniteCullingCommon.ush GPU test.
+		FVector2f InstMinMax(0.0f, 0.0f);
+		if (SceneProxy->GetInstanceDrawDistanceMinMax(InstMinMax))
+		{
+			const double InstScale = FMath::Max(0.0, double(DistInfo.ViewDistanceScale));
+			const double InstMinDist = double(InstMinMax.X) * InstScale;
+			const double InstMaxDist = double(InstMinMax.Y) * InstScale;
+			if (InstMinMax.Y > 0.0f && ClosestDist > InstMaxDist)
+			{
+				return true;
+			}
+			if (InstMinMax.X > 0.0f && FurthestDist < InstMinDist)
+			{
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 static FORCEINLINE bool IsNanitePrimitiveVisible(const FNaniteVisibilityQuery* Query, const FPrimitiveSceneInfo* SceneInfo)
 {
 	FPrimitiveSceneProxy* SceneProxy = SceneInfo->Proxy;
@@ -219,19 +296,25 @@ static FORCEINLINE bool IsNanitePrimitiveVisible(const FNaniteVisibilityQuery* Q
 	}
 
 	bool bPrimitiveVisible = true;
+	const bool bUseDistanceCulling = GNaniteMaterialVisibilityDistanceCulling != 0 && Query->ViewDistanceInfos.Num() == Query->Views.Num();
 	
 	if (GNaniteMaterialVisibilityPrimitives != 0)
 	{
 		bPrimitiveVisible = false;
 
-		const FBoxSphereBounds& ProxyBounds = SceneInfo->Scene->PrimitiveBounds[SceneInfo->GetIndex()].BoxSphereBounds; // World space bounds
+		const FPrimitiveBounds& PrimBounds = SceneInfo->Scene->PrimitiveBounds[SceneInfo->GetIndex()];
+		const FBoxSphereBounds& ProxyBounds = PrimBounds.BoxSphereBounds; // World space bounds
 
-		for (const FConvexVolume& View : Query->Views)
+		for (int32 ViewIndex = 0; ViewIndex < Query->Views.Num(); ++ViewIndex)
 		{
-			bPrimitiveVisible = View.IntersectBox(ProxyBounds.Origin, ProxyBounds.BoxExtent);
-			if (bPrimitiveVisible)
+			const FConvexVolume& View = Query->Views[ViewIndex];
+			if (View.IntersectBox(ProxyBounds.Origin, ProxyBounds.BoxExtent))
 			{
-				break;
+				if (!bUseDistanceCulling || !IsNanitePrimitiveDistanceOrScreenCulled(Query->ViewDistanceInfos[ViewIndex], PrimBounds, SceneProxy))
+				{
+					bPrimitiveVisible = true;
+					break;
+				}
 			}
 		}
 	}
@@ -356,7 +439,8 @@ FNaniteVisibilityQuery* FNaniteVisibility::BeginVisibilityQuery(
 	const TConstArrayView<FConvexVolume>& ViewList,
 	const class FNaniteRasterPipelines* RasterPipelines,
 	const class FNaniteShadingPipelines* ShadingPipelines,
-	const UE::Tasks::FTask& PrerequisiteTask
+	const UE::Tasks::FTask& PrerequisiteTask,
+	const TConstArrayView<FNaniteVisibilityViewDistanceInfo>& ViewDistanceInfos
 )
 {
 	check(RasterPipelines);
@@ -371,6 +455,10 @@ FNaniteVisibilityQuery* FNaniteVisibility::BeginVisibilityQuery(
 
 	FNaniteVisibilityQuery* VisibilityQuery = Allocator.Create<FNaniteVisibilityQuery>();
 	VisibilityQuery->Views = ViewList;
+	if (ViewDistanceInfos.Num() == ViewList.Num())
+	{
+		VisibilityQuery->ViewDistanceInfos = ViewDistanceInfos;
+	}
 	VisibilityQuery->bCullRasterBins		= GNaniteMaterialVisibilityRasterBins  != 0;
 	VisibilityQuery->bCullShadingBins		= GNaniteMaterialVisibilityShadingBins != 0;
 

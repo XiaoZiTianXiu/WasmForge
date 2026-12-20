@@ -1464,6 +1464,8 @@ void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 		RDG_EVENT_SCOPE_STAT(GraphBuilder, Basepass, "BasePass");
 
 		const bool bDrawSceneViewsInOneNanitePass = InViews.Num() > 1 && Nanite::ShouldDrawSceneViewsInOneNanitePass(InViews[0]);
+		const bool bUseSubstrateExtraCopy = SceneTextures.SubstrateSceneData.IsValid() && SceneTextures.SubstrateSceneData->MaterialTextureArrayExtra != nullptr;
+		bool bSubstrateMaterialArrayWritten = false;
 		if (bParallelBasePass)
 		{
 			for (int32 ViewIndex = 0; ViewIndex < InViews.Num(); ++ViewIndex)
@@ -1492,6 +1494,11 @@ void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 
 				if (auto* Pass = View.ParallelMeshDrawCommandPasses[EMeshPass::BasePass]; Pass && bShouldRenderView)
 				{
+					if (bUseSubstrateExtraCopy && bSubstrateMaterialArrayWritten)
+					{
+						Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/true);
+					}
+
 					Pass->BuildRenderingCommands(GraphBuilder, Scene->GPUScene, PassParameters->InstanceCullingDrawParams);
 
 					GraphBuilder.AddDispatchPass(
@@ -1502,6 +1509,12 @@ void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 					{
 						Pass->Dispatch(DispatchPassBuilder, &PassParameters->InstanceCullingDrawParams);
 					});
+
+					if (bUseSubstrateExtraCopy)
+					{
+						Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/false);
+						bSubstrateMaterialArrayWritten = true;
+					}
 				}
 				else
 				{
@@ -1517,9 +1530,20 @@ void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 					check(Renderer.ShouldRenderPrePass());
 
 					RenderNaniteBasePass(View, ViewIndex);
+					bSubstrateMaterialArrayWritten = true;
 				}
 
+				const bool bSyncEditorPrimitivesSubstrate = bUseSubstrateExtraCopy && (HasEditorPrimitivesForDPG(View, SDPG_World) || HasEditorPrimitivesForDPG(View, SDPG_Foreground));
+				if (bSyncEditorPrimitivesSubstrate)
+				{
+					Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/true);
+				}
 				RenderEditorPrimitives(GraphBuilder, PassParameters, View, DrawRenderState, InstanceCullingManager);
+				if (bSyncEditorPrimitivesSubstrate)
+				{
+					Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/false);
+					bSubstrateMaterialArrayWritten = true;
+				}
 
 				if (auto* Pass = View.ParallelMeshDrawCommandPasses[EMeshPass::SkyPass]; Pass && bShouldRenderView && View.Family->EngineShowFlags.Atmosphere)
 				{
@@ -1576,6 +1600,11 @@ void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 
 				if (auto* Pass = View.ParallelMeshDrawCommandPasses[EMeshPass::BasePass]; Pass && bShouldRenderView)
 				{
+					if (bUseSubstrateExtraCopy && bSubstrateMaterialArrayWritten)
+					{
+						Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/true);
+					}
+
 					Pass->BuildRenderingCommands(GraphBuilder, Scene->GPUScene, PassParameters->InstanceCullingDrawParams);
 
 					GraphBuilder.AddPass(
@@ -1587,6 +1616,12 @@ void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 						SetStereoViewport(RHICmdList, View, 1.0f);
 						Pass->Draw(RHICmdList, &PassParameters->InstanceCullingDrawParams);
 					});
+
+					if (bUseSubstrateExtraCopy)
+					{
+						Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/false);
+						bSubstrateMaterialArrayWritten = true;
+					}
 				}
 				else
 				{
@@ -1600,9 +1635,20 @@ void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 					check(Renderer.ShouldRenderPrePass());
 
 					RenderNaniteBasePass(View, ViewIndex);
+					bSubstrateMaterialArrayWritten = true;
 				}
 
+				const bool bSyncEditorPrimitivesSubstrate = bUseSubstrateExtraCopy && (HasEditorPrimitivesForDPG(View, SDPG_World) || HasEditorPrimitivesForDPG(View, SDPG_Foreground));
+				if (bSyncEditorPrimitivesSubstrate)
+				{
+					Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/true);
+				}
 				RenderEditorPrimitives(GraphBuilder, PassParameters, View, DrawRenderState, InstanceCullingManager);
+				if (bSyncEditorPrimitivesSubstrate)
+				{
+					Substrate::AddCopyMaterialExtraToArrayPass(GraphBuilder, *SceneTextures.SubstrateSceneData, /*bSeedExtraFromArray=*/false);
+					bSubstrateMaterialArrayWritten = true;
+				}
 
 				if (auto* Pass = View.ParallelMeshDrawCommandPasses[EMeshPass::SkyPass]; Pass && bShouldRenderView && View.Family->EngineShowFlags.Atmosphere)
 				{

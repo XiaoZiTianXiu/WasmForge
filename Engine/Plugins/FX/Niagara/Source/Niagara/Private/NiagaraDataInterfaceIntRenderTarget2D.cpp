@@ -9,8 +9,11 @@
 #include "NiagaraShaderParametersBuilder.h"
 #include "NiagaraStats.h"
 
+#include "DataDrivenShaderPlatformInfo.h"
+#include "GlobalShader.h"
 #include "TextureResource.h"
 #include "ShaderCompilerCore.h"
+#include "ShaderParameterStruct.h"
 #include "CanvasTypes.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "RenderGraphBuilder.h"
@@ -59,9 +62,64 @@ namespace NDIIntRenderTarget2DLocal
 	static const FName ExecToUVFunctionName("ExecToUV");
 
 	// Shader parameters
+	BEGIN_SHADER_PARAMETER_STRUCT(FShaderParameters, )
+		SHADER_PARAMETER(FVector4f,								TextureSizeAndInvSize)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>,	RWTextureUAV)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<int>,RWBufferUAV)
+	END_SHADER_PARAMETER_STRUCT()
+
 	static const FString TextureSizeAndInvSizeName(TEXT("TextureSizeAndInvSize_"));
 	static const FString TextureUAVName(TEXT("TextureUAV_"));
 }
+
+class FNiagaraCopyIntBufferToTexture2DCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FNiagaraCopyIntBufferToTexture2DCS);
+	SHADER_USE_PARAMETER_STRUCT(FNiagaraCopyIntBufferToTexture2DCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntPoint, TextureSize)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<int>, InBuffer)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<int>, OutTexture)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsWebGPUShaderPlatform(Parameters.Platform);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("NIAGARA_COPY_INT_BUFFER_TO_TEXTURE_2D"), 1);
+	}
+};
+
+class FNiagaraCopyTexture2DToIntBufferCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FNiagaraCopyTexture2DToIntBufferCS);
+	SHADER_USE_PARAMETER_STRUCT(FNiagaraCopyTexture2DToIntBufferCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FIntPoint, TextureSize)
+		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<int>, InTexture)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<int>, OutBuffer)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsWebGPUShaderPlatform(Parameters.Platform);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("NIAGARA_COPY_TEXTURE_2D_TO_INT_BUFFER"), 1);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FNiagaraCopyIntBufferToTexture2DCS, "/Plugin/FX/Niagara/Private/NiagaraIntAtomicResolve.usf", "CopyIntBufferToTexture2DCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FNiagaraCopyTexture2DToIntBufferCS, "/Plugin/FX/Niagara/Private/NiagaraIntAtomicResolve.usf", "CopyTexture2DToIntBufferCS", SF_Compute);
 
 //////////////////////////////////////////////////////////////////////////
 
@@ -96,6 +154,69 @@ struct FNDIIntRenderTarget2DInstanceData_RenderThread
 	FRDGTextureRef		TransientRDGTexture = nullptr;
 	FRDGTextureUAVRef	TransientRDGUAV = nullptr;
 
+	// WebGPU buffer-atomic backing store (WGSL has no RWTexture2D<int> atomics)
+	TRefCountPtr<FRDGPooledBuffer> AtomicBuffer;
+	FIntVector2			AtomicBufferSize = FIntVector2(EForceInit::ForceInitToZero);
+	bool				bAtomicBufferSyncedFromTexture = false;
+	bool				bWroteAtomicBufferThisFrame = false;
+
+	FRDGTextureRef EnsureTransientRDGTexture(FRDGBuilder& GraphBuilder, FRDGExternalAccessQueue& ExternalAccessQueue)
+	{
+		if (TransientRDGTexture == nullptr && TextureRHI.IsValid())
+		{
+			TransientRDGTexture = GraphBuilder.FindExternalTexture(TextureRHI);
+			if (TransientRDGTexture == nullptr)
+			{
+				TransientRDGTexture = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(TextureRHI, TEXT("NiagaraIntRenderTarget2D")));
+			}
+			TransientRDGUAV = GraphBuilder.CreateUAV(TransientRDGTexture);
+
+			GraphBuilder.UseInternalAccessMode(TransientRDGTexture);
+			ExternalAccessQueue.Add(TransientRDGTexture);
+		}
+		return TransientRDGTexture;
+	}
+
+	FRDGBufferRef GetOrRegisterAtomicBuffer(FRDGBuilder& GraphBuilder) const
+	{
+		check(AtomicBuffer.IsValid());
+		if (FRDGBufferRef Existing = GraphBuilder.FindExternalBuffer(AtomicBuffer))
+		{
+			return Existing;
+		}
+		return GraphBuilder.RegisterExternalBuffer(AtomicBuffer);
+	}
+
+	void ResolveAtomicBufferToTexture(FRDGBuilder& GraphBuilder, EShaderPlatform ShaderPlatform, FRDGExternalAccessQueue& ExternalAccessQueue)
+	{
+		if (!bWroteAtomicBufferThisFrame || !AtomicBuffer.IsValid() || !TextureRHI.IsValid() || Size.X <= 0 || Size.Y <= 0)
+		{
+			return;
+		}
+
+		EnsureTransientRDGTexture(GraphBuilder, ExternalAccessQueue);
+		if (TransientRDGUAV == nullptr)
+		{
+			return;
+		}
+
+		FNiagaraCopyIntBufferToTexture2DCS::FParameters* PassParameters =
+			GraphBuilder.AllocParameters<FNiagaraCopyIntBufferToTexture2DCS::FParameters>();
+		PassParameters->TextureSize = FIntPoint(Size.X, Size.Y);
+		PassParameters->InBuffer = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(GetOrRegisterAtomicBuffer(GraphBuilder)));
+		PassParameters->OutTexture = TransientRDGUAV;
+
+		TShaderMapRef<FNiagaraCopyIntBufferToTexture2DCS> ComputeShader(GetGlobalShaderMap(ShaderPlatform));
+		FComputeShaderUtils::AddPass(
+			GraphBuilder,
+			RDG_EVENT_NAME("NiagaraIntRenderTarget2D::ResolveAtomicBufferToTexture2D"),
+			ComputeShader,
+			PassParameters,
+			FComputeShaderUtils::GetGroupCount(FIntPoint(Size.X, Size.Y), FIntPoint(8, 8)));
+
+		bWroteAtomicBufferThisFrame = false;
+	}
+
 #if STATS
 	void UpdateMemoryStats()
 	{
@@ -121,9 +242,33 @@ struct FNDIIntRenderTarget2DProxy : public FNiagaraDataInterfaceProxyRW
 	virtual void ConsumePerInstanceDataFromGameThread(void* PerInstanceData, const FNiagaraSystemInstanceID& Instance) override {}
 	virtual int32 PerInstanceDataPassedToRenderThreadSize() const override { return 0; }
 
+	virtual void PostStage(const FNDIGpuComputePostStageContext& Context) override
+	{
+		const EShaderPlatform ShaderPlatform = Context.GetComputeDispatchInterface().GetShaderPlatform();
+		if (IsWebGPUShaderPlatform(ShaderPlatform))
+		{
+			if (FNDIIntRenderTarget2DInstanceData_RenderThread* InstanceData = SystemInstancesToProxyData_RT.Find(Context.GetSystemInstanceID()))
+			{
+				InstanceData->ResolveAtomicBufferToTexture(
+					Context.GetGraphBuilder(),
+					ShaderPlatform,
+					Context.GetRDGExternalAccessQueue());
+			}
+		}
+	}
+
 	virtual void PostSimulate(const FNDIGpuComputePostSimulateContext& Context) override
 	{
 		FNDIIntRenderTarget2DInstanceData_RenderThread& InstanceData = SystemInstancesToProxyData_RT.FindChecked(Context.GetSystemInstanceID());
+
+		const EShaderPlatform ShaderPlatform = Context.GetComputeDispatchInterface().GetShaderPlatform();
+		if (IsWebGPUShaderPlatform(ShaderPlatform))
+		{
+			InstanceData.ResolveAtomicBufferToTexture(
+				Context.GetGraphBuilder(),
+				ShaderPlatform,
+				Context.GetRDGExternalAccessQueue());
+		}
 
 		// We only need to transfer this frame if it was written to.
 		// If also read then we need to notify that the texture is important for the simulation
@@ -476,7 +621,7 @@ bool UNiagaraDataInterfaceIntRenderTarget2D::AppendCompileHash(FNiagaraCompileHa
 {
 	bool bSuccess = Super::AppendCompileHash(InVisitor);
 	bSuccess &= InVisitor->UpdateShaderFile(NDIIntRenderTarget2DLocal::TemplateShaderFile);
-	bSuccess &= InVisitor->UpdateShaderParameters<FShaderParameters>();
+	bSuccess &= InVisitor->UpdateShaderParameters<NDIIntRenderTarget2DLocal::FShaderParameters>();
 	return bSuccess;
 }
 
@@ -519,7 +664,7 @@ bool UNiagaraDataInterfaceIntRenderTarget2D::GetFunctionHLSL(const FNiagaraDataI
 
 void UNiagaraDataInterfaceIntRenderTarget2D::BuildShaderParameters(FNiagaraShaderParametersBuilder& ShaderParametersBuilder) const
 {
-	ShaderParametersBuilder.AddNestedStruct<FShaderParameters>();
+	ShaderParametersBuilder.AddNestedStruct<NDIIntRenderTarget2DLocal::FShaderParameters>();
 }
 
 void UNiagaraDataInterfaceIntRenderTarget2D::SetShaderParameters(const FNiagaraDataInterfaceSetShaderParametersContext& Context) const
@@ -530,32 +675,80 @@ void UNiagaraDataInterfaceIntRenderTarget2D::SetShaderParameters(const FNiagaraD
 	FNDIIntRenderTarget2DInstanceData_RenderThread& InstanceData = DataInterfaceProxy.SystemInstancesToProxyData_RT.FindChecked(Context.GetSystemInstanceID());
 
 	// Set Parameters
-	FShaderParameters* Parameters = Context.GetParameterNestedStruct<FShaderParameters>();
+	NDIIntRenderTarget2DLocal::FShaderParameters* Parameters = Context.GetParameterNestedStruct<NDIIntRenderTarget2DLocal::FShaderParameters>();
 	Parameters->TextureSizeAndInvSize.X = float(InstanceData.Size.X);
 	Parameters->TextureSizeAndInvSize.Y = float(InstanceData.Size.Y);
-	Parameters->TextureSizeAndInvSize.Z = 1.0f / float(InstanceData.Size.X);
-	Parameters->TextureSizeAndInvSize.W = 1.0f / float(InstanceData.Size.Y);
+	Parameters->TextureSizeAndInvSize.Z = 1.0f / float(FMath::Max(1, InstanceData.Size.X));
+	Parameters->TextureSizeAndInvSize.W = 1.0f / float(FMath::Max(1, InstanceData.Size.Y));
+
+	FRDGBuilder& GraphBuilder = Context.GetGraphBuilder();
+
+	if (Context.IsResourceBound(&Parameters->RWBufferUAV))
+	{
+		InstanceData.bWroteThisFrame = true;
+		InstanceData.bReadThisFrame = true;
+
+		if (InstanceData.TextureRHI.IsValid() && InstanceData.Size.X > 0 && InstanceData.Size.Y > 0)
+		{
+			const uint32 NumPixels = uint32(InstanceData.Size.X) * uint32(InstanceData.Size.Y);
+			FRDGBufferRef RDGBuffer = nullptr;
+			if (!InstanceData.AtomicBuffer.IsValid() || InstanceData.AtomicBufferSize != InstanceData.Size)
+			{
+				RDGBuffer = GraphBuilder.CreateBuffer(
+					FRDGBufferDesc::CreateStructuredDesc(sizeof(int32), NumPixels),
+					TEXT("NiagaraIntRenderTarget2D::AtomicBuffer"));
+				InstanceData.AtomicBuffer = GraphBuilder.ConvertToExternalBuffer(RDGBuffer);
+				InstanceData.AtomicBufferSize = InstanceData.Size;
+				InstanceData.bAtomicBufferSyncedFromTexture = false;
+			}
+			else
+			{
+				RDGBuffer = InstanceData.GetOrRegisterAtomicBuffer(GraphBuilder);
+			}
+
+			if (!InstanceData.bAtomicBufferSyncedFromTexture)
+			{
+				FRDGTextureRef RDGTexture = InstanceData.EnsureTransientRDGTexture(GraphBuilder, Context.GetRDGExternalAccessQueue());
+				if (RDGTexture != nullptr)
+				{
+					FNiagaraCopyTexture2DToIntBufferCS::FParameters* SyncParams =
+						GraphBuilder.AllocParameters<FNiagaraCopyTexture2DToIntBufferCS::FParameters>();
+					SyncParams->TextureSize = FIntPoint(InstanceData.Size.X, InstanceData.Size.Y);
+					SyncParams->InTexture = GraphBuilder.CreateSRV(FRDGTextureSRVDesc::Create(RDGTexture));
+					SyncParams->OutBuffer = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(RDGBuffer));
+
+					TShaderMapRef<FNiagaraCopyTexture2DToIntBufferCS> SyncShader(GetGlobalShaderMap(Context.GetComputeDispatchInterface().GetShaderPlatform()));
+					FComputeShaderUtils::AddPass(
+						GraphBuilder,
+						RDG_EVENT_NAME("NiagaraIntRenderTarget2D::InitAtomicBufferFromTexture2D"),
+						SyncShader,
+						SyncParams,
+						FComputeShaderUtils::GetGroupCount(FIntPoint(InstanceData.Size.X, InstanceData.Size.Y), FIntPoint(8, 8)));
+				}
+				else
+				{
+					AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(RDGBuffer)), 0u);
+				}
+				InstanceData.bAtomicBufferSyncedFromTexture = true;
+			}
+
+			InstanceData.bWroteAtomicBufferThisFrame = true;
+			Parameters->RWBufferUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(RDGBuffer));
+		}
+		else
+		{
+			FRDGBufferRef DummyBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(int32), 1), TEXT("NiagaraIntRenderTarget2D::DummyAtomicBuffer"));
+			Parameters->RWBufferUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(DummyBuffer));
+		}
+	}
 
 	if (Context.IsResourceBound(&Parameters->RWTextureUAV))
 	{
 		InstanceData.bWroteThisFrame = true;
 		InstanceData.bReadThisFrame = true;
 
-		FRDGBuilder& GraphBuilder = Context.GetGraphBuilder();
-
 		// Ensure RDG resources are ready to use
-		if (InstanceData.TransientRDGTexture == nullptr && InstanceData.TextureRHI.IsValid())
-		{
-			InstanceData.TransientRDGTexture = GraphBuilder.FindExternalTexture(InstanceData.TextureRHI);
-			if (InstanceData.TransientRDGTexture == nullptr)
-			{
-				InstanceData.TransientRDGTexture = GraphBuilder.RegisterExternalTexture(CreateRenderTarget(InstanceData.TextureRHI, TEXT("NiagaraIntRenderTarget2D")));
-			}
-			InstanceData.TransientRDGUAV = GraphBuilder.CreateUAV(InstanceData.TransientRDGTexture);
-
-			GraphBuilder.UseInternalAccessMode(InstanceData.TransientRDGTexture);
-			Context.GetRDGExternalAccessQueue().Add(InstanceData.TransientRDGTexture);
-		}
+		InstanceData.EnsureTransientRDGTexture(GraphBuilder, Context.GetRDGExternalAccessQueue());
 
 		if (InstanceData.TransientRDGUAV != nullptr)
 		{
@@ -686,13 +879,18 @@ bool UNiagaraDataInterfaceIntRenderTarget2D::PerInstanceTickPostSimulate(void* P
 						InstanceData->bPreviewRenderTarget = RT_InstanceData.bPreviewRenderTarget;
 						InstanceData->PreviewDisplayRange = RT_InstanceData.PreviewDisplayRange;
 					#endif
-						InstanceData->TextureRHI.SafeRelease();
+						FTextureRHIRef NewTextureRHI;
 						if (RT_TargetTexture)
 						{
 							if (FTextureRenderTarget2DResource* Resource2D = RT_TargetTexture->GetTextureRenderTarget2DResource())
 							{
-								InstanceData->TextureRHI = Resource2D->GetTextureRHI();
+								NewTextureRHI = Resource2D->GetTextureRHI();
 							}
+						}
+						if (InstanceData->TextureRHI != NewTextureRHI)
+						{
+							InstanceData->TextureRHI = NewTextureRHI;
+							InstanceData->bAtomicBufferSyncedFromTexture = false;
 						}
 					}
 				}

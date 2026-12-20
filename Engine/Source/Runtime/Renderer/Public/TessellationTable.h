@@ -14,6 +14,7 @@ class FTessellationTable
 {
 public:
 	static constexpr uint32 BarycentricMax = 1 << 15;
+	static constexpr uint32 PackedTextureWidth = 256u;
 
 	TArray< FUintVector2 >	OffsetTable;
 	TArray< uint32 >		VertsAndIndexes;
@@ -24,6 +25,12 @@ public:
 
 	uint32		GetNumVerts( int32 Pattern ) const;
 	uint32		GetNumTris( int32 Pattern ) const;
+
+	/**
+	 * Packs OffsetTable (2 uint32 elements per entry) followed by VertsAndIndexes into a 2D PF_R32_UINT row-major
+	 * buffer of width PackedTextureWidth, returning the element index where VertsAndIndexes begins.
+	 */
+	uint32		GetPackedTextureData( TArray< uint32 >& OutData, FIntPoint& OutExtent ) const;
 
 private:
 	FIntVector	GetBarycentrics( uint32 Vert ) const;
